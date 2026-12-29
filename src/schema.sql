@@ -12,3 +12,18 @@ CREATE TABLE IF NOT EXISTS tags (
     symbol TEXT, def INTEGER, blob INTEGER, line INTEGER,
     PRIMARY KEY(symbol, def, blob, line)
 ) WITHOUT ROWID;
+
+-- Existing snapshots without a delta row are complete.
+CREATE TABLE IF NOT EXISTS deltas (
+    snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id),
+    base INTEGER NOT NULL REFERENCES snapshots(id),
+    CHECK(snapshot <> base)
+);
+CREATE TABLE IF NOT EXISTS invalidated (
+    snapshot INTEGER REFERENCES deltas(snapshot), path TEXT,
+    PRIMARY KEY(snapshot, path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS full_sizes (
+    snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id),
+    file_count INTEGER NOT NULL
+);

@@ -4,22 +4,7 @@ use std::{fs, process::Command};
 fn history() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let run = |bin: &str, args: &[&str]| {
-        let result = Command::new(bin)
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        (
-            String::from_utf8(result.stdout).unwrap(),
-            String::from_utf8(result.stderr).unwrap(),
-        )
-    };
+    let run = |bin: &str, args: &[&str]| command(root, bin, args);
     let git = |args: &[&str]| run("git", args);
     let cli = |args: &[&str]| run(env!("CARGO_BIN_EXE_committags"), args);
     let commit = || {
@@ -101,4 +86,82 @@ fn cpp_and_duplicate_paths() {
     assert!(result.status.success());
     assert_eq!(result.stdout, b"a.cpp:1\nb.cpp:1\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("parsed=1"));
+}
+
+fn command(root: &std::path::Path, bin: &str, args: &[&str]) -> (String, String) {
+    let result = Command::new(bin)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    (
+        String::from_utf8(result.stdout).unwrap(),
+        String::from_utf8(result.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn delta_layers_and_full_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| command(root, "git", args);
+    let cli = |args: &[&str]| command(root, env!("CARGO_BIN_EXE_committags"), args);
+    let commit = || {
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "Change fixture",
+        ]);
+        cli(&["index"]).1
+    };
+    git(&["init"]);
+    for i in 0..14 {
+        fs::write(root.join(format!("{i}.c")), "int filler(void){return 0;}\n").unwrap();
+    }
+    fs::write(root.join("main.c"), "int main(void){return foo();}\n").unwrap();
+    fs::write(root.join("foo.c"), "int foo(void){return 1;}\n").unwrap();
+    assert!(commit().contains("kind=full entries=16"));
+    let db = rusqlite::Connection::open(root.join(".git/committags/metadata.sqlite3")).unwrap();
+    // Simulate a Phase 1 database without the new tables.
+    db.execute_batch("DROP TABLE full_sizes; DROP TABLE invalidated; DROP TABLE deltas;")
+        .unwrap();
+    git(&["mv", "foo.c", "renamed file.c"]);
+    assert!(commit().contains("parsed=0 kind=delta entries=2"));
+    assert_eq!(cli(&["def", "foo"]).0, "renamed file.c:1\n");
+    assert_eq!(cli(&["ref", "foo"]).0, "main.c:1\n");
+    fs::remove_file(root.join("renamed file.c")).unwrap();
+    assert!(commit().contains("kind=delta entries=1"));
+    assert!(cli(&["def", "foo"]).0.is_empty());
+    assert!(cli(&["ref", "foo"]).0.is_empty());
+    fs::write(root.join("foo.c"), "int bar(void){return 1;}\n").unwrap();
+    fs::write(root.join("main.c"), "int main(void){return bar();}\n").unwrap();
+    assert!(commit().contains("kind=delta entries=2"));
+    assert_eq!(cli(&["ref", "bar"]).0, "main.c:1\n");
+    assert!(cli(&["def", "foo"]).0.is_empty());
+    fs::write(root.join("1.c"), "int extra(void){return bar();}\n").unwrap();
+    assert!(commit().contains("parsed=1 kind=full entries=16"));
+    assert_eq!(cli(&["ref", "bar"]).0, "1.c:1\nmain.c:1\n");
+    git(&["checkout", "--detach", "HEAD~4"]);
+    fs::write(root.join("added.c"), "int extra(void){return foo();}\n").unwrap();
+    assert!(commit().contains("kind=delta entries=1"));
+    assert_eq!(cli(&["ref", "foo"]).0, "added.c:1\nmain.c:1\n");
+    let bases:Vec<(i64,i64)>=db.prepare("SELECT base,(SELECT count(*) FROM files f WHERE f.snapshot=d.snapshot) FROM deltas d ORDER BY snapshot").unwrap()
+        .query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(bases, [(1, 1), (1, 0), (1, 2), (1, 1)]);
+    assert!(
+        cli(&["index", "--rev", "HEAD~1"])
+            .1
+            .contains("cached=true parsed=0")
+    );
 }

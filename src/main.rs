@@ -1,4 +1,5 @@
 mod parser;
+mod snapshot;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use parser::{Blob, output};
@@ -44,28 +45,28 @@ fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
         eprintln!("tree={tree} cached=true parsed=0");
         return Ok(id);
     }
+    let plan = snapshot::plan(&tx, tree, config)?;
     tx.execute(
         "INSERT INTO snapshots(tree,config) VALUES(?,?)",
         params![tree, config],
     )?;
     let id = tx.last_insert_rowid();
     let mut pending = Vec::new();
-    let listing = git(&["ls-tree", "-rz", tree])?;
-    for entry in listing.split_terminator('\0') {
-        let (meta, path) = entry.split_once('\t').context("invalid Git tree")?;
-        if !meta.starts_with("100") {
-            continue;
+    if let Some(base) = plan.base {
+        tx.execute("INSERT INTO deltas VALUES(?,?)", [id, base])?;
+    }
+    let changed = plan.changes.len();
+    for change in plan.changes {
+        let path = change.path;
+        if change.invalidate {
+            tx.prepare_cached("INSERT INTO invalidated VALUES(?,?)")?
+                .execute(params![id, path])?;
         }
-        let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !matches!(
-            ext,
-            "c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H"
-        ) {
-            continue;
-        }
-        let oid = meta.split_whitespace().last().context("missing blob id")?;
+        let Some(oid) = change.oid else { continue };
+        let ext = Path::new(&path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .context("missing extension")?;
         let key = params![oid, ext, config];
         let added = tx
             .prepare_cached("INSERT OR IGNORE INTO blobs(oid,ext,config) VALUES(?,?,?)")?
@@ -76,7 +77,7 @@ fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
         if added == 1 {
             pending.push(Blob {
                 id: blob,
-                oid: oid.into(),
+                oid,
                 ext: ext.into(),
             });
         }
@@ -87,7 +88,11 @@ fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
         parser::parse(&tx, batch)?;
     }
     tx.commit()?;
-    eprintln!("tree={tree} cached=false parsed={}", pending.len());
+    let kind = if plan.base.is_some() { "delta" } else { "full" };
+    eprintln!(
+        "tree={tree} cached=false parsed={} kind={kind} entries={changed}",
+        pending.len()
+    );
     Ok(id)
 }
 
@@ -113,13 +118,7 @@ fn main() -> Result<()> {
         Action::Def { symbol } => (symbol, true),
         Action::Ref { symbol } => (symbol, false),
     };
-    let mut stmt = db.prepare(
-        "SELECT f.path,t.line FROM tags t JOIN files f ON f.blob=t.blob
-        WHERE f.snapshot=?1 AND t.symbol=?2 AND t.def=?3 AND (?3 OR EXISTS(
-        SELECT 1 FROM tags d JOIN files g ON g.blob=d.blob
-        WHERE g.snapshot=?1 AND d.symbol=?2 AND d.def=1))
-        ORDER BY f.path,t.line",
-    )?;
+    let mut stmt = db.prepare(include_str!("search.sql"))?;
     let mut rows = stmt.query(params![id, symbol, def])?;
     while let Some(row) = rows.next()? {
         println!("{}:{}", row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
