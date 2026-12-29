@@ -31,3 +31,11 @@ CREATE TABLE IF NOT EXISTS visits (
     snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id),
     sequence INTEGER NOT NULL UNIQUE
 );
+
+-- Group new postings by blob ID range to keep inserts local to the active range.
+-- The original tags table remains readable without rewriting old caches.
+CREATE TABLE IF NOT EXISTS tag_ranges (id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ranged_tags (
+    bucket INTEGER, symbol TEXT, def INTEGER, blob INTEGER, line INTEGER,
+    PRIMARY KEY(bucket, symbol, def, blob)
+) WITHOUT ROWID;

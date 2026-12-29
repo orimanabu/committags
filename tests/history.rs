@@ -211,3 +211,61 @@ fn parallel_and_serial_indexes_agree() {
     cli(&["cache", "gc", "--keep", "0"]);
     assert_eq!(cli(&["ref", "foo", "-j", "2"]).0, serial);
 }
+
+#[test]
+fn legacy_and_new_ranges_share_definitions_and_survive_gc() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| command(root, "git", args);
+    let cli = |args: &[&str]| command(root, env!("CARGO_BIN_EXE_committags"), args);
+    let commit = || {
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "Add symbols",
+        ]);
+    };
+    git(&["init"]);
+    fs::write(
+        root.join("old.c"),
+        "int foo(void){return 1;}\nint old(void){return foo();}\n",
+    )
+    .unwrap();
+    commit();
+    cli(&["index"]);
+    let db = rusqlite::Connection::open(root.join(".git/committags/metadata.sqlite3")).unwrap();
+    db.execute_batch(
+        "INSERT INTO tags SELECT symbol,def,blob,line FROM ranged_tags;
+        DROP TABLE ranged_tags; DROP TABLE tag_ranges;
+        INSERT INTO blobs(id,oid,ext,config) VALUES(1023,'unused','c',1);",
+    )
+    .unwrap();
+    assert_eq!(cli(&["ref", "foo"]).0, "old.c:2\n");
+    for name in ["a", "b"] {
+        fs::write(
+            root.join(format!("{name}.c")),
+            format!("int {name}(void){{return foo();}}\n"),
+        )
+        .unwrap();
+    }
+    commit();
+    let expected = "a.c:1\nb.c:1\nold.c:2\n";
+    assert_eq!(cli(&["ref", "foo"]).0, expected);
+    let ranges = || {
+        db.query_row("SELECT count(*) FROM tag_ranges", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(ranges(), 2);
+    cli(&["cache", "gc", "--keep", "1"]);
+    assert_eq!(cli(&["ref", "foo"]).0, expected);
+    cli(&["cache", "gc", "--keep", "0"]);
+    assert_eq!(ranges(), 0);
+}

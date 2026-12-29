@@ -2,11 +2,17 @@
 WITH layers(id) AS (
     SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot = ?1
 ),
+postings AS MATERIALIZED (
+    SELECT blob, line, def FROM tags WHERE symbol = ?2 AND def >= ?3
+    UNION ALL
+    SELECT t.blob, t.line, t.def
+    FROM tag_ranges r CROSS JOIN ranged_tags t
+    WHERE t.bucket = r.id AND t.symbol = ?2 AND t.def >= ?3
+),
 hits AS MATERIALIZED (
     SELECT f.path, t.line, t.def
-    FROM layers l CROSS JOIN tags t CROSS JOIN files f
-    WHERE t.symbol = ?2 AND (t.def = ?3 OR t.def = 1)
-      AND f.snapshot = l.id AND f.blob = t.blob
+    FROM layers l CROSS JOIN postings t CROSS JOIN files f
+    WHERE f.snapshot = l.id AND f.blob = t.blob
       AND (l.id = ?1 OR NOT EXISTS (
           SELECT 1 FROM invalidated i WHERE i.snapshot = ?1 AND i.path = f.path
       ))

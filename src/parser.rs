@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 pub fn output(cmd: &mut Command) -> Result<String> {
@@ -60,35 +61,88 @@ pub struct Blob {
 type Tags = BTreeMap<(String, bool, i64), Vec<u32>>;
 
 pub fn parse(db: &Connection, blobs: &[Blob], jobs: usize) -> Result<()> {
+    let start = Instant::now();
+    let mut waits = Duration::ZERO;
+    let mut writes = Duration::ZERO;
+    let mut git_time = Duration::ZERO;
+    let mut parsing = Duration::ZERO;
+    let mut count = 0;
     const BATCH: usize = 128;
-    let mut insert = db.prepare("INSERT INTO tags VALUES(?,?,?,?)")?;
-    for group in blobs.chunks(BATCH * jobs) {
-        std::thread::scope(|scope| -> Result<()> {
-            let workers: Vec<_> = group
-                .chunks(BATCH)
-                .map(|batch| scope.spawn(move || parse_batch(batch)))
-                .collect();
-            for worker in workers {
-                let tags = worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("parser worker panicked"))??;
-                for ((symbol, def, id), mut lines) in tags {
-                    insert.execute(rusqlite::params![
-                        symbol,
-                        def,
-                        id,
-                        crate::lines::pack(&mut lines)
-                    ])?;
+    const RANGE: i64 = 1024;
+    let mut add_range = db.prepare("INSERT OR IGNORE INTO tag_ranges VALUES(?)")?;
+    // Register each range once, even when batches complete out of order.
+    let mut ranges = blobs.iter().map(|b| (b.id - 1) / RANGE).collect::<Vec<_>>();
+    ranges.dedup();
+    for bucket in ranges {
+        add_range.execute([bucket])?;
+    }
+    let mut insert = db.prepare("INSERT INTO ranged_tags VALUES(?,?,?,?,?)")?;
+    // A rendezvous channel bounds memory while allowing the next batch to start
+    // as soon as the writer takes ownership of the previous one.
+    let batches = std::sync::Mutex::new(blobs.chunks(BATCH));
+    std::thread::scope(|scope| -> Result<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        for _ in 0..jobs.min(blobs.len().div_ceil(BATCH)) {
+            let sender = sender.clone();
+            let batches = &batches;
+            scope.spawn(move || {
+                loop {
+                    let next = batches.lock().unwrap().next();
+                    let Some(batch) = next else { break };
+                    if sender.send(parse_batch(batch)).is_err() {
+                        break;
+                    }
                 }
+            });
+        }
+        drop(sender);
+        let mut wait = Instant::now();
+        for result in receiver {
+            waits += wait.elapsed();
+            let (tags, g, p) = result?;
+            git_time += g;
+            parsing += p;
+            let write = Instant::now();
+            count += tags.len();
+            for ((symbol, def, id), mut lines) in tags {
+                let bucket = (id - 1) / RANGE;
+                insert.execute(rusqlite::params![
+                    bucket,
+                    symbol,
+                    def,
+                    id,
+                    crate::lines::pack(&mut lines)
+                ])?;
             }
-            Ok(())
-        })?;
+            writes += write.elapsed();
+            wait = Instant::now();
+        }
+        Ok(())
+    })?;
+    if std::env::var_os("COMMITTAGS_PROFILE").is_some() {
+        eprintln!(
+            "pipeline={:.3?} wait={waits:.3?} sqlite_insert={writes:.3?} rows={count} git_workers={git_time:.3?} parser_workers={parsing:.3?}",
+            start.elapsed()
+        );
     }
     Ok(())
 }
 
-fn parse_batch(blobs: &[Blob]) -> Result<Tags> {
+fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
+    let start = Instant::now();
     let dir = tempfile::tempdir()?;
+    // global -f requires registered source paths. Build GPATH with empty
+    // placeholders so gtags never builds a second full symbol index.
+    let filenames: Vec<_> = blobs
+        .iter()
+        .map(|b| format!("{}.{}", b.id, b.ext))
+        .collect();
+    for name in &filenames {
+        File::create(dir.path().join(name))?;
+    }
+    output(tool("gtags").current_dir(dir.path()))?;
+    let setup = start.elapsed();
+    let fetch = Instant::now();
     let mut git = Command::new("git")
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
@@ -96,7 +150,7 @@ fn parse_batch(blobs: &[Blob]) -> Result<Tags> {
         .spawn()?;
     let mut input = git.stdin.take().unwrap();
     let mut reader = BufReader::new(git.stdout.take().unwrap());
-    for b in blobs {
+    for (b, name) in blobs.iter().zip(&filenames) {
         writeln!(input, "{}", b.oid)?;
         let mut header = String::new();
         reader.read_line(&mut header)?;
@@ -105,7 +159,7 @@ fn parse_batch(blobs: &[Blob]) -> Result<Tags> {
             .strip_prefix(&format!("{} blob ", b.oid))
             .context("missing Git blob")?
             .parse()?;
-        let mut file = File::create(dir.path().join(format!("{}.{}", b.id, b.ext)))?;
+        let mut file = File::create(dir.path().join(name))?;
         ensure!(
             std::io::copy(&mut reader.by_ref().take(size), &mut file)? == size,
             "short Git blob"
@@ -116,15 +170,16 @@ fn parse_batch(blobs: &[Blob]) -> Result<Tags> {
     }
     drop(input);
     ensure!(git.wait()?.success(), "git cat-file failed");
-    output(tool("gtags").current_dir(dir.path()))?;
+    let git_time = fetch.elapsed();
+    let parsing = Instant::now();
     let mut tags = Tags::new();
     for kind in ["-d", "-rs"] {
-        let data =
-            output(
-                tool("global")
-                    .current_dir(dir.path())
-                    .args(["--result=ctags", kind, ".*"]),
-            )?;
+        let data = output(
+            tool("global")
+                .current_dir(dir.path())
+                .args(["--result=ctags", "-f", kind])
+                .args(&filenames),
+        )?;
         for row in data.lines() {
             let mut fields = row.split('\t');
             let symbol = fields.next().unwrap();
@@ -144,5 +199,5 @@ fn parse_batch(blobs: &[Blob]) -> Result<Tags> {
                 .push(line);
         }
     }
-    Ok(tags)
+    Ok((tags, git_time, setup + parsing.elapsed()))
 }
