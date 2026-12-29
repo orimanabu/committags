@@ -52,4 +52,4 @@ committags cache gc --keep 10
 
 同じシンボル・種別・blob の複数行を昇順にまとめ、行番号の差を可変長整数で保存します。旧形式の整数行も読み取れます。既存データは自動再圧縮しません。Phase 3 で作成した DB を古いバージョンから利用しないでください。
 
-[Linux の kernel/ を使った比較結果](docs/benchmarks.md)
+[Linux 全ツリーと kernel/ の性能評価](docs/benchmarks.md)
