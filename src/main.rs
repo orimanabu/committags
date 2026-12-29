@@ -1,3 +1,5 @@
+mod cache;
+mod lines;
 mod parser;
 mod snapshot;
 use anyhow::{Context, Result, ensure};
@@ -11,11 +13,16 @@ use std::{fs, path::Path, process::Command, time::Duration};
 struct Cli {
     #[arg(long, global = true, default_value = "HEAD")]
     rev: String,
+    /// Maximum concurrent parser processes
+    #[arg(short='j',long,global=true,value_parser=clap::value_parser!(u16).range(1..=64))]
+    jobs: Option<u16>,
     #[command(subcommand)]
     command: Action,
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(subcommand)]
+    Cache(cache::Cache),
     /// Build or reuse the index for a revision
     Index,
     /// Find definitions by exact name
@@ -28,8 +35,7 @@ fn git(args: &[&str]) -> Result<String> {
     output(Command::new("git").args(args))
 }
 
-fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn index(tx: &Connection, tree: &str, config: &str, jobs: usize) -> Result<i64> {
     tx.execute("INSERT OR IGNORE INTO configs(value) VALUES(?)", [config])?;
     let config: i64 = tx.query_row("SELECT id FROM configs WHERE value=?", [config], |r| {
         r.get(0)
@@ -45,7 +51,7 @@ fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
         eprintln!("tree={tree} cached=true parsed=0");
         return Ok(id);
     }
-    let plan = snapshot::plan(&tx, tree, config)?;
+    let plan = snapshot::plan(tx, tree, config)?;
     tx.execute(
         "INSERT INTO snapshots(tree,config) VALUES(?,?)",
         params![tree, config],
@@ -84,10 +90,7 @@ fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
         tx.prepare_cached("INSERT INTO files VALUES(?,?,?)")?
             .execute(params![id, blob, path])?;
     }
-    for batch in pending.chunks(1024) {
-        parser::parse(&tx, batch)?;
-    }
-    tx.commit()?;
+    parser::parse(tx, &pending, jobs)?;
     let kind = if plan.base.is_some() { "delta" } else { "full" };
     eprintln!(
         "tree={tree} cached=false parsed={} kind={kind} entries={changed}",
@@ -98,6 +101,16 @@ fn index(db: &mut Connection, tree: &str, config: &str) -> Result<i64> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let common = git(&["rev-parse", "--git-common-dir"])?;
+    let dir = Path::new(common.trim_end_matches('\n')).join("committags");
+    fs::create_dir_all(&dir)?;
+    let mut db = Connection::open(dir.join("metadata.sqlite3"))?;
+    db.busy_timeout(Duration::from_secs(60))?;
+    db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch("PRAGMA mmap_size=268435456; PRAGMA cache_size=-32768;")?;
+    if let Action::Cache(action) = cli.command {
+        return cache::run(&mut db, action);
+    }
     let tree = git(&[
         "rev-parse",
         "--verify",
@@ -106,22 +119,38 @@ fn main() -> Result<()> {
     ])?;
     let tree = tree.trim();
     ensure!(tree.bytes().all(|x| x.is_ascii_hexdigit()), "invalid tree");
-    let common = git(&["rev-parse", "--git-common-dir"])?;
-    let dir = Path::new(common.trim_end_matches('\n')).join("committags");
-    fs::create_dir_all(&dir)?;
-    let mut db = Connection::open(dir.join("metadata.sqlite3"))?;
-    db.busy_timeout(Duration::from_secs(60))?;
-    db.execute_batch(include_str!("schema.sql"))?;
-    let id = index(&mut db, tree, &parser::config()?)?;
-    let (symbol, def) = match cli.command {
-        Action::Index => return Ok(()),
-        Action::Def { symbol } => (symbol, true),
-        Action::Ref { symbol } => (symbol, false),
+    let jobs = cli
+        .jobs
+        .map(usize::from)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
+    let config = parser::config()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = index(&tx, tree, &config, jobs)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO visits SELECT ?,coalesce(max(sequence),0)+1 FROM visits",
+        [id],
+    )?;
+    let hits = match cli.command {
+        Action::Index => Vec::new(),
+        Action::Cache(_) => unreachable!(),
+        Action::Def { symbol } => search(&tx, id, symbol, true)?,
+        Action::Ref { symbol } => search(&tx, id, symbol, false)?,
     };
+    tx.commit()?;
+    for (path, lines) in hits {
+        for line in lines {
+            println!("{path}:{line}");
+        }
+    }
+    Ok(())
+}
+
+fn search(db: &Connection, id: i64, symbol: String, def: bool) -> Result<Vec<(String, Vec<u32>)>> {
+    let mut hits = Vec::new();
     let mut stmt = db.prepare(include_str!("search.sql"))?;
     let mut rows = stmt.query(params![id, symbol, def])?;
     while let Some(row) = rows.next()? {
-        println!("{}:{}", row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+        hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
     }
-    Ok(())
+    Ok(hits)
 }

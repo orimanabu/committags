@@ -164,4 +164,50 @@ fn delta_layers_and_full_fallback() {
             .1
             .contains("cached=true parsed=0")
     );
+    cli(&["index"]);
+    let preview = cli(&["cache", "gc", "--keep", "1", "--dry-run"]).0;
+    assert!(preview.contains("remove_snapshots=4"));
+    assert!(preview.contains("full=2 delta=4"));
+    let report = cli(&["cache", "gc", "--keep", "1"]).0;
+    assert!(report.contains("full=1 delta=1 blobs=4"));
+    assert_eq!(cli(&["ref", "foo"]).0, "added.c:1\nmain.c:1\n");
+    assert!(
+        cli(&["cache", "gc", "--keep", "0"])
+            .0
+            .contains("full=0 delta=0 blobs=0")
+    );
+    assert!(cli(&["index"]).1.contains("parsed=4 kind=full"));
+}
+
+#[test]
+fn parallel_and_serial_indexes_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| command(root, "git", args);
+    let cli = |args: &[&str]| command(root, env!("CARGO_BIN_EXE_committags"), args);
+    git(&["init"]);
+    fs::write(root.join("def.c"), "int foo(void){return 0;}\n").unwrap();
+    for i in 0..130 {
+        fs::write(
+            root.join(format!("{i}.c")),
+            format!("int f{i}(void){{\n foo();\n return foo();\n}}\n"),
+        )
+        .unwrap();
+    }
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--no-gpg-sign",
+        "-m",
+        "Add multiple parser batches",
+    ]);
+    let serial = cli(&["ref", "foo", "-j", "1"]).0;
+    assert_eq!(serial.lines().count(), 260);
+    assert!(serial.starts_with("0.c:2\n0.c:3\n"));
+    cli(&["cache", "gc", "--keep", "0"]);
+    assert_eq!(cli(&["ref", "foo", "-j", "2"]).0, serial);
 }

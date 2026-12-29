@@ -27,3 +27,7 @@ CREATE TABLE IF NOT EXISTS full_sizes (
     snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id),
     file_count INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS visits (
+    snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id),
+    sequence INTEGER NOT NULL UNIQUE
+);

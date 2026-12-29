@@ -1,0 +1,11 @@
+DELETE FROM invalidated WHERE snapshot NOT IN retained;
+DELETE FROM deltas WHERE snapshot NOT IN retained;
+DELETE FROM full_sizes WHERE snapshot NOT IN retained;
+DELETE FROM visits WHERE snapshot NOT IN retained;
+DELETE FROM files WHERE snapshot NOT IN retained;
+DELETE FROM snapshots WHERE id NOT IN retained;
+CREATE TEMP TABLE live_blobs(id INTEGER PRIMARY KEY);
+INSERT OR IGNORE INTO live_blobs SELECT blob FROM files;
+DELETE FROM tags WHERE blob NOT IN live_blobs;
+DELETE FROM blobs WHERE id NOT IN live_blobs;
+DELETE FROM configs WHERE id NOT IN (SELECT config FROM snapshots);

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
@@ -56,10 +57,37 @@ pub struct Blob {
     pub ext: String,
 }
 
-pub fn parse(db: &Connection, blobs: &[Blob]) -> Result<()> {
-    if blobs.is_empty() {
-        return Ok(());
+type Tags = BTreeMap<(String, bool, i64), Vec<u32>>;
+
+pub fn parse(db: &Connection, blobs: &[Blob], jobs: usize) -> Result<()> {
+    const BATCH: usize = 128;
+    let mut insert = db.prepare("INSERT INTO tags VALUES(?,?,?,?)")?;
+    for group in blobs.chunks(BATCH * jobs) {
+        std::thread::scope(|scope| -> Result<()> {
+            let workers: Vec<_> = group
+                .chunks(BATCH)
+                .map(|batch| scope.spawn(move || parse_batch(batch)))
+                .collect();
+            for worker in workers {
+                let tags = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("parser worker panicked"))??;
+                for ((symbol, def, id), mut lines) in tags {
+                    insert.execute(rusqlite::params![
+                        symbol,
+                        def,
+                        id,
+                        crate::lines::pack(&mut lines)
+                    ])?;
+                }
+            }
+            Ok(())
+        })?;
     }
+    Ok(())
+}
+
+fn parse_batch(blobs: &[Blob]) -> Result<Tags> {
     let dir = tempfile::tempdir()?;
     let mut git = Command::new("git")
         .args(["cat-file", "--batch"])
@@ -89,7 +117,7 @@ pub fn parse(db: &Connection, blobs: &[Blob]) -> Result<()> {
     drop(input);
     ensure!(git.wait()?.success(), "git cat-file failed");
     output(tool("gtags").current_dir(dir.path()))?;
-    let mut insert = db.prepare("INSERT OR IGNORE INTO tags VALUES(?,?,?,?)")?;
+    let mut tags = Tags::new();
     for kind in ["-d", "-rs"] {
         let data =
             output(
@@ -109,9 +137,12 @@ pub fn parse(db: &Connection, blobs: &[Blob]) -> Result<()> {
                 .context("invalid tag path")?
                 .0
                 .parse()?;
-            let line: i64 = fields.next().context("missing line")?.parse()?;
-            insert.execute(rusqlite::params![symbol, kind == "-d", id, line])?;
+            let line: u32 = fields.next().context("missing line")?.parse()?;
+            ensure!(line > 0, "invalid line number");
+            tags.entry((symbol.to_owned(), kind == "-d", id))
+                .or_default()
+                .push(line);
         }
     }
-    Ok(())
+    Ok(tags)
 }
