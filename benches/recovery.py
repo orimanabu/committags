@@ -1,21 +1,22 @@
 """Exercise SQLite rollback after dirty pages have reached disk (Linux only)."""
+import argparse
 import os
 from pathlib import Path
 import signal
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 
 
-def recover(repo, binary):
+def recover(repo, binary, zstd):
+    command = [binary, "--zstd"] if zstd else [binary]
     env = dict(os.environ, TMPDIR=str(repo))
-    db = repo / ".git/committags/metadata.sqlite3"
+    db = repo / ".git/committags" / ("zstd.sqlite3" if zstd else "metadata.sqlite3")
     journal = db.with_name(db.name + "-journal")
 
     def cli(*args):
-        return subprocess.run([binary, *args], cwd=repo, env=env,
+        return subprocess.run([*command, *args], cwd=repo, env=env,
                               capture_output=True, check=True)
 
     # Seed a smaller tree from the same Linux checkout.
@@ -25,7 +26,7 @@ def recover(repo, binary):
     assert before.stdout
     size = db.stat().st_size
     deadline = time.monotonic() + 120
-    with subprocess.Popen([binary, "index"], cwd=repo, env=env,
+    with subprocess.Popen([*command, "index"], cwd=repo, env=env,
                           start_new_session=True) as writer:
         try:
             while writer.poll() is None:
@@ -58,8 +59,12 @@ def recover(repo, binary):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--zstd", action="store_true")
+    args = parser.parse_args()
     target = Path(__file__).resolve().parents[1] / "target"
     with tempfile.TemporaryDirectory(dir=target) as tmp:
         subprocess.run(["git", "clone", "--shared", "--no-checkout", "-q",
-                        Path(sys.argv[1]).resolve(), tmp], check=True)
-        recover(Path(tmp), target / "release/committags")
+                        args.source.resolve(), tmp], check=True)
+        recover(Path(tmp), target / "release/committags", args.zstd)

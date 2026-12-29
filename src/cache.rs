@@ -14,7 +14,11 @@ pub enum Cache {
     },
 }
 
-pub fn run(db: &mut Connection, action: Cache) -> Result<()> {
+pub fn run(
+    db: &mut Connection,
+    action: Cache,
+    options: Option<crate::blocks::Options>,
+) -> Result<()> {
     if let Cache::Gc { keep, dry_run } = action {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TEMP TABLE retained(id INTEGER PRIMARY KEY);")?;
@@ -31,6 +35,9 @@ pub fn run(db: &mut Connection, action: Cache) -> Result<()> {
         println!("dry_run={dry_run} remove_snapshots={removed}");
         if !dry_run {
             tx.execute_batch(include_str!("gc.sql"))?;
+            if let Some(opt) = options {
+                crate::blocks::gc(&tx, opt.level)?;
+            }
             tx.commit()?;
             db.execute_batch("VACUUM")?;
         }

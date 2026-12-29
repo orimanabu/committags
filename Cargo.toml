@@ -9,3 +9,4 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
+zstd = { version = "0.13", default-features = false }

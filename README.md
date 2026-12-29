@@ -76,3 +76,32 @@ python3 benches/recovery.py /path/to/linux
 ```
 
 履歴測定は指定した clone の HEAD から第一親を遡ります。復旧試験は Linux 上で一時 clone の索引構築用プロセスグループだけを強制終了します。いずれも [測定結果と条件](docs/benchmarks.md) を参照してください。
+
+## 実験版の zstd 圧縮
+
+`experiment/zstd-blocks` では `--zstd` を付けると Git common directory の `committags/zstd.sqlite3` を使います。通常版の `metadata.sqlite3` とは独立しており、初回は既存キャッシュがあっても解析します。両方式を使うと両方の DB がディスクを消費します。
+
+```sh
+committags --zstd index
+committags --zstd def schedule
+committags --zstd ref schedule --rev HEAD~100
+committags --zstd cache stats
+committags --zstd cache gc --keep 10 --dry-run
+```
+
+圧縮前のブロックサイズの目安は `--block-kib`（1～1024、既定 16）、圧縮レベルは `--zstd-level`（1～19、既定 3）で指定します。設定は新たに書くブロックに適用します。設定を変えても既存の索引は再利用します。GC で一部のタグを除去したブロックはその時の圧縮レベルで再圧縮します。
+
+```sh
+committags --zstd --block-kib 64 --zstd-level 6 index
+```
+
+従来の行番号圧縮のみを使う通常版と比較する場合は、対象リポジトリを別途用意し、このプロジェクトのルートで次のコマンドを実行します。各スクリプトは対象の Git オブジェクトを共有する一時 clone を作成します。
+
+```sh
+cargo build --release --locked
+python3 benches/zstd.py /path/to/linux
+python3 benches/recovery.py /path/to/linux --zstd
+python3 benches/history.py /path/to/linux --zstd --count 1000
+```
+
+詳細は [圧縮ブロックの保存形式](docs/storage-format.md) と [測定結果](docs/benchmarks.md) を参照してください。

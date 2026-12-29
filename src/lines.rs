@@ -8,6 +8,16 @@ pub fn pack(lines: &mut [u32]) -> Value {
         return Value::Integer(lines[0].into());
     }
     let mut data = Vec::with_capacity(lines.len());
+    append_sorted(lines, &mut data);
+    Value::Blob(data)
+}
+
+pub fn encode_gaps(lines: &mut [u32], data: &mut Vec<u8>) {
+    lines.sort_unstable();
+    append_sorted(lines, data);
+}
+
+fn append_sorted(lines: &[u32], data: &mut Vec<u8>) {
     let mut prev = 0;
     for &line in lines.iter() {
         let mut gap = line - prev;
@@ -21,7 +31,6 @@ pub fn pack(lines: &mut [u32]) -> Value {
         }
         data.push(gap as u8);
     }
-    Value::Blob(data)
 }
 
 pub fn unpack(value: ValueRef<'_>) -> Result<Vec<u32>> {

@@ -58,9 +58,18 @@ pub struct Blob {
     pub ext: String,
 }
 
-type Tags = BTreeMap<(String, bool, i64), Vec<u32>>;
+pub(crate) type Tags = BTreeMap<(String, bool, i64), Vec<u32>>;
+enum Batch {
+    Rows(Tags),
+    Blocks(Vec<crate::blocks::Block>),
+}
 
-pub fn parse(db: &Connection, blobs: &[Blob], jobs: usize) -> Result<()> {
+pub fn parse(
+    db: &Connection,
+    blobs: &[Blob],
+    jobs: usize,
+    opt: Option<crate::blocks::Options>,
+) -> Result<()> {
     let start = Instant::now();
     let mut waits = Duration::ZERO;
     let mut writes = Duration::ZERO;
@@ -69,12 +78,14 @@ pub fn parse(db: &Connection, blobs: &[Blob], jobs: usize) -> Result<()> {
     let mut count = 0;
     const BATCH: usize = 128;
     const RANGE: i64 = 1024;
-    let mut add_range = db.prepare("INSERT OR IGNORE INTO tag_ranges VALUES(?)")?;
-    // Register each range once, even when batches complete out of order.
-    let mut ranges = blobs.iter().map(|b| (b.id - 1) / RANGE).collect::<Vec<_>>();
-    ranges.dedup();
-    for bucket in ranges {
-        add_range.execute([bucket])?;
+    if opt.is_none() {
+        let mut add_range = db.prepare("INSERT OR IGNORE INTO tag_ranges VALUES(?)")?;
+        // Register each range once, even when batches complete out of order.
+        let mut ranges = blobs.iter().map(|b| (b.id - 1) / RANGE).collect::<Vec<_>>();
+        ranges.dedup();
+        for bucket in ranges {
+            add_range.execute([bucket])?;
+        }
     }
     let mut insert = db.prepare("INSERT INTO ranged_tags VALUES(?,?,?,?,?)")?;
     // A rendezvous channel bounds memory while allowing the next batch to start
@@ -89,7 +100,18 @@ pub fn parse(db: &Connection, blobs: &[Blob], jobs: usize) -> Result<()> {
                 loop {
                     let next = batches.lock().unwrap().next();
                     let Some(batch) = next else { break };
-                    if sender.send(parse_batch(batch)).is_err() {
+                    let parsed = parse_batch(batch).and_then(|(tags, g, p)| -> Result<_> {
+                        let count = tags.len();
+                        let start = Instant::now();
+                        let data = match opt {
+                            Some(opt) => {
+                                Batch::Blocks(crate::blocks::encode(tags, batch[0].id, opt)?)
+                            }
+                            None => Batch::Rows(tags),
+                        };
+                        Ok((data, g, p + start.elapsed(), count))
+                    });
+                    if sender.send(parsed).is_err() {
                         break;
                     }
                 }
@@ -99,20 +121,25 @@ pub fn parse(db: &Connection, blobs: &[Blob], jobs: usize) -> Result<()> {
         let mut wait = Instant::now();
         for result in receiver {
             waits += wait.elapsed();
-            let (tags, g, p) = result?;
+            let (data, g, p, rows) = result?;
             git_time += g;
             parsing += p;
             let write = Instant::now();
-            count += tags.len();
-            for ((symbol, def, id), mut lines) in tags {
-                let bucket = (id - 1) / RANGE;
-                insert.execute(rusqlite::params![
-                    bucket,
-                    symbol,
-                    def,
-                    id,
-                    crate::lines::pack(&mut lines)
-                ])?;
+            count += rows;
+            match data {
+                Batch::Blocks(blocks) => crate::blocks::store(db, blocks)?,
+                Batch::Rows(tags) => {
+                    for ((symbol, def, id), mut lines) in tags {
+                        let bucket = (id - 1) / RANGE;
+                        insert.execute(rusqlite::params![
+                            bucket,
+                            symbol,
+                            def,
+                            id,
+                            crate::lines::pack(&mut lines)
+                        ])?;
+                    }
+                }
             }
             writes += write.elapsed();
             wait = Instant::now();

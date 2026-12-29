@@ -3,6 +3,8 @@ WITH layers(id) AS (
     SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot = ?1
 ),
 postings AS MATERIALIZED (
+    SELECT blob,line,def FROM matches
+    UNION ALL
     SELECT blob, line, def FROM tags WHERE symbol = ?2 AND def >= ?3
     UNION ALL
     SELECT t.blob, t.line, t.def
