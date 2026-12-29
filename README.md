@@ -62,3 +62,17 @@ committags cache gc --keep 10
 - `git_workers` と `parser_workers` は各ワーカーの所要時間の合計で、並列実行時には経過時間を超える場合があります。
 
 新規タグは blob ID 1,024 件ごとの範囲に分けて保存します。旧形式のタグも同時に検索できるため、既存キャッシュの削除は不要です。新形式の書き込み後は、同じキャッシュを使うすべての worktree で更新版を利用してください。旧版は新規タグを読み取れません。
+
+## 履歴・復旧テスト
+
+`cargo test --locked` で、2 つの worktree からの同時検索、merge と revert、同一 tree の再利用、索引構築中の強制終了からの復旧（Unix）を検証できます。
+
+Linux カーネルのローカル clone を使った大規模な検証には Python 3 が必要です。以下のスクリプトはそれぞれ target 以下に一時 clone を作り、終了時に削除します。元のリポジトリの作業ツリーやキャッシュは変更しません。
+
+```sh
+cargo build --release --locked
+python3 benches/history.py /path/to/linux --count 1000
+python3 benches/recovery.py /path/to/linux
+```
+
+履歴測定は指定した clone の HEAD から第一親を遡ります。復旧試験は Linux 上で一時 clone の索引構築用プロセスグループだけを強制終了します。いずれも [測定結果と条件](docs/benchmarks.md) を参照してください。
