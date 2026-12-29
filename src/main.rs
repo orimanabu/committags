@@ -23,7 +23,7 @@ struct Cli {
     /// Compression level for newly indexed blobs
     #[arg(long,global=true,default_value_t=3,requires="zstd",value_parser=clap::value_parser!(i32).range(1..=19))]
     zstd_level: i32,
-    /// Maximum concurrent parser processes
+    /// Maximum concurrent parser or block reader workers
     #[arg(short='j',long,global=true,value_parser=clap::value_parser!(u16).range(1..=64))]
     jobs: Option<u16>,
     #[command(subcommand)]
@@ -115,16 +115,10 @@ fn index(
     Ok(id)
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let common = git(&["rev-parse", "--git-common-dir"])?;
-    let dir = Path::new(common.trim_end_matches('\n')).join("committags");
+fn open_db(common: &str, compressed: bool) -> Result<Connection> {
+    let dir = Path::new(common).join("committags");
     fs::create_dir_all(&dir)?;
-    let opt = cli.zstd.then_some(blocks::Options {
-        bytes: usize::from(cli.block_kib) * 1024,
-        level: cli.zstd_level,
-    });
-    let mut db = Connection::open(dir.join(if cli.zstd {
+    let mut db = Connection::open(dir.join(if compressed {
         "zstd.sqlite3"
     } else {
         "metadata.sqlite3"
@@ -132,36 +126,63 @@ fn main() -> Result<()> {
     db.busy_timeout(Duration::from_secs(60))?;
     db.execute_batch(include_str!("schema.sql"))?;
     db.execute_batch("PRAGMA mmap_size=268435456; PRAGMA cache_size=-32768;")?;
-    if cli.zstd {
-        db.execute_batch(include_str!("blocks.sql"))?;
+    if compressed {
+        blocks::initialize(&mut db)?;
     }
+    Ok(db)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let opt = cli.zstd.then_some(blocks::Options {
+        bytes: usize::from(cli.block_kib) * 1024,
+        level: cli.zstd_level,
+    });
+    // Cache maintenance must also work on an unborn branch.
     if let Action::Cache(action) = cli.command {
+        let common = git(&["rev-parse", "--git-common-dir"])?;
+        let mut db = open_db(common.trim_end_matches('\n'), cli.zstd)?;
         return cache::run(&mut db, action, opt);
     }
-    let tree = git(&[
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        &format!("{}^{{tree}}", cli.rev),
-    ])?;
-    let tree = tree.trim();
-    ensure!(tree.bytes().all(|x| x.is_ascii_hexdigit()), "invalid tree");
+    let (common, tree, config) = std::thread::scope(|scope| -> Result<_> {
+        let probe = scope.spawn(parser::config);
+        let output = git(&[
+            "rev-parse",
+            "--git-common-dir",
+            "--verify",
+            "--end-of-options",
+            &format!("{}^{{tree}}", cli.rev),
+        ])?;
+        let (common, tree) = output
+            .trim_end()
+            .rsplit_once('\n')
+            .context("missing Git tree")?;
+        ensure!(
+            !tree.is_empty() && tree.bytes().all(|x| x.is_ascii_hexdigit()),
+            "invalid tree"
+        );
+        let config = probe
+            .join()
+            .map_err(|_| anyhow::anyhow!("configuration probe panicked"))??;
+        Ok((common.to_owned(), tree.to_owned(), config))
+    })?;
+    let mut db = open_db(&common, cli.zstd)?;
     let jobs = cli
         .jobs
         .map(usize::from)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
-    let config = parser::config()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = index(&tx, tree, &config, jobs, opt)?;
+    let id = index(&tx, &tree, &config, jobs, opt)?;
     tx.execute(
-        "INSERT OR REPLACE INTO visits SELECT ?,coalesce(max(sequence),0)+1 FROM visits",
+        "INSERT OR REPLACE INTO visits SELECT ?1,coalesce(max(sequence),0)+1 FROM visits
+        HAVING ?1 IS NOT (SELECT snapshot FROM visits ORDER BY sequence DESC LIMIT 1)",
         [id],
     )?;
     let hits = match cli.command {
         Action::Index => Vec::new(),
         Action::Cache(_) => unreachable!(),
-        Action::Def { symbol } => search(&tx, id, symbol, true, cli.zstd)?,
-        Action::Ref { symbol } => search(&tx, id, symbol, false, cli.zstd)?,
+        Action::Def { symbol } => search(&tx, id, symbol, true, cli.zstd, jobs)?,
+        Action::Ref { symbol } => search(&tx, id, symbol, false, cli.zstd, jobs)?,
     };
     tx.commit()?;
     for (path, lines) in hits {
@@ -178,11 +199,12 @@ fn search(
     symbol: String,
     def: bool,
     compressed: bool,
+    jobs: usize,
 ) -> Result<Vec<(String, Vec<u32>)>> {
     let mut hits = Vec::new();
     db.execute_batch("CREATE TEMP TABLE matches(blob INTEGER,line BLOB,def INTEGER)")?;
     if compressed {
-        blocks::lookup(db, &symbol, def)?;
+        blocks::lookup(db, &symbol, def, jobs)?;
     }
     let mut stmt = db.prepare(include_str!("search.sql"))?;
     let mut rows = stmt.query(params![id, symbol, def])?;

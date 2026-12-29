@@ -106,13 +106,60 @@ pub fn encode(tags: Tags, base: i64, opt: Options) -> Result<Vec<Block>> {
     Ok(blocks)
 }
 
-pub fn store(db: &Connection, blocks: Vec<Block>) -> Result<()> {
-    let mut stmt =
-        db.prepare_cached("INSERT INTO blocks(first,last,base,filter,data) VALUES(?,?,?,?,?)")?;
-    for b in blocks {
-        stmt.execute(params![b.first, b.last, b.base, b.filter, b.data])?;
+pub fn initialize(db: &mut Connection) -> Result<()> {
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let legacy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('blocks') WHERE name='data')",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS bounds; ALTER TABLE blocks RENAME TO inline_blocks;",
+        )?;
+    }
+    tx.execute_batch(include_str!("blocks.sql"))?;
+    if legacy {
+        tx.execute_batch(
+            "INSERT INTO payloads SELECT id,data FROM inline_blocks;
+            INSERT INTO blocks SELECT id,first,last,base,filter FROM inline_blocks;
+            DROP TABLE inline_blocks;",
+        )?;
+    }
+    tx.commit()?;
+    if legacy {
+        // Reclaim the old inline table's pages after the atomic migration.
+        db.execute_batch("VACUUM")?;
     }
     Ok(())
+}
+
+// Write compressed data immediately. Publish the much smaller directory in
+// one pass so its pages stay together even when payloads span many pages.
+#[derive(Default)]
+pub struct Directory(Vec<(i64, String, String, i64, Vec<u8>)>);
+
+impl Directory {
+    pub fn store(&mut self, db: &Connection, blocks: Vec<Block>) -> Result<()> {
+        let mut payload = db.prepare_cached("INSERT INTO payloads(data) VALUES(?)")?;
+        for b in blocks {
+            let id = payload.insert([b.data])?;
+            self.0.push((id, b.first, b.last, b.base, b.filter));
+        }
+        Ok(())
+    }
+    pub fn publish(self, db: &Connection) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut stmt =
+            db.prepare("INSERT INTO blocks(id,first,last,base,filter) VALUES(?,?,?,?,?)")?;
+        for row in self.0 {
+            stmt.execute(row)?;
+        }
+        Ok(())
+    }
 }
 
 fn field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8]> {
@@ -128,11 +175,15 @@ fn field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8]> {
 fn visit(
     mut raw: &[u8],
     base: i64,
+    target: Option<&[u8]>,
     mut f: impl FnMut(&[u8], i64, bool, &[u8], &[u8]) -> Result<()>,
 ) -> Result<()> {
     while !raw.is_empty() {
         let start = raw;
         let name = field(&mut raw)?;
+        if target.is_some_and(|wanted| name > wanted) {
+            break;
+        }
         let (&flags, rest) = raw.split_first().context("missing blob offset")?;
         raw = rest;
         let gaps = field(&mut raw)?;
@@ -151,36 +202,98 @@ fn visit(
     Ok(())
 }
 
-pub fn lookup(db: &Connection, symbol: &str, defs_only: bool) -> Result<()> {
+pub fn lookup(db: &Connection, symbol: &str, defs_only: bool, jobs: usize) -> Result<()> {
     let mut insert = db.prepare("INSERT INTO matches VALUES(?,?,?)")?;
     let definition = key(symbol.as_bytes(), true);
     let reference = key(symbol.as_bytes(), false);
-    let mut stmt = db.prepare("SELECT id,base,filter FROM blocks WHERE first<=?1 AND last>=?1")?;
-    let mut data = db.prepare("SELECT data FROM blocks WHERE id=?")?;
+    let mut stmt = db.prepare("SELECT base,filter,id FROM blocks WHERE first<=?1 AND last>=?1")?;
+    let mut payload = db.prepare("SELECT data FROM payloads WHERE id=?")?;
     let mut rows = stmt.query([symbol])?;
-    let mut decoder = Decompressor::new()?;
+    // Limit queued payloads for common names across very long histories.
+    let mut work = Vec::new();
+    let mut queued = 0;
     while let Some(row) = rows.next()? {
-        let bits = row.get_ref(2)?.as_blob()?;
+        let bits = row.get_ref(1)?.as_blob()?;
         ensure!(!bits.is_empty(), "empty filter");
         let may_contain = |h| positions(h, bits.len()).all(|(i, m)| bits[i] & m != 0);
-        if !may_contain(definition) && (defs_only || !may_contain(reference)) {
-            continue;
+        if may_contain(definition) || (!defs_only && may_contain(reference)) {
+            let data: Vec<u8> = payload.query_row([row.get::<_, i64>(2)?], |r| r.get(0))?;
+            queued += data.len();
+            work.push((row.get(0)?, data));
+            if queued >= 8 * 1024 * 1024 {
+                decode_batch(&mut insert, &work, symbol, defs_only, jobs)?;
+                work.clear();
+                queued = 0;
+            }
         }
-        let mut payload = data.query([row.get::<_, i64>(0)?])?;
-        let compressed = payload
-            .next()?
-            .context("missing block")?
-            .get_ref(0)?
-            .as_blob()?;
-        let raw = decoder.decompress(compressed, MAX_RAW)?;
-        visit(&raw, row.get(1)?, |name, id, def, gaps, _| {
-            if name == symbol.as_bytes() && (def || !defs_only) {
+    }
+    decode_batch(&mut insert, &work, symbol, defs_only, jobs)
+}
+
+type Payload = (i64, Vec<u8>);
+type Hit = (i64, Vec<u8>, bool);
+
+fn decode_chunk(chunk: &[Payload], symbol: &str, defs_only: bool) -> Result<Vec<Hit>> {
+    let mut decoder = Decompressor::new()?;
+    let mut raw = Vec::new();
+    let mut found = Vec::new();
+    for (base, data) in chunk {
+        let size = zstd::zstd_safe::get_frame_content_size(data)
+            .ok()
+            .flatten()
+            .context("invalid zstd block size")?;
+        ensure!(size <= MAX_RAW as u64, "oversized block");
+        raw.clear();
+        raw.reserve(size as usize);
+        decoder.decompress_to_buffer(data, &mut raw)?;
+        visit(
+            &raw,
+            *base,
+            Some(symbol.as_bytes()),
+            |name, id, def, gaps, _| {
+                if name == symbol.as_bytes() && (def || !defs_only) {
+                    found.push((id, gaps.to_vec(), def));
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(found)
+}
+
+fn decode_batch(
+    insert: &mut rusqlite::Statement<'_>,
+    work: &[Payload],
+    symbol: &str,
+    defs_only: bool,
+    jobs: usize,
+) -> Result<()> {
+    if work.is_empty() {
+        return Ok(());
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let chunk_size = work.len().div_ceil(jobs).max(16);
+        let mut chunks = work.chunks(chunk_size);
+        let first = chunks.next().unwrap_or_default();
+        let handles: Vec<_> = chunks
+            .map(|chunk| scope.spawn(move || decode_chunk(chunk, symbol, defs_only)))
+            .collect();
+        let mut store = |hits: Vec<Hit>| -> Result<()> {
+            for (id, gaps, def) in hits {
                 insert.execute(params![id, gaps, def])?;
             }
             Ok(())
-        })?;
-    }
-    Ok(())
+        };
+        store(decode_chunk(first, symbol, defs_only)?)?;
+        for handle in handles {
+            store(
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("block reader panicked"))??,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 // Remove dead postings before SQLite can reuse deleted blob IDs. A block's
@@ -191,12 +304,14 @@ pub fn gc(db: &Connection, level: i32) -> Result<()> {
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     if live.is_empty() {
-        db.execute("DELETE FROM blocks", [])?;
+        db.execute("DELETE FROM payloads", [])?;
         return Ok(());
     }
     let mut decoder = Decompressor::new()?;
     let mut encoder = Compressor::new(level)?;
-    let mut read = db.prepare("SELECT id,base,data FROM blocks WHERE id>? ORDER BY id LIMIT 1")?;
+    let mut read = db.prepare(
+        "SELECT id,base,data FROM blocks JOIN payloads USING(id) WHERE id>? ORDER BY id LIMIT 1",
+    )?;
     let mut cursor = 0i64;
     loop {
         let mut rows = read.query([cursor])?;
@@ -206,17 +321,17 @@ pub fn gc(db: &Connection, level: i32) -> Result<()> {
         let raw = decoder.decompress(row.get_ref(2)?.as_blob()?, MAX_RAW)?;
         drop(rows);
         let mut kept = Vec::new();
-        visit(&raw, base, |_, id, _, _, record| {
+        visit(&raw, base, None, |_, id, _, _, record| {
             if live.contains(&id) {
                 kept.extend_from_slice(record);
             }
             Ok(())
         })?;
         if kept.is_empty() {
-            db.execute("DELETE FROM blocks WHERE id=?", [cursor])?;
+            db.execute("DELETE FROM payloads WHERE id=?", [cursor])?;
         } else if kept.len() != raw.len() {
             db.execute(
-                "UPDATE blocks SET data=? WHERE id=?",
+                "UPDATE payloads SET data=? WHERE id=?",
                 params![encoder.compress(&kept)?, cursor],
             )?;
         }
@@ -251,10 +366,12 @@ mod tests {
             },
         )?;
         assert!(blocks.len() > 1);
-        store(&db, blocks)?;
+        let mut directory = Directory::default();
+        directory.store(&db, blocks)?;
+        directory.publish(&db)?;
         for defs_only in [true, false] {
             db.execute("DELETE FROM matches", [])?;
-            lookup(&db, "same", defs_only)?;
+            lookup(&db, "same", defs_only, 4)?;
             let mut stmt = db.prepare("SELECT blob,line,def FROM matches ORDER BY def,blob")?;
             let mut rows = stmt.query([])?;
             let mut count = 0;
@@ -280,7 +397,7 @@ mod tests {
             b"foo\0\x80\x01",
             b"foo\0\x80\0",
         ] {
-            assert!(visit(raw, 1, |_, _, _, _, _| Ok(())).is_err());
+            assert!(visit(raw, 1, None, |_, _, _, _, _| Ok(())).is_err());
         }
     }
 }

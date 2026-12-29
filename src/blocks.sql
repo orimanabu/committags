@@ -1,9 +1,12 @@
-CREATE TABLE IF NOT EXISTS blocks (
+CREATE TABLE IF NOT EXISTS payloads (
     id INTEGER PRIMARY KEY,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blocks (
+    id INTEGER PRIMARY KEY REFERENCES payloads(id) ON DELETE CASCADE,
     first TEXT NOT NULL,
     last TEXT NOT NULL,
     base INTEGER NOT NULL,
-    filter BLOB NOT NULL,
-    data BLOB NOT NULL
+    filter BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bounds ON blocks(first,last);

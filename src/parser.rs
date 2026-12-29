@@ -42,13 +42,25 @@ fn tool(name: &str) -> Command {
 pub fn config() -> Result<String> {
     let dir = tempfile::tempdir()?;
     let mut key = String::from("v1");
-    for (name, arg) in [
+    let commands = [
         ("global", "--version"),
         ("gtags", "--version"),
         ("gtags", "--config"),
-    ] {
-        key.push_str(&output(tool(name).current_dir(dir.path()).arg(arg))?);
-    }
+    ];
+    // Preserve the cache key order even if the probes finish out of order.
+    std::thread::scope(|scope| -> Result<()> {
+        let path = dir.path();
+        let probes = commands
+            .map(|(name, arg)| scope.spawn(move || output(tool(name).current_dir(path).arg(arg))));
+        for probe in probes {
+            key.push_str(
+                &probe
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("configuration probe panicked"))??,
+            );
+        }
+        Ok(())
+    })?;
     Ok(key)
 }
 
@@ -76,6 +88,7 @@ pub fn parse(
     let mut git_time = Duration::ZERO;
     let mut parsing = Duration::ZERO;
     let mut count = 0;
+    let mut directory = crate::blocks::Directory::default();
     const BATCH: usize = 128;
     const RANGE: i64 = 1024;
     if opt.is_none() {
@@ -127,7 +140,7 @@ pub fn parse(
             let write = Instant::now();
             count += rows;
             match data {
-                Batch::Blocks(blocks) => crate::blocks::store(db, blocks)?,
+                Batch::Blocks(blocks) => directory.store(db, blocks)?,
                 Batch::Rows(tags) => {
                     for ((symbol, def, id), mut lines) in tags {
                         let bucket = (id - 1) / RANGE;
@@ -146,6 +159,9 @@ pub fn parse(
         }
         Ok(())
     })?;
+    let publish = Instant::now();
+    directory.publish(db)?;
+    writes += publish.elapsed();
     if std::env::var_os("COMMITTAGS_PROFILE").is_some() {
         eprintln!(
             "pipeline={:.3?} wait={waits:.3?} sqlite_insert={writes:.3?} rows={count} git_workers={git_time:.3?} parser_workers={parsing:.3?}",
