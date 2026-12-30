@@ -1,10 +1,10 @@
 # committags
 
-Git にコミットされた C/C++ の定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。未コミットの編集は検索対象に含まれません。
+Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。未コミットの編集は検索対象に含まれません。
 
 ## 使い方
 
-Rust（edition 2024 対応）、Git、GNU Global の `gtags` と `global` が必要です。SQLite はビルド時に組み込まれます。
+ビルドには Rust（edition 2024 対応）と C コンパイラ、実行には Git が必要です。SQLite と Tree-sitter はビルド時に組み込まれます。既定の C/C++ 検索には GNU Global の `gtags` と `global` も必要です。
 
 このディレクトリで `cargo install --path . --locked` を実行し、検索対象の Git リポジトリ内で使用します。
 
@@ -17,11 +17,38 @@ committags def schedule --rev v6.12
 
 索引は初回検索時にも作成されます。標準出力にリポジトリルートからの相対パスと行番号を `path:line` 形式で、標準エラーに tree ID、索引の再利用有無、解析した blob 数を表示します。該当なしの場合は標準出力が空になります。
 
+## Tree-sitter による多言語検索（案 A）
+
+`--parser tree-sitter` を指定すると GNU Global、Universal Ctags、Python を使わずに解析・検索できます。インデックス作成と検索で同じオプションを指定してください。
+
+```sh
+committags --parser tree-sitter index
+committags --parser tree-sitter def parse_batch
+committags --parser tree-sitter ref parse_batch --rev HEAD~1
+committags --parser tree-sitter --zstd def parse_batch
+```
+
+| 文法 | 拡張子 |
+|---|---|
+| C | .c、.h |
+| C++ | .cpp、.cc、.cxx、.c++、.hpp、.hh、.hxx、.C、.H |
+| Go | .go |
+| Rust | .rs |
+| JavaScript / JSX | .js、.jsx、.mjs、.cjs |
+| TypeScript | .ts、.mts、.cts |
+| TSX | .tsx |
+
+Git blob をメモリ上で直接解析します。ワーカーごとにパーサーとコンパイル済みクエリを再利用します。文法に付属するタグクエリに [独自クエリ](queries/) を加え、C/C++ の関数呼び出し、Rust の修飾付き呼び出し、JSX/TSX のコンポーネント参照なども抽出します。
+
+- 同じ SQLite DB 内でパーサーごとに索引を分けます。Tree-sitter 関連のロック済みパッケージ情報と追加クエリの内容を解析設定に含めます。省略時の `--parser global` は従来の索引を再利用します。`--zstd` の DB は通常版と別です。
+- 参照は呼び出しを中心に構文から抽出します。すべての識別子を網羅する保証はなく、GNU Global と検索結果が異なることがあります。関数のプロトタイプも定義に含まれる場合があります。言語や型、スコープによる同名シンボルの区別は行いません。
+- 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
+
 ## 現在の実装
 
 - SQLite DB を Git common directory の `committags/metadata.sqlite3` に保存し、worktree 間で共有します。
 - 同一 tree と解析設定の索引を再利用します。異なる tree 間でもblob ID・拡張子・解析設定が一致するタグを共有します。
-- 未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
+- 既定モードでは未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
 - UTF-8 のパスとタグを想定しています。容量管理と GC は未実装です。
 
 ## 完全索引と差分索引

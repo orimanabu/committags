@@ -1,0 +1,131 @@
+use crate::parser::{Blob, Tags, read_blobs};
+use anyhow::{Context, Result};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use tree_sitter_tags::{TagsConfiguration, TagsContext};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Language {
+    C,
+    Cpp,
+    Go,
+    Rust,
+    Javascript,
+    Typescript,
+    Tsx,
+}
+
+const C: &str = include_str!("../queries/c.scm");
+const CPP: &str = include_str!("../queries/cpp.scm");
+const RUST: &str = include_str!("../queries/rust.scm");
+const JSX: &str = include_str!("../queries/jsx.scm");
+
+impl Language {
+    pub fn from_ext(ext: &str) -> Option<Self> {
+        Some(match ext {
+            "c" | "h" => Self::C,
+            "c++" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H" => Self::Cpp,
+            "go" => Self::Go,
+            "rs" => Self::Rust,
+            "js" | "jsx" | "mjs" | "cjs" => Self::Javascript,
+            "ts" | "mts" | "cts" => Self::Typescript,
+            "tsx" => Self::Tsx,
+            _ => return None,
+        })
+    }
+
+    fn compile(self) -> Result<TagsConfiguration> {
+        let js = tree_sitter_javascript::TAGS_QUERY;
+        let ts = tree_sitter_typescript::TAGS_QUERY;
+        let (language, queries): (_, &[&str]) = match self {
+            Self::C => (tree_sitter_c::LANGUAGE, &[tree_sitter_c::TAGS_QUERY, C]),
+            Self::Cpp => (
+                tree_sitter_cpp::LANGUAGE,
+                &[tree_sitter_cpp::TAGS_QUERY, C, CPP],
+            ),
+            Self::Go => (tree_sitter_go::LANGUAGE, &[tree_sitter_go::TAGS_QUERY]),
+            Self::Rust => (
+                tree_sitter_rust::LANGUAGE,
+                &[tree_sitter_rust::TAGS_QUERY, RUST],
+            ),
+            Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
+            Self::Typescript => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT, &[ts, js]),
+            Self::Tsx => (tree_sitter_typescript::LANGUAGE_TSX, &[ts, js, JSX]),
+        };
+        TagsConfiguration::new(language.into(), &queries.join("\n"), "")
+            .with_context(|| format!("compiling {self:?} tag queries"))
+    }
+}
+
+// Bump the revision for changes to language selection or tag normalization.
+pub fn config() -> String {
+    let mut key = String::from("tree-sitter-v1\n");
+    for package in include_str!("../Cargo.lock").split("[[package]]") {
+        if package.trim_start().starts_with("name = \"tree-sitter") {
+            key.push_str(package);
+        }
+    }
+    for query in [C, CPP, RUST, JSX] {
+        key.push_str(query);
+        key.push('\n');
+    }
+    key
+}
+
+pub struct Worker {
+    context: TagsContext,
+    configs: BTreeMap<Language, TagsConfiguration>,
+    source: Vec<u8>,
+}
+
+impl Worker {
+    pub fn new() -> Self {
+        Self {
+            context: TagsContext::new(),
+            configs: BTreeMap::new(),
+            source: Vec::new(),
+        }
+    }
+
+    pub fn parse_batch(&mut self, blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
+        let start = Instant::now();
+        let mut parsing = Duration::ZERO;
+        let mut tags = Tags::new();
+        read_blobs(blobs, |blob, reader| {
+            self.source.clear();
+            reader.read_to_end(&mut self.source)?;
+            let parse = Instant::now();
+            if !self.source.contains(&0) {
+                self.collect(blob, &mut tags)
+                    .with_context(|| format!("parsing {} as .{}", blob.oid, blob.ext))?;
+            }
+            parsing += parse.elapsed();
+            Ok(())
+        })?;
+        Ok((tags, start.elapsed() - parsing, parsing))
+    }
+
+    fn collect(&mut self, blob: &Blob, tags: &mut Tags) -> Result<()> {
+        let language = Language::from_ext(&blob.ext).context("unsupported extension")?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.configs.entry(language) {
+            entry.insert(language.compile()?);
+        }
+        // Keep recoverable tags even if the syntax tree contains error nodes.
+        let (iter, _) = self
+            .context
+            .generate_tags(&self.configs[&language], &self.source, None)?;
+        for tag in iter {
+            let tag = tag?;
+            let name = std::str::from_utf8(&self.source[tag.name_range])?;
+            if !name.is_empty() {
+                let line = u32::try_from(tag.span.start.row + 1)?;
+                tags.entry((name.to_owned(), tag.is_definition, blob.id))
+                    .or_default()
+                    .push(line);
+            }
+        }
+        Ok(())
+    }
+}

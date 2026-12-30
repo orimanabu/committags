@@ -39,7 +39,16 @@ fn tool(name: &str) -> Command {
     c
 }
 
-pub fn config() -> Result<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Mode {
+    Global,
+    TreeSitter,
+}
+
+pub fn config(mode: Mode) -> Result<String> {
+    if mode == Mode::TreeSitter {
+        return Ok(crate::syntax::config());
+    }
     let dir = tempfile::tempdir()?;
     let mut key = String::from("v1");
     let commands = [
@@ -81,6 +90,7 @@ pub fn parse(
     blobs: &[Blob],
     jobs: usize,
     opt: Option<crate::blocks::Options>,
+    mode: Mode,
 ) -> Result<()> {
     let start = Instant::now();
     let mut waits = Duration::ZERO;
@@ -110,10 +120,15 @@ pub fn parse(
             let sender = sender.clone();
             let batches = &batches;
             scope.spawn(move || {
+                let mut syntax = (mode == Mode::TreeSitter).then(crate::syntax::Worker::new);
                 loop {
                     let next = batches.lock().unwrap().next();
                     let Some(batch) = next else { break };
-                    let parsed = parse_batch(batch).and_then(|(tags, g, p)| -> Result<_> {
+                    let result = match &mut syntax {
+                        Some(worker) => worker.parse_batch(batch),
+                        None => parse_batch(batch),
+                    };
+                    let parsed = result.and_then(|(tags, g, p)| -> Result<_> {
                         let count = tags.len();
                         let start = Instant::now();
                         let data = match opt {
@@ -186,33 +201,11 @@ fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
     output(tool("gtags").current_dir(dir.path()))?;
     let setup = start.elapsed();
     let fetch = Instant::now();
-    let mut git = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = git.stdin.take().unwrap();
-    let mut reader = BufReader::new(git.stdout.take().unwrap());
-    for (b, name) in blobs.iter().zip(&filenames) {
-        writeln!(input, "{}", b.oid)?;
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
-        let size: u64 = header
-            .trim_end()
-            .strip_prefix(&format!("{} blob ", b.oid))
-            .context("missing Git blob")?
-            .parse()?;
-        let mut file = File::create(dir.path().join(name))?;
-        ensure!(
-            std::io::copy(&mut reader.by_ref().take(size), &mut file)? == size,
-            "short Git blob"
-        );
-        let mut end = [0];
-        reader.read_exact(&mut end)?;
-        ensure!(end[0] == b'\n', "invalid Git batch response");
-    }
-    drop(input);
-    ensure!(git.wait()?.success(), "git cat-file failed");
+    read_blobs(blobs, |b, reader| {
+        let mut file = File::create(dir.path().join(format!("{}.{}", b.id, b.ext)))?;
+        std::io::copy(reader, &mut file)?;
+        Ok(())
+    })?;
     let git_time = fetch.elapsed();
     let parsing = Instant::now();
     let mut tags = Tags::new();
@@ -243,4 +236,42 @@ fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
         }
     }
     Ok((tags, git_time, setup + parsing.elapsed()))
+}
+
+pub(crate) fn read_blobs(
+    blobs: &[Blob],
+    mut consume: impl FnMut(&Blob, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    let mut git = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = git.stdin.take().unwrap();
+    let mut reader = BufReader::new(git.stdout.take().unwrap());
+    let result = (|| -> Result<()> {
+        for b in blobs {
+            writeln!(input, "{}", b.oid)?;
+            let mut header = String::new();
+            reader.read_line(&mut header)?;
+            let size: u64 = header
+                .trim_end()
+                .strip_prefix(&format!("{} blob ", b.oid))
+                .context("missing Git blob")?
+                .parse()?;
+            let mut content = reader.by_ref().take(size);
+            consume(b, &mut content)?;
+            ensure!(content.limit() == 0, "short Git blob");
+            let mut end = [0];
+            reader.read_exact(&mut end)?;
+            ensure!(end[0] == b'\n', "invalid Git batch response");
+        }
+        Ok(())
+    })();
+    drop(input);
+    drop(reader);
+    let status = git.wait()?;
+    result?;
+    ensure!(status.success(), "git cat-file failed");
+    Ok(())
 }
