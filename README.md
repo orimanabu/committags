@@ -33,6 +33,7 @@ GNU Global の native-pygments 設定、Pygments プラグイン、Universal Cta
 - インデックス作成と検索の両方で同じ `--parser` を指定してください。省略時は従来の C/C++ 専用キャッシュを使用し、追加の依存は不要です。
 - 永続化先は従来の SQLite です。GTAGS 一式は解析中の一時ファイルです。解析設定が異なると C/C++ も別々に保存します。`cache stats` と `cache gc` は選択した DB 内の全パーサー設定が対象です。
 - GNU Global の設定・版、Universal Ctags と Pygments の版、プラグインと補助スクリプトの内容をキャッシュキーに含めます。Universal Ctags の個人設定など外部ツールの設定変更をすべて検出するわけではありません。
+- 起動時は GNU Global の版と有効な設定を毎回確認します。追加ツールの版とハッシュは各 SQLite DB の `pygments_probe` に 1 件保存します。実行ファイル、プラグイン、Python のパッケージや検索パスなどの変更を検出すると再確認します。以前の案 C の索引もそのまま再利用できます。
 - 新規解析する追加言語ごとに、同じバッチで小さな関数の定義と呼び出しを抽出できるか確認します。失敗した場合、その索引は保存されません。
 - 追加依存をインストールした環境では `cargo test --locked --test native_pygments -- --include-ignored` で多言語の結合テストを実行できます。
 

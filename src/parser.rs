@@ -74,12 +74,53 @@ pub fn config(mode: Mode) -> Result<String> {
     })?;
     if mode == Mode::NativePygments {
         key.push_str("\nnative-pygments-v1\n");
-        plugin_config(&mut key, dir.path()).context("native-pygments requires GNU Global's Pygments plugin, Universal Ctags and Python Pygments")?;
     }
     Ok(key)
 }
 
-fn plugin_config(key: &mut String, dir: &std::path::Path) -> Result<()> {
+// GNU Global's effective configuration and versions are checked on every run.
+// Only reuse the plugin suffix for the exact same configuration and inputs.
+pub fn complete_config(db: &Connection, mode: Mode, key: &mut String) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    if mode != Mode::NativePygments {
+        return Ok(());
+    }
+    let cached = db
+        .query_row(
+            "SELECT paths,stamp,suffix FROM pygments_probe WHERE id=1 AND config=?1",
+            [key.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((paths, stamp, suffix)) = cached
+        && probe_stamp(&paths).as_ref() == Some(&stamp)
+    {
+        key.push_str(&suffix);
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut suffix = String::new();
+    let paths = plugin_config(&mut suffix, dir.path()).context(
+        "native-pygments requires GNU Global's Pygments plugin, Universal Ctags and Python Pygments"
+    )?;
+    if let Some(stamp) = probe_stamp(&paths) {
+        db.execute(
+            "INSERT OR REPLACE INTO pygments_probe(id,config,paths,stamp,suffix)
+             VALUES(1,?1,?2,?3,?4)",
+            rusqlite::params![key.as_str(), paths, stamp, suffix],
+        )?;
+    }
+    key.push_str(&suffix);
+    Ok(())
+}
+
+fn plugin_config(key: &mut String, dir: &std::path::Path) -> Result<String> {
     let setting = |name: &str| -> Result<String> {
         Ok(output(
             tool("gtags", Mode::NativePygments)
@@ -112,22 +153,91 @@ fn plugin_config(key: &mut String, dir: &std::path::Path) -> Result<()> {
         .next()
         .filter(|p| p.contains("python"))
         .unwrap_or("python3");
-    key.push_str(&output(Command::new(python).current_dir(dir).args([
-        "-c",
-        "import sys, pygments; print(sys.executable, pygments.__version__)",
-    ]))?);
+    let info = output(
+        Command::new(python)
+            .current_dir(dir)
+            .args(["-c", PYTHON_PROBE]),
+    )?;
+    let (version, roots) = info.split_once('\n').context("invalid Pygments probe")?;
+    key.push_str(version);
+    key.push('\n');
     let lib = std::path::PathBuf::from(setting("pygmentslib")?);
-    let library = [lib.with_extension("so"), lib.with_extension("dylib"), lib]
-        .into_iter()
+    let candidates = [lib.with_extension("so"), lib.with_extension("dylib"), lib];
+    let library = candidates
+        .iter()
         .find(|p| p.is_file())
         .context("missing pygments-parser library")?;
     key.push_str(&output(
         Command::new("git")
             .args(["hash-object", "--no-filters", "--"])
-            .arg(script)
+            .arg(&script)
             .arg(library),
     )?);
-    Ok(())
+    let mut paths = format!("{roots}{ctags}\n{}\n", script.display());
+    for path in candidates {
+        paths.push_str(&path.to_string_lossy());
+        paths.push('\n');
+    }
+    Ok(paths)
+}
+
+// Watch import roots as well as the selected package so a new installation
+// earlier in sys.path invalidates the cached result.
+const PYTHON_PROBE: &str = r#"
+import os, sys, site, pygments
+print(sys.executable, pygments.__version__)
+print(sys.executable)
+print(pygments.__file__)
+for root in sys.path + [site.getusersitepackages()]:
+    if root:
+        print(os.path.abspath(root))
+        print(os.path.abspath(os.path.join(root, "pygments")))
+"#;
+
+fn probe_stamp(paths: &str) -> Option<String> {
+    use std::fmt::Write;
+    let mut stamp = String::from("v1");
+    for name in [
+        "PATH",
+        "HOME",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PYTHONNOUSERSITE",
+        "VIRTUAL_ENV",
+    ] {
+        write!(stamp, " {:?}", std::env::var_os(name)).ok()?;
+    }
+    let gtags = std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|p| p.join("gtags"))
+        .find(|p| p.is_file())?;
+    for path in std::iter::once(gtags.as_path()).chain(paths.lines().map(std::path::Path::new)) {
+        write!(stamp, " {path:?}").ok()?;
+        if !path.is_absolute() {
+            return None;
+        }
+        match path.metadata() {
+            Ok(m) => {
+                write!(stamp, " {} {:?}", m.len(), m.modified().ok()?).ok()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    write!(
+                        stamp,
+                        " {} {} {} {}",
+                        m.dev(),
+                        m.ino(),
+                        m.ctime(),
+                        m.ctime_nsec()
+                    )
+                    .ok()?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamp.push_str(" missing"),
+            Err(_) => return None,
+        }
+    }
+    Some(stamp)
 }
 
 // Include one known definition and call for each plugin language in a batch.

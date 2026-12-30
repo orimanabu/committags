@@ -148,7 +148,7 @@ fn main() -> Result<()> {
         let mut db = open_db(common.trim_end_matches('\n'), cli.zstd)?;
         return cache::run(&mut db, action, opt);
     }
-    let (common, tree, config) = std::thread::scope(|scope| -> Result<_> {
+    let (common, tree, mut config) = std::thread::scope(|scope| -> Result<_> {
         let probe = scope.spawn(|| parser::config(cli.parser));
         let output = git(&[
             "rev-parse",
@@ -171,6 +171,7 @@ fn main() -> Result<()> {
         Ok((common.to_owned(), tree.to_owned(), config))
     })?;
     let mut db = open_db(&common, cli.zstd)?;
+    parser::complete_config(&db, cli.parser, &mut config)?;
     let jobs = cli
         .jobs
         .map(usize::from)

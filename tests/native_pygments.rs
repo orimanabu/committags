@@ -147,3 +147,58 @@ PATH="$ORIGINAL_PATH" exec global "$@"
     assert!(log.contains("cached=false parsed=1"), "{log}");
     assert_eq!(result, "demo.rs:1\n");
 }
+
+#[test]
+#[ignore = "requires GNU Global native-pygments and Universal Ctags"]
+fn probe_is_reused_and_refreshes_when_import_paths_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    run(root, "git", &["init", "-q"]);
+    run(
+        root,
+        "git",
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "Empty",
+        ],
+    );
+    let imports = root.join("imports");
+    fs::create_dir(&imports).unwrap();
+    let invoke = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_committags"))
+            .current_dir(root)
+            .env("PYTHONPATH", &imports)
+            .args(["--parser", "native-pygments", "index"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{log}");
+        log
+    };
+    assert!(invoke().contains("cached=false"));
+    let db = rusqlite::Connection::open(root.join(".git/committags/metadata.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE refreshes(id INTEGER);
+        CREATE TRIGGER refresh AFTER INSERT ON pygments_probe BEGIN INSERT INTO refreshes VALUES(1); END;").unwrap();
+    let refreshes = || {
+        db.query_row("SELECT count(*) FROM refreshes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert!(invoke().contains("cached=true"));
+    assert_eq!(refreshes(), 0);
+    fs::write(imports.join("pygments.py"), "__version__ = 'fixture'\n").unwrap();
+    assert!(invoke().contains("cached=false"));
+    assert_eq!(refreshes(), 1);
+    fs::write(imports.join("pygments.py"), "__version__ = 'fixture-two'\n").unwrap();
+    assert!(invoke().contains("cached=false"));
+    assert_eq!(refreshes(), 2);
+    fs::remove_file(imports.join("pygments.py")).unwrap();
+    assert!(invoke().contains("cached=true"));
+    assert_eq!(refreshes(), 3);
+}
