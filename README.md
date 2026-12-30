@@ -109,10 +109,12 @@ Linux カーネルのローカル clone を使った大規模な検証には Pyt
 
 ```sh
 cargo build --release --locked
+python3 benches/gtags.py /path/to/linux --depth 100 --verify
 python3 benches/history.py /path/to/linux --count 1000
 python3 benches/recovery.py /path/to/linux
 ```
 
+`gtags.py` は案 B の C/C++ 索引を測ります。Linux の FIEMAP が利用できるファイルシステムが必要です。reflink 非対応の場合、Linux 101 世代で約 170 GB の空きが必要になります。`--verify` は別 clone での完全構築と全タグを照合します。
 履歴測定は指定した clone の HEAD から第一親を遡ります。復旧試験は Linux 上で一時 clone の索引構築用プロセスグループだけを強制終了します。いずれも [測定結果と条件](docs/benchmarks.md) を参照してください。
 
 ## 実験版の zstd 圧縮
