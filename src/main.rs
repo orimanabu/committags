@@ -172,12 +172,15 @@ fn main() -> Result<()> {
         Ok((common.to_owned(), tree.to_owned(), config))
     })?;
     let mut db = open_db(&common, cli.zstd)?;
-    let jobs = cli
-        .jobs
-        .map(usize::from)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = |limit| cli.jobs.map(usize::from).unwrap_or(available.min(limit));
+    let jobs = workers(4);
+    let parse_jobs = match cli.parser {
+        parser::Mode::Global => jobs,
+        parser::Mode::TreeSitter => workers(6),
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = index(&tx, &tree, &config, cli.parser, jobs, opt)?;
+    let id = index(&tx, &tree, &config, cli.parser, parse_jobs, opt)?;
     tx.execute(
         "INSERT OR REPLACE INTO visits SELECT ?1,coalesce(max(sequence),0)+1 FROM visits
         HAVING ?1 IS NOT (SELECT snapshot FROM visits ORDER BY sequence DESC LIMIT 1)",

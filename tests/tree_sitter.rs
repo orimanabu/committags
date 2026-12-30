@@ -280,3 +280,46 @@ fn run() {
     assert_eq!(query(&["def", "MARK"]), "enum.c:1\n");
     assert_eq!(query(&["ref", "MARK"]), "enum.c:2\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_worker_reuses_git_and_checks_its_exit_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-q"]);
+    for n in 0..129 {
+        fs::write(root.join(format!("{n}.rs")), format!("fn f{n}() {{}}")).unwrap();
+    }
+    commit(root);
+    let wrapper = tmp.path().join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+PATH="$ORIGINAL_PATH"
+if [ "$1 $2" = "cat-file --batch" ]; then
+    echo batch >> ../starts
+    git "$@" || exit 1
+    exit "$BATCH_STATUS"
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_committags"));
+    cmd.current_dir(root)
+        .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", tmp.path())
+        .args(["--parser", "tree-sitter", "-j", "1", "index"]);
+    let failed = cmd.env("BATCH_STATUS", "1").output().unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("git cat-file failed"));
+    let (_, log) = run(cmd.env("BATCH_STATUS", "0"));
+    assert!(log.contains("parsed=129"), "{log}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("starts")).unwrap(),
+        "batch\nbatch\n"
+    );
+}

@@ -1,5 +1,5 @@
 mod c_family;
-use crate::parser::{Blob, Tags, read_blobs};
+use crate::parser::{Blob, BlobReader, Tags};
 use anyhow::{Context, Result};
 use std::{
     collections::BTreeMap,
@@ -96,11 +96,15 @@ impl Worker {
         }
     }
 
-    pub fn parse_batch(&mut self, blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
+    pub fn parse_batch(
+        &mut self,
+        git: &mut BlobReader,
+        blobs: &[Blob],
+    ) -> Result<(Tags, Duration, Duration)> {
         let start = Instant::now();
         let mut parsing = Duration::ZERO;
         let mut tags = Tags::new();
-        read_blobs(blobs, |blob, reader| {
+        git.read(blobs, |blob, reader| {
             self.source.clear();
             reader.read_to_end(&mut self.source)?;
             let parse = Instant::now();

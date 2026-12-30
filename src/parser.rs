@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -85,6 +85,60 @@ enum Batch {
     Blocks(Vec<crate::blocks::Block>),
 }
 
+const MAX_BLOBS: usize = 128;
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+fn blob_sizes(blobs: &[Blob]) -> Result<Vec<u64>> {
+    let mut git = Command::new("git")
+        .args(["cat-file", "--batch-check=%(objectsize)", "--buffer"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = std::io::BufWriter::new(git.stdin.take().unwrap());
+    // Drain stdout concurrently so neither pipe can block the other.
+    let output = std::thread::scope(|scope| -> Result<_> {
+        let writer = scope.spawn(move || {
+            for blob in blobs {
+                writeln!(input, "{}", blob.oid)?;
+            }
+            input.flush()
+        });
+        let output = git.wait_with_output()?;
+        writer.join().unwrap()?;
+        Ok(output)
+    })?;
+    ensure!(output.status.success(), "git cat-file --batch-check failed");
+    let sizes = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(str::parse)
+        .collect::<Result<Vec<u64>, _>>()
+        .context("invalid Git blob size")?;
+    ensure!(sizes.len() == blobs.len(), "missing Git blob sizes");
+    Ok(sizes)
+}
+
+fn split_batches<'a>(blobs: &'a [Blob], sizes: &[u64]) -> Vec<&'a [Blob]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (i, &size) in sizes.iter().enumerate() {
+        // Compressed blocks use seven bits for the offset from the first ID.
+        if i > start
+            && (blobs[i].id - blobs[start].id >= MAX_BLOBS as i64
+                || bytes.saturating_add(size) > MAX_BYTES)
+        {
+            batches.push(&blobs[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if start < blobs.len() {
+        batches.push(&blobs[start..]);
+    }
+    batches
+}
+
 pub fn parse(
     db: &Connection,
     blobs: &[Blob],
@@ -99,7 +153,7 @@ pub fn parse(
     let mut parsing = Duration::ZERO;
     let mut count = 0;
     let mut directory = crate::blocks::Directory::default();
-    const BATCH: usize = 128;
+
     const RANGE: i64 = 1024;
     if opt.is_none() {
         let mut add_range = db.prepare("INSERT OR IGNORE INTO tag_ranges VALUES(?)")?;
@@ -111,24 +165,33 @@ pub fn parse(
         }
     }
     let mut insert = db.prepare("INSERT INTO ranged_tags VALUES(?,?,?,?,?)")?;
-    // A rendezvous channel bounds memory while allowing the next batch to start
-    // as soon as the writer takes ownership of the previous one.
-    let batches = std::sync::Mutex::new(blobs.chunks(BATCH));
+    let sizing = Instant::now();
+    let batches = if mode == Mode::TreeSitter && blobs.len() > 1 {
+        split_batches(blobs, &blob_sizes(blobs)?)
+    } else {
+        blobs.chunks(MAX_BLOBS).collect()
+    };
+    let sizing = sizing.elapsed();
+    let batch_count = batches.len();
+    let workers = jobs.min(batch_count);
+    let batches = std::sync::Mutex::new(batches.into_iter());
     std::thread::scope(|scope| -> Result<()> {
+        // A rendezvous channel bounds memory while allowing the next batch to start
+        // as soon as the writer takes ownership of the previous one.
         let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-        for _ in 0..jobs.min(blobs.len().div_ceil(BATCH)) {
+        for _ in 0..workers {
             let sender = sender.clone();
             let batches = &batches;
             scope.spawn(move || {
-                let mut syntax = (mode == Mode::TreeSitter).then(crate::syntax::Worker::new);
-                loop {
-                    let next = batches.lock().unwrap().next();
-                    let Some(batch) = next else { break };
-                    let result = match &mut syntax {
-                        Some(worker) => worker.parse_batch(batch),
-                        None => parse_batch(batch),
-                    };
-                    let parsed = result.and_then(|(tags, g, p)| -> Result<_> {
+                let result = with_reader(|git| {
+                    let mut syntax = (mode == Mode::TreeSitter).then(crate::syntax::Worker::new);
+                    loop {
+                        let next = batches.lock().unwrap().next();
+                        let Some(batch) = next else { break };
+                        let (tags, g, p) = match &mut syntax {
+                            Some(worker) => worker.parse_batch(git, batch),
+                            None => parse_batch(git, batch),
+                        }?;
                         let count = tags.len();
                         let start = Instant::now();
                         let data = match opt {
@@ -137,11 +200,17 @@ pub fn parse(
                             }
                             None => Batch::Rows(tags),
                         };
-                        Ok((data, g, p + start.elapsed(), count))
-                    });
-                    if sender.send(parsed).is_err() {
-                        break;
+                        if sender
+                            .send(Ok((data, g, p + start.elapsed(), count)))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    let _ = sender.send(Err(error));
                 }
             });
         }
@@ -179,14 +248,14 @@ pub fn parse(
     writes += publish.elapsed();
     if std::env::var_os("COMMITTAGS_PROFILE").is_some() {
         eprintln!(
-            "pipeline={:.3?} wait={waits:.3?} sqlite_insert={writes:.3?} rows={count} git_workers={git_time:.3?} parser_workers={parsing:.3?}",
+            "pipeline={:.3?} wait={waits:.3?} sqlite_insert={writes:.3?} rows={count} batches={batch_count} workers={workers} sizing={sizing:.3?} git_workers={git_time:.3?} parser_workers={parsing:.3?}",
             start.elapsed()
         );
     }
     Ok(())
 }
 
-fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
+fn parse_batch(git: &mut BlobReader, blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
     let start = Instant::now();
     let dir = tempfile::tempdir()?;
     // global -f requires registered source paths. Build GPATH with empty
@@ -201,7 +270,7 @@ fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
     output(tool("gtags").current_dir(dir.path()))?;
     let setup = start.elapsed();
     let fetch = Instant::now();
-    read_blobs(blobs, |b, reader| {
+    git.read(blobs, |b, reader| {
         let mut file = File::create(dir.path().join(format!("{}.{}", b.id, b.ext)))?;
         std::io::copy(reader, &mut file)?;
         Ok(())
@@ -238,18 +307,18 @@ fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
     Ok((tags, git_time, setup + parsing.elapsed()))
 }
 
-pub(crate) fn read_blobs(
-    blobs: &[Blob],
-    mut consume: impl FnMut(&Blob, &mut dyn Read) -> Result<()>,
-) -> Result<()> {
-    let mut git = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = git.stdin.take().unwrap();
-    let mut reader = BufReader::new(git.stdout.take().unwrap());
-    let result = (|| -> Result<()> {
+pub(crate) struct BlobReader {
+    input: ChildStdin,
+    reader: BufReader<ChildStdout>,
+}
+
+impl BlobReader {
+    pub(crate) fn read(
+        &mut self,
+        blobs: &[Blob],
+        mut consume: impl FnMut(&Blob, &mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        let Self { input, reader } = self;
         for b in blobs {
             writeln!(input, "{}", b.oid)?;
             let mut header = String::new();
@@ -267,11 +336,49 @@ pub(crate) fn read_blobs(
             ensure!(end[0] == b'\n', "invalid Git batch response");
         }
         Ok(())
-    })();
-    drop(input);
-    drop(reader);
+    }
+}
+
+fn with_reader(run: impl FnOnce(&mut BlobReader) -> Result<()>) -> Result<()> {
+    let mut git = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // Close both pipes before waiting, including on a partial read.
+    let result = run(&mut BlobReader {
+        input: git.stdin.take().unwrap(),
+        reader: BufReader::new(git.stdout.take().unwrap()),
+    });
     let status = git.wait()?;
     result?;
     ensure!(status.success(), "git cat-file failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_bound_bytes_and_id_offsets() {
+        let mut blobs: Vec<_> = (1..=129)
+            .map(|id| Blob {
+                id,
+                oid: String::new(),
+                ext: String::new(),
+            })
+            .collect();
+        let batches = split_batches(&blobs, &[1; 129]);
+        assert_eq!(
+            batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
+            [128, 1]
+        );
+        blobs[5].id = 133;
+        let batches = split_batches(&blobs[..6], &[1, MAX_BYTES - 1, 1, MAX_BYTES + 1, 1, 1]);
+        assert_eq!(
+            batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
+            [2, 1, 1, 1, 1]
+        );
+    }
 }
