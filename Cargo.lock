@@ -145,6 +145,7 @@ dependencies = [
  "clap",
  "rusqlite",
  "tempfile",
+ "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",
  "tree-sitter-go",

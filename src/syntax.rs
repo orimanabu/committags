@@ -1,3 +1,4 @@
+mod c_family;
 use crate::parser::{Blob, Tags, read_blobs};
 use anyhow::{Context, Result};
 use std::{
@@ -22,6 +23,11 @@ const CPP: &str = include_str!("../queries/cpp.scm");
 const RUST: &str = include_str!("../queries/rust.scm");
 const JSX: &str = include_str!("../queries/jsx.scm");
 
+enum Extractor {
+    CFamily(c_family::Extractor),
+    Tags(TagsConfiguration),
+}
+
 impl Language {
     pub fn from_ext(ext: &str) -> Option<Self> {
         Some(match ext {
@@ -36,15 +42,15 @@ impl Language {
         })
     }
 
-    fn compile(self) -> Result<TagsConfiguration> {
+    fn compile(self) -> Result<Extractor> {
         let js = tree_sitter_javascript::TAGS_QUERY;
         let ts = tree_sitter_typescript::TAGS_QUERY;
         let (language, queries): (_, &[&str]) = match self {
-            Self::C => (tree_sitter_c::LANGUAGE, &[tree_sitter_c::TAGS_QUERY, C]),
-            Self::Cpp => (
-                tree_sitter_cpp::LANGUAGE,
-                &[tree_sitter_cpp::TAGS_QUERY, C, CPP],
-            ),
+            Self::C | Self::Cpp => {
+                return Ok(Extractor::CFamily(c_family::Extractor::new(
+                    self == Self::Cpp,
+                )?));
+            }
             Self::Go => (tree_sitter_go::LANGUAGE, &[tree_sitter_go::TAGS_QUERY]),
             Self::Rust => (
                 tree_sitter_rust::LANGUAGE,
@@ -55,13 +61,14 @@ impl Language {
             Self::Tsx => (tree_sitter_typescript::LANGUAGE_TSX, &[ts, js, JSX]),
         };
         TagsConfiguration::new(language.into(), &queries.join("\n"), "")
+            .map(Extractor::Tags)
             .with_context(|| format!("compiling {self:?} tag queries"))
     }
 }
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v1\n");
+    let mut key = String::from("tree-sitter-v2\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -76,7 +83,7 @@ pub fn config() -> String {
 
 pub struct Worker {
     context: TagsContext,
-    configs: BTreeMap<Language, TagsConfiguration>,
+    configs: BTreeMap<Language, Extractor>,
     source: Vec<u8>,
 }
 
@@ -109,13 +116,16 @@ impl Worker {
 
     fn collect(&mut self, blob: &Blob, tags: &mut Tags) -> Result<()> {
         let language = Language::from_ext(&blob.ext).context("unsupported extension")?;
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.configs.entry(language) {
-            entry.insert(language.compile()?);
-        }
+        let extractor = match self.configs.entry(language) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
+        };
+        let config = match extractor {
+            Extractor::CFamily(parser) => return parser.collect(&self.source, blob.id, tags),
+            Extractor::Tags(config) => config,
+        };
         // Keep recoverable tags even if the syntax tree contains error nodes.
-        let (iter, _) = self
-            .context
-            .generate_tags(&self.configs[&language], &self.source, None)?;
+        let (iter, _) = self.context.generate_tags(config, &self.source, None)?;
         for tag in iter {
             let tag = tag?;
             let name = std::str::from_utf8(&self.source[tag.name_range])?;

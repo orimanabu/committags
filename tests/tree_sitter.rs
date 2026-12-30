@@ -176,3 +176,107 @@ fn global_and_tree_sitter_keep_separate_snapshots() {
     assert!(result.is_empty());
     assert!(log.contains("cached=true parsed=0"));
 }
+
+#[test]
+fn c_family_values_declarations_and_macro_bodies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-q"]);
+    let source = r#"void schedule(void);
+void schedule(void) {}
+void **make(void) { return 0; }
+#define GFP_KERNEL 1
+#define MASK (GFP_KERNEL | 2)
+#define ALLOC(x) \
+    alloc(x, GFP_KERNEL)
+#define SKIP(GFP_KERNEL) (GFP_KERNEL)
+#define DEBUG "schedule GFP_KERNEL"
+void use(void) {
+    void *ip = (void *)schedule;
+    install(schedule);
+    schedule();
+    alloc(GFP_KERNEL | 1);
+    // schedule(); GFP_KERNEL
+    const char *s = "GFP_KERNEL schedule";
+    { int schedule = 0; install(schedule); }
+    void (*ptr)(void) = &schedule;
+}
+void shadow(int schedule) { install(schedule); }
+#define INDIRECT() schedule()
+#define TEXT "quoted \"schedule\"" /* schedule */
+#define WITH_COMMENT(v) \
+    (GFP_KERNEL | /* schedule */ \
+    v | GFP_KERNEL)
+#define HIDDEN(schedule) schedule /* GFP_KERNEL */ + GFP_KERNEL
+"#;
+    for suffix in ["c", "cpp"] {
+        fs::write(root.join(format!("sample.{suffix}")), source).unwrap();
+    }
+    fs::write(
+        root.join("method.cpp"),
+        "struct Foo { void run(); };\nvoid Foo::run() {}\nvoid invoke(Foo &a) { a.run(); }\n",
+    )
+    .unwrap();
+    commit(root);
+    for zstd in [false, true] {
+        let expect = |action: &str, name: &str, lines: &[usize]| {
+            let mut expected = String::new();
+            for ext in ["c", "cpp"] {
+                for line in lines {
+                    expected.push_str(&format!("sample.{ext}:{line}\n"));
+                }
+            }
+            assert_eq!(
+                cli(root, zstd, &[action, name]).0,
+                expected,
+                "{action} {name}"
+            );
+        };
+        expect("def", "schedule", &[2]);
+        expect("ref", "schedule", &[11, 12, 13, 18, 21]);
+        expect("def", "make", &[3]);
+        expect("def", "GFP_KERNEL", &[4]);
+        expect("ref", "GFP_KERNEL", &[5, 7, 14, 24, 25, 26]);
+        assert_eq!(cli(root, zstd, &["def", "run"]).0, "method.cpp:2\n");
+        assert_eq!(cli(root, zstd, &["ref", "run"]).0, "method.cpp:3\n");
+    }
+}
+
+#[test]
+fn rust_constant_values_and_c_enum_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("flags.rs"),
+        r#"pub const GFP_KERNEL: u32 = 1;
+pub static DEFAULT_FLAGS: u32 = 0;
+fn run() {
+    reserve(GFP_KERNEL);
+    reserve(flags::GFP_KERNEL);
+    let mask = GFP_KERNEL | DEFAULT_FLAGS;
+    let text = "GFP_KERNEL";
+    wrap!(reserve(GFP_KERNEL));
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("enum.c"),
+        "enum mark { MARK = 1 };\nint get(void) { return MARK; }\n",
+    )
+    .unwrap();
+    commit(root);
+    let query = |args: &[&str]| cli(root, false, args).0;
+    assert_eq!(query(&["def", "GFP_KERNEL"]), "flags.rs:1\n");
+    assert_eq!(
+        query(&["ref", "GFP_KERNEL"]),
+        "flags.rs:4\nflags.rs:5\nflags.rs:6\nflags.rs:8\n"
+    );
+    assert_eq!(query(&["def", "DEFAULT_FLAGS"]), "flags.rs:2\n");
+    assert_eq!(query(&["ref", "DEFAULT_FLAGS"]), "flags.rs:6\n");
+    assert_eq!(query(&["def", "MARK"]), "enum.c:1\n");
+    assert_eq!(query(&["ref", "MARK"]), "enum.c:2\n");
+}
