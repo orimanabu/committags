@@ -18,7 +18,7 @@ pub fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn tool(name: &str) -> Command {
+pub(crate) fn tool(name: &str) -> Command {
     let mut c = Command::new(name);
     for key in [
         "GTAGSROOT",
@@ -186,33 +186,12 @@ fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
     output(tool("gtags").current_dir(dir.path()))?;
     let setup = start.elapsed();
     let fetch = Instant::now();
-    let mut git = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = git.stdin.take().unwrap();
-    let mut reader = BufReader::new(git.stdout.take().unwrap());
-    for (b, name) in blobs.iter().zip(&filenames) {
-        writeln!(input, "{}", b.oid)?;
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
-        let size: u64 = header
-            .trim_end()
-            .strip_prefix(&format!("{} blob ", b.oid))
-            .context("missing Git blob")?
-            .parse()?;
-        let mut file = File::create(dir.path().join(name))?;
-        ensure!(
-            std::io::copy(&mut reader.by_ref().take(size), &mut file)? == size,
-            "short Git blob"
-        );
-        let mut end = [0];
-        reader.read_exact(&mut end)?;
-        ensure!(end[0] == b'\n', "invalid Git batch response");
-    }
-    drop(input);
-    ensure!(git.wait()?.success(), "git cat-file failed");
+    extract(
+        blobs
+            .iter()
+            .zip(&filenames)
+            .map(|(b, name)| (b.oid.as_str(), dir.path().join(name))),
+    )?;
     let git_time = fetch.elapsed();
     let parsing = Instant::now();
     let mut tags = Tags::new();
@@ -243,4 +222,37 @@ fn parse_batch(blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
         }
     }
     Ok((tags, git_time, setup + parsing.elapsed()))
+}
+
+pub(crate) fn extract<'a>(
+    entries: impl IntoIterator<Item = (&'a str, std::path::PathBuf)>,
+) -> Result<()> {
+    let mut git = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = git.stdin.take().unwrap();
+    let mut reader = BufReader::new(git.stdout.take().unwrap());
+    for (oid, path) in entries {
+        writeln!(input, "{}", oid)?;
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let size: u64 = header
+            .trim_end()
+            .strip_prefix(&format!("{} blob ", oid))
+            .context("missing Git blob")?
+            .parse()?;
+        let mut file = File::create(path)?;
+        ensure!(
+            std::io::copy(&mut reader.by_ref().take(size), &mut file)? == size,
+            "short Git blob"
+        );
+        let mut end = [0];
+        reader.read_exact(&mut end)?;
+        ensure!(end[0] == b'\n', "invalid Git batch response");
+    }
+    drop(input);
+    ensure!(git.wait()?.success(), "git cat-file failed");
+    Ok(())
 }

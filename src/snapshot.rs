@@ -14,7 +14,7 @@ pub struct Plan {
     pub changes: Vec<Change>,
 }
 
-fn supported(path: &str) -> bool {
+pub(crate) fn supported(path: &str) -> bool {
     matches!(
         Path::new(path).extension().and_then(|s| s.to_str()),
         Some("c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H")

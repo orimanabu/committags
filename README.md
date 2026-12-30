@@ -17,7 +17,44 @@ committags def schedule --rev v6.12
 
 索引は初回検索時にも作成されます。標準出力にリポジトリルートからの相対パスと行番号を `path:line` 形式で、標準エラーに tree ID、索引の再利用有無、解析した blob 数を表示します。該当なしの場合は標準出力が空になります。
 
-## 現在の実装
+## 実験機能 — GNU Global 形式の履歴キャッシュ（案 B）
+
+`committags dbpath` は Git にコミットされたソースから GTAGS・GRTAGS・GPATH を構築し、保存先の絶対パスだけを標準出力に返します。検索には通常の global コマンドを使います。既存の index、def、ref は引き続き SQLite を使います。
+
+既定では GNU Global の native-pygments、Universal Ctags、Python 3 と Pygments が必要です。対象は既存の C/C++ に加えて .go、.rs、.js、.ts です。JSX と TSX は対象外です。組み込みパーサーで C/C++ のみを扱う場合は `committags dbpath --cpp-only` を使います。
+
+```sh
+export GTAGSROOT="$(git rev-parse --show-toplevel)"
+GTAGSDBPATH="$(committags dbpath)" && export GTAGSDBPATH
+global -x main
+global -rx main
+```
+
+過去の索引を参照する場合は、そのコマンドだけに DB を指定できます。作業ツリーは変更しません。行番号は対象リビジョンのものです。ソース本文を読む操作やエディタでのジャンプには、対応するリビジョンのファイルを用意してください。
+
+```sh
+db="$(committags dbpath --rev HEAD~1)" && GTAGSDBPATH="$db" global --result=ctags main
+```
+
+### エディタ用に固定パスを使う場合（Unix）
+
+```sh
+export GTAGSROOT="$(git rev-parse --show-toplevel)"
+committags dbpath --activate
+export GTAGSDBPATH="$(git rev-parse --absolute-git-dir)/committags/current"
+```
+
+checkout 後に `committags dbpath --activate` を再実行すると、構築成功後にこの worktree のリンクを切り替えます。HEAD 専用です。フックは自動登録しません。共有する索引への `global -u` やエディタによる自動更新は無効にしてください。
+
+### 保存と制限
+
+- Git common directory の `committags/snapshots/<設定ID>/<tree ID>/` を共有します。同一設定と tree への再訪ではソースを展開しません。
+- 新しい tree では同じ設定で直近に構築した索引を複製し、変更・追加したファイルの内容だけを Git から展開します。未変更パスには更新時刻の古い空ファイルを作って gtags -i に渡します。全対象パスの走査と一時ファイル作成は必要です。標準エラーの extracted は内容を展開したファイル数です。差分更新に失敗すると完全構築を試みます。
+- 複製時に cp の reflink を試し、利用できない環境では通常コピーに戻ります。履歴が増えると大量のディスク容量を使う可能性があります。SQLite 用の cache stats、cache gc、--zstd、-j はこの索引には適用されません。
+- 設定 ID には GNU Global の版と設定、多言語モードでは Universal Ctags と PATH 上の python3 が読み込む Pygments の版も使います。プラグインが別の Python を使う場合や独自の設定変更は完全には検出できません。
+- 多言語の結合テストは `cargo test --locked --test gtags -- --include-ignored` で実行できます。
+
+## SQLite 版の実装
 
 - SQLite DB を Git common directory の `committags/metadata.sqlite3` に保存し、worktree 間で共有します。
 - 同一 tree と解析設定の索引を再利用します。異なる tree 間でもblob ID・拡張子・解析設定が一致するタグを共有します。
@@ -33,6 +70,7 @@ committags def schedule --rev v6.12
 Phase 1 の既存索引は完全索引として利用できます。旧バージョンは差分索引を解釈できないため、更新後の DB を旧バージョンと共有しないでください。
 
 開発時の確認には `cargo test --locked` を使います。今後の計画は [設計文書](docs/design.md) にあります。
+多言語対応と保存形式の候補は [案 A・B・C の実装比較](docs/implementation-options.md) にまとめています。
 
 ## 並列解析とキャッシュ管理
 

@@ -1,5 +1,6 @@
 mod blocks;
 mod cache;
+mod gtags;
 mod lines;
 mod parser;
 mod snapshot;
@@ -31,6 +32,15 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Build or reuse a GNU Global snapshot and print its absolute directory
+    Dbpath {
+        /// Only index C/C++ with the built-in parser
+        #[arg(long)]
+        cpp_only: bool,
+        /// Atomically switch this worktree's current link to the HEAD snapshot
+        #[arg(long)]
+        activate: bool,
+    },
     #[command(subcommand)]
     Cache(cache::Cache),
     /// Build or reuse the index for a revision
@@ -134,6 +144,13 @@ fn open_db(common: &str, compressed: bool) -> Result<Connection> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Action::Dbpath { cpp_only, activate } = cli.command {
+        ensure!(
+            !cli.zstd && cli.jobs.is_none(),
+            "dbpath does not use --zstd or --jobs"
+        );
+        return gtags::run(&cli.rev, cpp_only, activate);
+    }
     let opt = cli.zstd.then_some(blocks::Options {
         bytes: usize::from(cli.block_kib) * 1024,
         level: cli.zstd_level,
@@ -180,7 +197,7 @@ fn main() -> Result<()> {
     )?;
     let hits = match cli.command {
         Action::Index => Vec::new(),
-        Action::Cache(_) => unreachable!(),
+        Action::Cache(_) | Action::Dbpath { .. } => unreachable!(),
         Action::Def { symbol } => search(&tx, id, symbol, true, cli.zstd, jobs)?,
         Action::Ref { symbol } => search(&tx, id, symbol, false, cli.zstd, jobs)?,
     };
