@@ -1,6 +1,6 @@
 # committags
 
-Git にコミットされた C/C++ の定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。未コミットの編集は検索対象に含まれません。
+Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。既定では C/C++ が対象です。未コミットの編集は検索対象に含まれません。
 
 ## 使い方
 
@@ -16,6 +16,25 @@ committags def schedule --rev v6.12
 ```
 
 索引は初回検索時にも作成されます。標準出力にリポジトリルートからの相対パスと行番号を `path:line` 形式で、標準エラーに tree ID、索引の再利用有無、解析した blob 数を表示します。該当なしの場合は標準出力が空になります。
+
+## 多言語対応（案 C）
+
+`--parser native-pygments` を指定すると C/C++ に加えて Go（.go）、Rust（.rs）、JavaScript（.js）、TypeScript（.ts）を検索できます。JSX と TSX は対象外です。通常版と `--zstd` の両方で使えます。
+
+```sh
+committags --parser native-pygments index
+committags --parser native-pygments def parse_batch
+committags --parser native-pygments ref parse_batch --rev HEAD~1
+committags --parser native-pygments --zstd def parse_batch
+```
+
+GNU Global の native-pygments 設定、Pygments プラグイン、Universal Ctags、Python と Pygments が必要です。組み込みパーサーが C/C++ を扱い、追加言語では Universal Ctags が定義、Pygments が参照候補を抽出します。名前の一致で検索するため、別の型、スコープ、言語の同名シンボルも混在します。元のパスに依存する言語判定には対応していません。
+
+- インデックス作成と検索の両方で同じ `--parser` を指定してください。省略時は従来の C/C++ 専用キャッシュを使用し、追加の依存は不要です。
+- 永続化先は従来の SQLite です。GTAGS 一式は解析中の一時ファイルです。解析設定が異なると C/C++ も別々に保存します。`cache stats` と `cache gc` は選択した DB 内の全パーサー設定が対象です。
+- GNU Global の設定・版、Universal Ctags と Pygments の版、プラグインと補助スクリプトの内容をキャッシュキーに含めます。Universal Ctags の個人設定など外部ツールの設定変更をすべて検出するわけではありません。
+- 新規解析する追加言語ごとに、同じバッチで小さな関数の定義と呼び出しを抽出できるか確認します。失敗した場合、その索引は保存されません。
+- 追加依存をインストールした環境では `cargo test --locked --test native_pygments -- --include-ignored` で多言語の結合テストを実行できます。
 
 ## 現在の実装
 

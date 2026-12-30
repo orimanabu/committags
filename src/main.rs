@@ -10,10 +10,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{fs, path::Path, process::Command, time::Duration};
 
 #[derive(Parser)]
-#[command(version, about = "Search C/C++ symbols in committed Git trees")]
+#[command(version, about = "Search symbols in committed Git trees")]
 struct Cli {
     #[arg(long, global = true, default_value = "HEAD")]
     rev: String,
+    /// Select C/C++ only or add Go, Rust, JavaScript and TypeScript
+    #[arg(long, global = true, value_enum, default_value_t = parser::Mode::Default)]
+    parser: parser::Mode,
     /// Use the separate experimental zstd cache
     #[arg(long, global = true)]
     zstd: bool,
@@ -49,6 +52,7 @@ fn index(
     tx: &Connection,
     tree: &str,
     config: &str,
+    mode: parser::Mode,
     jobs: usize,
     opt: Option<blocks::Options>,
 ) -> Result<i64> {
@@ -67,7 +71,7 @@ fn index(
         eprintln!("tree={tree} cached=true parsed=0");
         return Ok(id);
     }
-    let plan = snapshot::plan(tx, tree, config)?;
+    let plan = snapshot::plan(tx, tree, config, mode)?;
     tx.execute(
         "INSERT INTO snapshots(tree,config) VALUES(?,?)",
         params![tree, config],
@@ -106,7 +110,7 @@ fn index(
         tx.prepare_cached("INSERT INTO files VALUES(?,?,?)")?
             .execute(params![id, blob, path])?;
     }
-    parser::parse(tx, &pending, jobs, opt)?;
+    parser::parse(tx, &pending, jobs, opt, mode)?;
     let kind = if plan.base.is_some() { "delta" } else { "full" };
     eprintln!(
         "tree={tree} cached=false parsed={} kind={kind} entries={changed}",
@@ -145,7 +149,7 @@ fn main() -> Result<()> {
         return cache::run(&mut db, action, opt);
     }
     let (common, tree, config) = std::thread::scope(|scope| -> Result<_> {
-        let probe = scope.spawn(parser::config);
+        let probe = scope.spawn(|| parser::config(cli.parser));
         let output = git(&[
             "rev-parse",
             "--git-common-dir",
@@ -172,7 +176,7 @@ fn main() -> Result<()> {
         .map(usize::from)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = index(&tx, &tree, &config, jobs, opt)?;
+    let id = index(&tx, &tree, &config, cli.parser, jobs, opt)?;
     tx.execute(
         "INSERT OR REPLACE INTO visits SELECT ?1,coalesce(max(sequence),0)+1 FROM visits
         HAVING ?1 IS NOT (SELECT snapshot FROM visits ORDER BY sequence DESC LIMIT 1)",

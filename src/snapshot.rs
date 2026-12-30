@@ -1,4 +1,4 @@
-use crate::git;
+use crate::{git, parser::Mode};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::Path;
@@ -14,19 +14,19 @@ pub struct Plan {
     pub changes: Vec<Change>,
 }
 
-fn supported(path: &str) -> bool {
-    matches!(
-        Path::new(path).extension().and_then(|s| s.to_str()),
-        Some("c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H")
-    )
+fn supported(path: &str, mode: Mode) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| mode.supports(ext))
 }
 
-fn full(tree: &str) -> Result<Plan> {
+fn full(tree: &str, mode: Mode) -> Result<Plan> {
     let mut changes = Vec::new();
     let listing = git(&["ls-tree", "-rz", tree])?;
     for entry in listing.split_terminator('\0') {
         let (meta, path) = entry.split_once('\t').context("invalid Git tree")?;
-        if meta.starts_with("100") && supported(path) {
+        if meta.starts_with("100") && supported(path, mode) {
             let oid = meta.split_whitespace().last().context("missing blob id")?;
             changes.push(Change {
                 path: path.into(),
@@ -41,7 +41,7 @@ fn full(tree: &str) -> Result<Plan> {
     })
 }
 
-fn diff(base: &str, tree: &str) -> Result<Vec<Change>> {
+fn diff(base: &str, tree: &str, mode: Mode) -> Result<Vec<Change>> {
     let raw = git(&[
         "diff-tree",
         "-r",
@@ -58,7 +58,7 @@ fn diff(base: &str, tree: &str) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     while let Some(meta) = entries.next() {
         let path = entries.next().context("missing diff path")?;
-        if !supported(path) {
+        if !supported(path, mode) {
             continue;
         }
         let mut fields = meta.trim_start_matches(':').split_whitespace();
@@ -85,7 +85,7 @@ fn diff(base: &str, tree: &str) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
-pub fn plan(db: &Connection, tree: &str, config: i64) -> Result<Plan> {
+pub fn plan(db: &Connection, tree: &str, config: i64, mode: Mode) -> Result<Plan> {
     let mut stmt = db.prepare(
         "SELECT id,tree FROM snapshots s WHERE config=? AND NOT EXISTS
         (SELECT 1 FROM deltas WHERE snapshot=s.id) ORDER BY id DESC",
@@ -98,7 +98,7 @@ pub fn plan(db: &Connection, tree: &str, config: i64) -> Result<Plan> {
         if base.len() != tree.len() || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let changes = match diff(&base, tree) {
+        let changes = match diff(&base, tree, mode) {
             Ok(changes) => changes,
             Err(_) if git(&["cat-file", "-e", &base]).is_err() => continue,
             Err(err) => return Err(err),
@@ -138,5 +138,5 @@ pub fn plan(db: &Connection, tree: &str, config: i64) -> Result<Plan> {
             return Ok(plan);
         }
     }
-    full(tree)
+    full(tree, mode)
 }
