@@ -2094,3 +2094,23 @@ def use(pair: Pair[Job, Box[Job]], boxes: Jobs, raw: Box):
         },
     );
 }
+
+#[test]
+fn rust_reference_impl_preserves_self_receiver() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job;
+impl Job { fn run(&self) {} }
+trait Execute { fn execute(self); }
+impl Execute for &'_ Job {
+    fn execute(self) { self.run(); }
+}
+impl Execute for &mut Job {
+    fn execute(self) { self.run(); }
+}
+"#,
+        )],
+        |c| c.check("ref", "Job::run", "lib.rs:5\nlib.rs:8\n"),
+    );
+}

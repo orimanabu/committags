@@ -320,7 +320,9 @@ impl<'a> Analysis<'a> {
                 &mut nested
             }
             "impl_item" => {
-                let owner = field("type").and_then(|t| self.path(t, scope));
+                let owner = field("type")
+                    .and_then(|t| self.ty(t, scope))
+                    .map(|t| base(&t).to_owned());
                 nested = Scope {
                     module: scope.module.clone(),
                     owner,
