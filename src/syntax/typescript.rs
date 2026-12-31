@@ -74,18 +74,13 @@ impl Extractor {
         };
         visitor.walk(root, 0)?;
         for (name, target, inherits) in visitor.edges {
-            if target.source.is_empty()
-                || target.source.starts_with("./")
-                || target.source.starts_with("../")
-            {
-                links.push(Link::ScopeEdge {
-                    blob,
-                    name,
-                    target: target.name.into(),
-                    source: target.source.into(),
-                    inherits,
-                });
-            }
+            links.push(Link::ScopeEdge {
+                blob,
+                name,
+                target: target.name.into(),
+                source: target.source.into(),
+                inherits,
+            });
         }
         for ((symbol, def, source), lines) in visitor.sites {
             links.push(Link::ScopeSite {
@@ -147,12 +142,6 @@ impl<'a> Visitor<'a> {
         self.bindings.iter().rev().find(|(s, _)| *s == name)?.1
     }
     fn record(&mut self, n: Node, target: Target<'a>, member: bool, def: bool) -> Result<()> {
-        if !target.source.is_empty()
-            && !target.source.starts_with("./")
-            && !target.source.starts_with("../")
-        {
-            return Ok(());
-        }
         let name = if let Some(call) = target.call {
             if !member {
                 return Ok(());

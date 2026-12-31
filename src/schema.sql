@@ -65,9 +65,12 @@ CREATE TABLE IF NOT EXISTS ts_scopes (
     PRIMARY KEY(symbol,def,blob,source)
 ) WITHOUT ROWID;
 
--- Re-exports, base classes and annotated return types point to names in a relative module.
+-- Re-exports, base classes and annotated return types point to module names.
 CREATE TABLE IF NOT EXISTS ts_edges (
     target TEXT, name TEXT, blob INTEGER, source TEXT, inherits INTEGER,
     PRIMARY KEY(target, name, blob, source, inherits)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ts_edge_names ON ts_edges(name);
+CREATE TABLE IF NOT EXISTS ts_manifests (
+    blob INTEGER PRIMARY KEY, data TEXT NOT NULL
+);

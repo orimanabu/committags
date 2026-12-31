@@ -1,6 +1,6 @@
 # Rust・Go・TypeScript の修飾名検索テスト
 
-`59a1470` 時点の実装、検証資料、テストを照合した。対象は Tree-sitter による名前解決と Git のスナップショットを使った CLI 検索。対象言語のコンパイラは実行しない。各構文を小さな Git リポジトリで再現し、候補のファイル名と行番号まで比較する。
+`59a1470` 時点の実装、検証資料、テストを照合した。後から追加した TypeScript のパッケージとパス解決の回帰テストも含む。対象は Tree-sitter による名前解決と Git のスナップショットを使った CLI 検索。対象言語のコンパイラは実行しない。各構文を小さな Git リポジトリで再現し、候補のファイル名と行番号まで比較する。
 
 ## 実行と読み方
 
@@ -57,8 +57,10 @@ cargo test --locked --example rust_scopes
 | モジュール | `default_import_and_moved_caller_follow_history`、`module_extensions_and_explicit_reexport_precedence` | index.ts、default、.mjs/.mts、.cjs/.cts、明示的再公開の優先、移動後の相対パス、差分更新と GC |
 | 継承と再公開 | `barrels_inheritance_and_overrides`、`star_excludes_default_and_preserves_explicit_default_alias` | 循環、名前衝突、別名、default の除外、多段継承、super、オーバーライド、interface 継承 |
 | 戻り値 | `explicit_returns_follow_the_declaring_revision` | 関数・メソッドの型、as、呼び出し元を変更せずに宣言だけ変更 |
+| パッケージと別名 | `package_exports_and_local_aliases`、`tsconfig_extends_and_ordered_paths` | exports のルート・サブパス・条件、パッケージをまたぐ継承と再公開、JSONC、extends、baseUrl、paths の優先順位 |
+| 設定の境界と履歴 | `workspace_duplicates_cycles_and_path_boundaries`、`workspace_resolution_follows_config_only_deltas` | 同名パッケージ、循環設定、パッケージ外への逸脱、設定だけの差分、過去リビジョンと GC |
 | 既知の差 | `known_gaps_inferred_generic_async_and_chained_returns` | 暗黙の戻り値、型引数、await、複数段、Union、関数値 |
-| 既知の差 | `known_gaps_paths_and_reexported_return`、`known_gaps_inherited_results_and_anonymous_default` | tsconfig の paths、再公開・継承経由の戻り値、匿名 default クラス |
+| 既知の差 | `known_gaps_reexported_return`、`known_gaps_inherited_results_and_anonymous_default` | 再公開・継承経由の戻り値、匿名 default クラス |
 | 既知の差 | `known_gaps_overload_selection_and_mixins`、`known_gaps_unexported_namespace_and_static_instance_collision` | オーバーロードの誤検出、Mixin、非公開 namespace。static とインスタンスの同名候補が混在する挙動も確認 |
 
 ## 言語をまたぐ境界と未検証範囲

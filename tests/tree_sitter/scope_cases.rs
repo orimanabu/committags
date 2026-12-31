@@ -422,7 +422,7 @@ async function test(j: Job | undefined) {
 }
 
 #[test]
-fn typescript_known_gaps_paths_and_reexported_return() {
+fn typescript_known_gaps_reexported_return() {
     fixture(
         &[
             (
@@ -448,10 +448,10 @@ direct().run();
         |c| {
             c.check("ref", "lib/job.ts#make", "client.ts:5\nclient.ts:6\n");
             c.gap(
-                "tsconfig paths and result through a barrel",
+                "result through a barrel",
                 "ref",
                 "lib/job.ts#Job.run",
-                "client.ts:6\n",
+                "client.ts:4\nclient.ts:6\n",
                 "client.ts:4\nclient.ts:5\nclient.ts:6\n",
             );
         },
@@ -905,6 +905,214 @@ new Service().start();
                 "",
                 "factory.ts:4\n",
             );
+        },
+    );
+}
+
+#[test]
+fn typescript_package_exports_and_local_aliases() {
+    fixture(
+        &[
+            (
+                "lib/package.json",
+                r#"{
+            "name":"@demo/core",
+            "exports":{
+                ".":"./src/index.js",
+                "./jobs":{"input":"./src/index.ts","default":"./dist/index.js"},
+                "./features/*":{"import":{"types":"./src/*.ts"}}
+            }
+        }"#,
+            ),
+            ("lib/src/index.ts", "export * from './worker.js';\n"),
+            ("lib/src/worker.ts", "export class Worker { run() {} }\n"),
+            ("lib/dist/index.ts", "export class Worker { run() {} }\n"),
+            (
+                "other/package.json",
+                r#"{"name":"simple","exports":"./entry.js"}"#,
+            ),
+            (
+                "other/entry.ts",
+                "export { Worker } from '@demo/core/jobs';\n",
+            ),
+            (
+                "client.ts",
+                r#"import { Worker as W } from '@demo/core';
+import { Worker as Alias } from '@demo/core/jobs';
+import { Worker as Direct } from '@demo/core/features/worker';
+import { Worker as Hidden } from '@demo/core/src/worker';
+import { Worker as External } from '@missing/core/jobs';
+import { Worker as Reexport } from 'simple';
+class Child extends Alias {}
+new W().run();
+new Child().run();
+new Direct().run();
+new Hidden().run();
+new External().run();
+new Reexport().run();
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "client.ts#Child.run", "lib/src/worker.ts:1\n");
+            c.check(
+                "ref",
+                "lib/src/worker.ts#Worker.run",
+                "client.ts:8\nclient.ts:9\nclient.ts:10\nclient.ts:13\n",
+            );
+            c.check("ref", "lib/dist/index.ts#Worker.run", "");
+        },
+    );
+}
+
+#[test]
+fn typescript_tsconfig_extends_and_ordered_paths() {
+    let job = "export class Job { run() {} }\n";
+    fixture(
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@lib/*":["fallback/*"]}}}"#,
+            ),
+            (
+                "configs/tsconfig.base.json",
+                r#"{
+          // Resolve paths relative to the base configuration.
+          "compilerOptions":{"baseUrl":"../src","paths":{
+            "@lib/*":["missing/*","general/*"],
+            "@lib/jobs/*":["specific/*"],
+            "@lib/jobs/pinned":["pinned.ts"],
+            "@ordered":["empty","pinned"],
+          },},
+        }"#,
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{"extends":"../configs/tsconfig.base"}"#,
+            ),
+            ("src/general/job.ts", job),
+            ("src/specific/job.ts", job),
+            ("src/pinned.ts", job),
+            ("src/empty.ts", "export const other = 1;\n"),
+            ("fallback/job.ts", job),
+            (
+                "outside.ts",
+                "import { Job } from '@lib/job';\nnew Job().run();\n",
+            ),
+            (
+                "app/view.tsx",
+                r#"import { Job as A } from '@lib/job';
+import { Job as B } from '@lib/jobs/job';
+import { Job as C } from '@lib/jobs/pinned';
+import { Job as D } from 'pinned';
+import { Job as E } from '@ordered';
+new A().run();
+new B().run();
+new C().run();
+new D().run();
+new E().run();
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "fallback/job.ts#Job.run", "outside.ts:2\n");
+            c.check("ref", "src/general/job.ts#Job.run", "app/view.tsx:6\n");
+            c.check("ref", "src/specific/job.ts#Job.run", "app/view.tsx:7\n");
+            c.check(
+                "ref",
+                "src/pinned.ts#Job.run",
+                "app/view.tsx:8\napp/view.tsx:9\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn typescript_workspace_resolution_follows_config_only_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root.join("lib")).unwrap();
+    git(root, &["init", "-q"]);
+    for path in ["a", "b"] {
+        fs::write(
+            root.join(format!("lib/{path}.ts")),
+            "export class Job { run() {} }\n",
+        )
+        .unwrap();
+    }
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.ts")), "// empty\n").unwrap();
+    }
+    fs::write(root.join("app.ts"),"import { Job } from 'pkg';\nimport { Job as J } from '@jobs';\nnew Job().run();\nnew J().run();\n").unwrap();
+    for path in ["a", "b"] {
+        fs::write(
+            root.join("lib/package.json"),
+            format!(r#"{{"name":"pkg","exports":"./{path}.ts"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            format!(r#"{{"compilerOptions":{{"paths":{{"@jobs":["lib/{path}"]}}}}}}"#),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("lib/{path}.ts#Job.run")]);
+            assert_eq!(hits, "app.ts:3\napp.ts:4\n");
+            if path == "b" {
+                assert!(log.contains("parsed=2 kind=delta"), "{log}");
+                assert!(cli(root, z, &["ref", "lib/a.ts#Job.run"]).0.is_empty());
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(root, z, &["ref", "lib/a.ts#Job.run", "--rev", "HEAD~1"]).0,
+                    "app.ts:3\napp.ts:4\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn typescript_workspace_duplicates_cycles_and_path_boundaries() {
+    let job = "export class Job { run() {} }\n";
+    let duplicate = r#"{"name":"dupe","exports":"./index.ts"}"#;
+    fixture(
+        &[
+            ("a/index.ts", job),
+            ("b/index.ts", job),
+            ("a/package.json", duplicate),
+            ("b/package.json", duplicate),
+            ("bad/package.json", "{ malformed"),
+            (
+                "pkg/package.json",
+                r#"{"name":"pkg","exports":{".":"./index.js","./escape":"../a/index.ts"}}"#,
+            ),
+            ("pkg/index.ts", job),
+            (
+                "tsconfig.json",
+                r#"{"extends":"./tsconfig.base","compilerOptions":{"paths":{"pkg":["b/index"]}}}"#,
+            ),
+            ("tsconfig.base.json", r#"{"extends":"./tsconfig.json"}"#),
+            ("child/tsconfig.json", "{}"),
+            (
+                "child/use.ts",
+                "import { Job } from 'pkg';\nnew Job().run();\n",
+            ),
+            (
+                "app.ts",
+                r#"import { Job as D } from 'dupe';
+import { Job as P } from 'pkg';
+import { Job as E } from 'pkg/escape';
+new D().run();
+new P().run();
+new E().run();
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "a/index.ts#Job.run", "");
+            c.check("ref", "b/index.ts#Job.run", "app.ts:5\n");
+            c.check("ref", "pkg/index.ts#Job.run", "child/use.ts:2\n");
         },
     );
 }

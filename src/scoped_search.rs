@@ -1,5 +1,5 @@
 //! Resolve TypeScript and Python imports at the paths in a single Git snapshot.
-use crate::{Hits, lines};
+use crate::{Hits, lines, ts_workspace::Workspace};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::{
@@ -7,45 +7,69 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-fn resolves(caller: &Path, source: &str, mut contains: impl FnMut(&Path) -> bool) -> bool {
-    if source.is_empty() {
-        return contains(caller);
-    }
-    if matches!(
-        caller.extension().and_then(|e| e.to_str()),
-        Some("py" | "pyi")
-    ) {
-        let module = source.trim_start_matches('.');
-        let dots = source.len() - module.len();
-        let mut path = PathBuf::new();
-        if dots > 0 {
-            path = caller.parent().unwrap_or(Path::new("")).to_owned();
-            for _ in 1..dots {
-                if !path.pop() {
-                    return false;
+struct Imports<'a> {
+    db: &'a Connection,
+    id: i64,
+    workspace: Option<Workspace>,
+}
+
+impl Imports<'_> {
+    fn resolves(
+        &mut self,
+        caller: &Path,
+        source: &str,
+        mut contains: impl FnMut(&Path) -> bool,
+    ) -> Result<bool> {
+        if source.is_empty() {
+            return Ok(contains(caller));
+        }
+        if matches!(
+            caller.extension().and_then(|e| e.to_str()),
+            Some("py" | "pyi")
+        ) {
+            let module = source.trim_start_matches('.');
+            let dots = source.len() - module.len();
+            let mut path = PathBuf::new();
+            if dots > 0 {
+                path = caller.parent().unwrap_or(Path::new("")).to_owned();
+                for _ in 1..dots {
+                    if !path.pop() {
+                        return Ok(false);
+                    }
                 }
             }
+            if !module.is_empty() {
+                path.extend(module.split('.'));
+            }
+            return Ok(["py", "pyi"].iter().any(|ext| {
+                (!module.is_empty() && contains(&path.with_extension(ext)))
+                    || contains(&path.join(format!("__init__.{ext}")))
+            }));
         }
-        if !module.is_empty() {
-            path.extend(module.split('.'));
+        if !(source.starts_with("./") || source.starts_with("../")) {
+            // Most definition lookups only need relative paths.
+            let workspace = match &self.workspace {
+                Some(ws) => ws,
+                None => self.workspace.insert(Workspace::load(self.db, self.id)?),
+            };
+            return Ok(workspace
+                .resolve(caller, source)
+                .is_some_and(|p| contains(&p)));
         }
-        return ["py", "pyi"].iter().any(|ext| {
-            (!module.is_empty() && contains(&path.with_extension(ext)))
-                || contains(&path.join(format!("__init__.{ext}")))
-        });
-    }
-    if !(source.starts_with("./") || source.starts_with("../")) {
-        return false;
-    }
-    let mut target = caller.parent().unwrap_or(Path::new("")).to_path_buf();
-    for part in Path::new(source).components() {
-        match part {
-            Component::Normal(p) => target.push(p),
-            Component::CurDir => {}
-            Component::ParentDir if target.pop() => {}
-            _ => return false,
+        let mut target = caller.parent().unwrap_or(Path::new("")).to_path_buf();
+        for part in Path::new(source).components() {
+            match part {
+                Component::Normal(p) => target.push(p),
+                Component::CurDir => {}
+                Component::ParentDir if target.pop() => {}
+                _ => return Ok(false),
+            }
         }
+        Ok(ts_candidates(target, contains))
     }
+}
+
+pub(crate) fn ts_candidates(target: PathBuf, mut contains: impl FnMut(&Path) -> bool) -> bool {
     if contains(&target) {
         return true;
     }
@@ -90,14 +114,15 @@ struct Edge {
 }
 
 // Apply the same snapshot and invalidation rules to definitions, calls and edges.
-const LAYERS: &str = "WITH layers(id) AS (
+pub(crate) const LAYERS: &str = "WITH layers(id) AS (
     SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
 )";
-const ACTIVE: &str = " AND f.snapshot=layers.id AND f.blob=t.blob
+pub(crate) const ACTIVE: &str = " AND f.snapshot=layers.id AND f.blob=t.blob
     AND (layers.id=?1 OR NOT EXISTS (
         SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))";
 
 struct Resolver<'a> {
+    imports: Imports<'a>,
     db: &'a Connection,
     id: i64,
     suffix: &'a str,
@@ -164,9 +189,19 @@ impl Resolver<'_> {
             return Ok(found);
         }
         self.load(name)?;
+        // Expand the import once per edge, not once for every candidate barrel.
+        let paths = if let Some(edge) = from {
+            let mut paths = HashSet::new();
+            self.imports.resolves(&edge.file, &edge.source, |p| {
+                paths.insert(p.to_owned());
+                false
+            })?;
+            Some(paths)
+        } else {
+            None
+        };
         let matches = |path: &Path| {
-            file.is_none_or(|f| f == path)
-                && from.is_none_or(|e| resolves(&e.file, &e.source, |p| p == path))
+            file.is_none_or(|f| f == path) && paths.as_ref().is_none_or(|set| set.contains(path))
         };
         for item in self.definitions.keys() {
             if item.name == name && matches(&item.file) {
@@ -231,10 +266,10 @@ impl Resolver<'_> {
         let mut barrels: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
         let stars = self.stars.clone();
         for edge in &stars {
-            resolves(&edge.file, &edge.source, |path| {
+            self.imports.resolves(&edge.file, &edge.source, |path| {
                 barrels.entry(path.to_owned()).or_default().push(&edge.file);
                 false
-            });
+            })?;
         }
         let mut pending: BTreeMap<String, HashSet<PathBuf>> = BTreeMap::new();
         let mut seen = HashSet::new();
@@ -248,9 +283,12 @@ impl Resolver<'_> {
                     .query(params![self.id, format!("{name}{}", self.suffix), false])?;
             while let Some(row) = rows.next()? {
                 let caller: String = row.get(0)?;
-                if resolves(Path::new(&caller), row.get_ref(1)?.as_str()?, |p| {
-                    files.contains(p)
-                }) {
+                if self
+                    .imports
+                    .resolves(Path::new(&caller), row.get_ref(1)?.as_str()?, |p| {
+                        files.contains(p)
+                    })?
+                {
                     hits.push((caller, lines::unpack(row.get_ref(2)?)?));
                 }
             }
@@ -261,7 +299,9 @@ impl Resolver<'_> {
                     continue;
                 }
                 if (!edge.inherits || self.inherited())
-                    && resolves(&edge.file, &edge.source, |p| files.contains(p))
+                    && self
+                        .imports
+                        .resolves(&edge.file, &edge.source, |p| files.contains(p))?
                 {
                     next.push((
                         Item {
@@ -318,6 +358,11 @@ pub fn search(db: &Connection, id: i64, symbol: &str, def: bool) -> Result<Hits>
         WHERE t.symbol=?2 AND t.def=?3 {ACTIVE}"
     ))?;
     let mut resolver = Resolver {
+        imports: Imports {
+            db,
+            id,
+            workspace: None,
+        },
         db,
         id,
         suffix,
@@ -329,6 +374,9 @@ pub fn search(db: &Connection, id: i64, symbol: &str, def: bool) -> Result<Hits>
     };
     resolver.stars = resolver.edges("*", true)?;
     let roots = resolver.roots(name, file, None, 0)?;
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
     if def {
         Ok(roots
             .into_iter()

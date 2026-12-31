@@ -9,6 +9,7 @@ mod parser;
 mod scoped_search;
 mod snapshot;
 mod syntax;
+mod ts_workspace;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use parser::{Blob, output};

@@ -6,6 +6,10 @@ use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 pub enum Link {
+    TsManifest {
+        blob: i64,
+        data: String,
+    },
     ScopeEdge {
         blob: i64,
         name: String,
@@ -35,6 +39,9 @@ pub enum Link {
 impl Link {
     pub fn store(self, db: &Connection) -> Result<()> {
         match self {
+            Link::TsManifest { blob, data } => db
+                .prepare_cached("INSERT INTO ts_manifests VALUES(?,?)")?
+                .execute(params![blob, data])?,
             Link::ScopeEdge {
                 blob,
                 name,

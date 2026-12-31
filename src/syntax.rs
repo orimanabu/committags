@@ -79,7 +79,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v12\n");
+    let mut key = String::from("tree-sitter-v13\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -134,6 +134,10 @@ impl Worker {
     }
 
     fn collect(&mut self, blob: &Blob, tags: &mut Tags) -> Result<()> {
+        if blob.ext == "json" {
+            crate::ts_workspace::manifest(&self.source, blob.id, &mut self.links);
+            return Ok(());
+        }
         if blob.ext == "mod" {
             go::manifest(&self.source, blob.id, &mut self.links);
             return Ok(());

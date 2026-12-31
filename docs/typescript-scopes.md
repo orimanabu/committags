@@ -1,4 +1,4 @@
-# TypeScript の修飾名検索と VS Code での評価
+# TypeScript の修飾名検索と VS Code・LangChain.js での評価
 
 [修飾名検索のテスト対応表と既知の制約の再現方法](scope-test-coverage.md)
 
@@ -17,9 +17,24 @@
 
 名前付き import、別名、型専用 import、namespace import、名前のある default 宣言の import に対応する。SQLite の `ts_scopes` には Git blob ごとに修飾名、定義・参照の区別、import 元などと行番号列を保存する。検索時に指定コミットの呼び出し元のパスから相対 import を解決し、該当する定義があるかを確認する。`.js` から `.ts` への対応や拡張子省略、ディレクトリの `index.ts` も候補にする。同じ blob が別ディレクトリへ移動しても再解析せずに参照先を変えられる。
 
-`tsconfig.json` のパス設定、外部パッケージ、Mixin や動的な継承、戻り値型の省略時の推論には未対応。複数の候補ファイルがある場合の優先順位もコンパイラとは異なる。修飾名でのメソッド参照は呼び出し式を対象とするため、関数値として渡した箇所などは漏れる。型名の衝突などによる誤検出もあり得る。
+リポジトリ外のパッケージ、Mixin や動的な継承、戻り値型の省略時の推論には未対応。複数の候補ファイルがある場合の優先順位もコンパイラとは異なる。修飾名でのメソッド参照は呼び出し式を対象とするため、関数値として渡した箇所などは漏れる。型名の衝突などによる誤検出もあり得る。
 
-解析設定を tree-sitter-v9 に更新したため、旧版からの初回利用時には索引を再構築する。`--zstd` でも追加の表は SQLite に保存し、行番号列をパックする。追加の表自体には zstd を適用しない。
+解析設定を tree-sitter-v13 に更新したため、旧版からの初回利用時には索引を再構築する。`--zstd` でも追加の表は SQLite に保存し、行番号列をパックする。追加の表自体には zstd を適用しない。
+
+## パッケージ名とパス別名の解決
+
+```sh
+committags ref ChatPromptTemplate.fromMessages
+committags ref 'libs/langchain-core/src/runnables/base.ts#RunnableSequence.from'
+```
+
+相対パス以外の import・再エクスポートでは、[モジュール解決処理](../src/ts_workspace.rs) が検索対象の Git tree に存在するファイルを次の順で探す。呼び出し元の blob には元の指定を、設定の blob には必要な項目だけを `ts_manifests` に保存する。作業ツリーやインストール済みの依存は参照しない。
+
+1. 呼び出し元のディレクトリから上にたどり、最初の `tsconfig.json` を使う。コメントと末尾カンマを許容する。相対指定の `extends` を親から適用し、子の `paths` があれば親のマッピング全体を置き換える。循環は訪問済み集合で止め、最大64設定まで読む。
+2. `compilerOptions.paths` の完全一致を優先し、次に `*` の前が最も長い規則を使う。配列の順に `baseUrl` または paths を宣言した設定のディレクトリから候補を探す。シンボルが存在するかにかかわらず最初に見つかったファイルで決定する。見つからなければ `baseUrl` から直接探す。
+3. 同じ tree 内の `package.json` の `name` を使う。スコープ付きの名前にも対応する。同名パッケージが複数ある場合は解決しない。`exports` のルート、サブパス、ワイルドカード、配列を扱い、条件オブジェクトは `input`、`source`、`types`、`import`、`default`、`require` の順に実在するソースを探す。公開されていないサブパスやパッケージ外への指定は追わない。`exports` がない場合はサブパスの直接指定や `source`、`types`、`typings`、`module`、`main`、index を試す。
+
+相対 extends の対象として索引に含めるのは `tsconfig*.json`、`*.tsconfig.json`、`base.json`、tsconfig ディレクトリ直下の JSON。任意の設定名やパッケージからの設定継承、include/exclude、プロジェクト参照、ワークスペースの依存バージョン、Node.js の条件分岐の完全な再現には未対応。配布先 dist しかない指定から src への対応は推測しない。
 
 ## VS Code での実測（再エクスポート・継承対応前）
 
@@ -107,7 +122,7 @@ uri.with();
 
 URI の2件は追加前の検索結果をすべて含んでいた。増分は参照候補で、全件の正解判定は行っていない。初回構築は11.26秒から12.83秒（各1回）、DB は76.13 MiB から83.38 MiB（約9.5%増）。
 
-## LangChain.js での評価
+## LangChain.js での評価（パッケージ解決の追加前）
 
 対象は langchain-ai/langchainjs の `07dcbf89cd191ab98871fcef04ba1f71c7fad81f`。追跡対象に .ts が2,280ファイル、.tsx が3ファイル、package.json が61ファイルある。committags は `72923a9` を `cargo build --release --locked` でビルドした。既定の Tree-sitter でリポジトリ全体を解析した。
 
@@ -169,3 +184,26 @@ URI の2件は追加前の検索結果をすべて含んでいた。増分は参
 | @langchain/core/runnables | libs/langchain-core/src/runnables/index.js |
 
 既存の .js → .ts 解決と再エクスポート処理で、漏れていた335行もすべて取得できた。比較用 tree の変更は実装に含めていない。改善候補はリポジトリ内の package.json の `name` と `exports` をコミットごとに照合し、ソースへの対応が明示されたパッケージを解決すること。この例の `input` はパッケージ固有の設定として扱い、配布先の dist から一律に src を推測しない。
+
+## パッケージと paths の対応後の再評価
+
+LangChain.js の同じ HEAD を変更せず、対応前と同じ方法で再計測した。通常版と `--zstd` の26検索は標準出力が一致した。直接呼び出し459行との共通部分は124行から459行になり、前回漏れた335行をすべて取得できた。これは選んだ3種類の表記に限った検証で、全シンボルの再現率や適合率は未測定。
+
+| 検索語 | ref 行数 前 → 後 | 変更後の通常版 / --zstd（ms） |
+|---|---:|---:|
+| ChatPromptTemplate.fromMessages | 53 → 226 | 23.83 / 21.23 |
+| PromptTemplate.fromTemplate | 53 → 161 | 19.93 / 20.18 |
+| RunnableSequence.from | 20 → 74 | 20.14 / 18.89 |
+| BaseChatModel.invoke | 36 → 334 | 34.67 / 31.12 |
+| ChatOpenAI.invoke | 81 → 130 | 20.40 / 19.62 |
+| Runnable.pipe | 42 → 223 | 102.03 / 104.34 |
+| PromptTemplate.format | 19 → 42 | 19.21 / 20.63 |
+
+| 指標 | 通常版 前 → 後 | --zstd 前 → 後 |
+|---|---:|---:|
+| 初回構築 | 850.20 → 911.21 ms | 871.44 → 870.94 ms |
+| DB 容量 | 2.87 → 3.77 MiB | 2.10 → 2.98 MiB |
+
+相対パス以外の import 元と設定情報を保存するため、DB は通常版で約31%、圧縮版で約42%増えた。初回構築は2,442エントリー、解析した blob は2,326件。HEAD~1 に切り替えると package.json の変更が対象となり、再解析は1件。HEAD に戻ると両形式で再解析は0件だった。
+
+VS Code の同じ HEAD でも通常版を再測定した。初回構築は11.40秒、DB は85.54 MiB。定義ファイルを指定した `Disposable._register` は19,214行、`autorun` は2,036行、`URI.parse` は14,369行。設定情報の読み込みはパッケージ名による解決が必要になるまで遅らせたが、大規模な tree で設定とファイル一覧を読むコストは残る。例えば `URI.parse` の ref は76.13 ms だった。

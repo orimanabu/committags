@@ -16,9 +16,10 @@ pub struct Plan {
 
 fn supported(path: &str, parser: &Config) -> bool {
     if parser.mode == crate::parser::Mode::TreeSitter
-        && Path::new(path)
-            .file_name()
-            .is_some_and(|n| n == "Cargo.toml" || n == "go.mod")
+        && (crate::ts_workspace::is_manifest(Path::new(path))
+            || Path::new(path)
+                .file_name()
+                .is_some_and(|n| n == "Cargo.toml" || n == "go.mod"))
     {
         return true;
     }
