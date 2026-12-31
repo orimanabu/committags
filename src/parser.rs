@@ -8,14 +8,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn output(cmd: &mut Command) -> Result<String> {
+fn output_bytes(cmd: &mut Command) -> Result<Vec<u8>> {
     let result = cmd.output().with_context(|| format!("running {cmd:?}"))?;
     ensure!(
         result.status.success(),
         "{cmd:?}: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    Ok(String::from_utf8(result.stdout)?)
+    Ok(result.stdout)
+}
+
+pub fn output(cmd: &mut Command) -> Result<String> {
+    Ok(String::from_utf8(output_bytes(cmd)?)?)
+}
+
+// Git metadata and configuration remain strict. Only tag records can be
+// discarded independently without changing the identity of an input.
+pub(crate) fn tag_output(cmd: &mut Command) -> Result<String> {
+    let bytes = output_bytes(cmd)?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let mut text = String::new();
+            let mut skipped = 0;
+            for row in error.as_bytes().split_inclusive(|&b| b == b'\n') {
+                match std::str::from_utf8(row) {
+                    Ok(line) => text.push_str(line),
+                    Err(_) => skipped += 1,
+                }
+            }
+            eprintln!(
+                "warning: {} skipped {skipped} invalid UTF-8 tag rows",
+                cmd.get_program().to_string_lossy()
+            );
+            Ok(text)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -74,6 +102,9 @@ pub fn config(mode: Mode) -> Result<Config> {
     } else {
         (config_key(mode)?, Default::default())
     };
+    if mode != Mode::TreeSitter {
+        key.push_str("\nskip-nul-blobs-v1\n");
+    }
     if mode == Mode::CtagsHybrid {
         key.push_str("\nlexical-references-v1\n");
     }
@@ -495,7 +526,7 @@ fn parse_batch(
 ) -> Result<(Tags, Duration, Duration)> {
     let start = Instant::now();
     let dir = tempfile::tempdir()?;
-    let filenames: Vec<_> = blobs
+    let mut filenames: Vec<_> = blobs
         .iter()
         .map(|b| format!("{}.{}", b.id, b.ext))
         .collect();
@@ -518,17 +549,45 @@ fn parse_batch(
     }
     let setup = start.elapsed();
     let fetch = Instant::now();
-    git.read(blobs, |b, reader| {
-        let mut file = File::create(dir.path().join(format!("{}.{}", b.id, b.ext)))?;
-        std::io::copy(reader, &mut file)?;
-        Ok(())
+    let mut chunk = [0; 32 * 1024];
+    let mut active = Vec::with_capacity(blobs.len());
+    let mut names = filenames.iter();
+    git.read(blobs, |blob, reader| {
+        let name = names.next().unwrap();
+        let mut file = File::create(dir.path().join(name))?;
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                active.push(blob);
+                return Ok(());
+            }
+            if chunk[..n].contains(&0) {
+                // Drain the remainder to keep the cat-file stream aligned.
+                std::io::copy(reader, &mut std::io::sink())?;
+                return Ok(());
+            }
+            file.write_all(&chunk[..n])?;
+        }
     })?;
     let git_time = fetch.elapsed();
+    if active.len() != blobs.len() {
+        eprintln!(
+            "warning: skipped {} binary blobs containing NUL",
+            blobs.len() - active.len()
+        );
+        if active.is_empty() {
+            return Ok((Tags::new(), git_time, setup));
+        }
+        filenames = active
+            .iter()
+            .map(|b| format!("{}.{}", b.id, b.ext))
+            .collect();
+    }
     let parsing = Instant::now();
     if mode.uses_ctags() {
-        let mut tags = crate::ctags::definitions(dir.path(), &filenames, blobs)?;
+        let mut tags = crate::ctags::definitions(dir.path(), &filenames, &active)?;
         if mode == Mode::CtagsHybrid {
-            for (blob, name) in blobs.iter().zip(&filenames) {
+            for (blob, name) in active.iter().zip(&filenames) {
                 if let Some(language) = crate::lexer::Language::from_ext(&blob.ext) {
                     let source = std::fs::read(dir.path().join(name))?;
                     language.references(&source, blob.id, &mut tags)?;
@@ -539,7 +598,7 @@ fn parse_batch(
     }
     let mut tags = Tags::new();
     for kind in ["-d", "-rs"] {
-        let data = output(
+        let data = tag_output(
             tool("global", mode)
                 .current_dir(dir.path())
                 .args(["--result=ctags", "-f", kind])
@@ -587,10 +646,10 @@ pub(crate) struct BlobReader {
 }
 
 impl BlobReader {
-    pub(crate) fn read(
+    pub(crate) fn read<'a>(
         &mut self,
-        blobs: &[Blob],
-        mut consume: impl FnMut(&Blob, &mut dyn Read) -> Result<()>,
+        blobs: &'a [Blob],
+        mut consume: impl FnMut(&'a Blob, &mut dyn Read) -> Result<()>,
     ) -> Result<()> {
         let Self { input, reader } = self;
         // Keep one request ahead while parsing the current blob. The next
@@ -641,6 +700,16 @@ fn with_reader(run: impl FnOnce(&mut BlobReader) -> Result<()>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_tag_rows_do_not_hide_valid_rows_or_process_errors() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", r"printf 'before\n\306\t1.go\t50\nƒ\nafter'"]);
+        assert_eq!(tag_output(&mut cmd).unwrap(), "before\nƒ\nafter");
+        assert!(output(&mut cmd).is_err());
+        assert!(tag_output(Command::new("sh").args(["-c", "echo valid; exit 1"])).is_err());
+    }
 
     #[test]
     fn batches_bound_bytes_and_id_offsets() {

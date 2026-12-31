@@ -1,5 +1,5 @@
 //! Definition extraction using the Universal Ctags executable.
-use crate::parser::{Blob, Tags, output};
+use crate::parser::{Blob, Tags, output, tag_output};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -34,9 +34,9 @@ pub fn config() -> Result<(String, HashSet<String>)> {
     Ok((format!("universal-ctags-v1\n{version}\n{maps}"), extensions))
 }
 
-pub fn definitions(dir: &Path, filenames: &[String], blobs: &[Blob]) -> Result<Tags> {
+pub fn definitions(dir: &Path, filenames: &[String], blobs: &[&Blob]) -> Result<Tags> {
     // Format 1 with numeric addresses emits name, filename and line only.
-    let data = output(
+    let data = tag_output(
         command()
             .current_dir(dir)
             .args(["--format=1", "--sort=no", "--extras=-rp", "-n", "-f", "-"])

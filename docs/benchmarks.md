@@ -445,3 +445,7 @@ committags `d320b8a`、Kubernetes `bc998a1c03da86cbfa27d4904077a94ac827033f`。�
 パス・行番号の組で比較。NewMainKubelet は全モードで定義が `pkg/kubelet/kubelet.go:482`、参照対応の両モードで呼び出し 3 件を取得した。NewAPIServerCommand（定義 1 / 参照 3）、IsPodReady（4 / 83）、DeepCopyInto（3,012 / 6,228）も一致した。
 
 Run の定義は Tree-sitter 476 件、ctags 系 523 件。参照は Tree-sitter 9,623 件、ハイブリッド 9,990 件。Pod の参照は順に 18,121 / 19,778 件で共通 18,116 件。Tree-sitter のみの 5 件は `struct{ v1.Pod }` などの埋め込みフィールドだった。ハイブリッドのみの例には生成コードの型変換も含まれる。名前一致では同名メソッドが混在するため、件数だけで精度の優劣は判断できない。
+
+### バイナリ除外・不正な UTF-8 タグ行への対応後の確認
+
+同じ Kubernetes HEAD で、ファイルを手動除外せずに再確認した。ctags と ctags-hybrid は各 366 個の NUL を含む blob を除外し、global-pygments は UTF-8 として不正なタグ出力 20 行を破棄した。3 モードとも構築が完了し、NewMainKubelet の定義 1 件を取得した。参照対応の 2 モードではキャッシュから参照 3 件も取得できた。これは動作確認であり、構築時間の再測定は行っていない。

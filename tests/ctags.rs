@@ -143,3 +143,30 @@ fn hybrid_reuses_calls_across_changes_to_definitions() {
         assert!(hybrid(&old).1.contains("cached=true parsed=0"));
     }
 }
+
+#[test]
+#[ignore = "requires Universal Ctags and GNU Global"]
+fn binary_blobs_do_not_shift_tags_or_break_the_next_git_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    run(root, Command::new("git").args(["init", "-q"]));
+    let mut bytes = b"int hidden(void) {return 1;}\n".to_vec();
+    bytes.resize(40000, b' ');
+    bytes.resize(150000, 0);
+    fs::write(root.join("a.c"), b"int hidden(void){}\0").unwrap();
+    commit(root);
+    fs::write(root.join("a.c"), bytes).unwrap();
+    fs::write(root.join("b.c"), b"int visible(void){return 2;}\n").unwrap();
+    commit(root);
+    for mode in ["ctags", "ctags-hybrid", "global", "tree-sitter"] {
+        let query =
+            |args: &[&str]| run(root, Command::new(BIN).args(["--parser", mode]).args(args));
+        let (hits, log) = query(&["def", "visible"]);
+        assert_eq!(hits, "b.c:1\n");
+        if mode != "tree-sitter" {
+            assert!(log.contains("binary blobs"), "{log}");
+        }
+        assert!(query(&["def", "hidden"]).0.is_empty());
+        assert!(query(&["def", "hidden", "--rev", "HEAD~1"]).0.is_empty());
+    }
+}
