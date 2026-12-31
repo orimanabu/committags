@@ -58,6 +58,17 @@ Git blob をメモリ上で直接解析します。ワーカーごとにパー�
 - 旧版の Tree-sitter 索引は解析設定が異なるため、更新後の初回検索時に再構築します。古い索引は GC まで保持されます。
 - 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
 
+### TypeScript の修飾名検索（実験的）
+
+```sh
+committags def URI.parse
+committags ref DisposableStore.dispose
+committags ref 'src/vs/base/common/uri.ts#URI.parse'
+committags --rev HEAD~1 def 'src/vs/base/common/event.ts#Emitter.fire'
+```
+
+TypeScript / TSX ではクラスやインターフェースのメソッド、namespace の関数をドットで指定できます。同名の定義が複数ある場合は、定義ファイルのリポジトリ相対パスを `#` の前に指定します。型注釈、`new`、`this`、相対 import から呼び出し先を推定します。`URI.file(path).with(...)` のような呼び出しでは、明示された戻り値型を1段たどります。再エクスポートとクラス・インターフェースの `extends` をたどります。例えば `committags ref Disposable._register` には派生クラスからの呼び出しも含まれます。型が不明な呼び出しも調べるには `ref dispose` のように単純名で検索してください。[仕組み・制約・VS Code での実測](docs/typescript-scopes.md)
+
 ### Go の修飾名検索（実験的）
 
 ```sh

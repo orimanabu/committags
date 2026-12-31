@@ -11,5 +11,7 @@ DELETE FROM ranged_tags WHERE blob NOT IN live_blobs;
 DELETE FROM tag_ranges WHERE NOT EXISTS (SELECT 1 FROM ranged_tags WHERE bucket=tag_ranges.id);
 DELETE FROM rust_links WHERE blob NOT IN live_blobs;
 DELETE FROM go_names WHERE blob NOT IN live_blobs;
+DELETE FROM ts_scopes WHERE blob NOT IN live_blobs;
+DELETE FROM ts_edges WHERE blob NOT IN live_blobs;
 DELETE FROM blobs WHERE id NOT IN live_blobs;
 DELETE FROM configs WHERE id NOT IN (SELECT config FROM snapshots);

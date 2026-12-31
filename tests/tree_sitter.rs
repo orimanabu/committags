@@ -875,3 +875,257 @@ func invoke(r api.Runner) {
         );
     }
 }
+
+#[test]
+fn typescript_scopes_and_relative_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    for folder in ["a", "b"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    let service = r#"export class Store<T> {
+    dispose() {}
+    close() { this.dispose(); }
+    static create() {}
+    #clear() {}
+    reset() { this.#clear(); }
+}
+export interface Runner { run(): void }
+export function start() {}
+"#;
+    for folder in ["a", "b"] {
+        fs::write(root.join(folder).join("store.ts"), service).unwrap();
+        fs::write(
+            root.join(folder).join("view.tsx"),
+            r#"import { Store as S, start as begin } from './store.js';
+import type { Runner } from './store';
+import * as api from '../b/store';
+class View {
+    private subscriptions = new S<number>();
+    constructor(private readonly job: Runner) {}
+    render(s: S<number>) {
+        s.dispose();
+        { const s = unknown(); s.dispose(); }
+        s.dispose();
+        this.subscriptions.dispose();
+        this.job.run();
+        api.Store.create();
+        const other = new api.Store();
+        other.dispose();
+        begin();
+        return <div />;
+    }
+}
+"#,
+        )
+        .unwrap();
+    }
+    commit(root);
+    for z in [false, true] {
+        let query = |op: &str, s: &str| cli(root, z, &[op, s]).0;
+        assert_eq!(
+            query("def", "Store.dispose"),
+            "a/store.ts:2\nb/store.ts:2\n"
+        );
+        assert_eq!(query("def", "a/store.ts#Store.dispose"), "a/store.ts:2\n");
+        assert_eq!(
+            query("ref", "a/store.ts#Store.dispose"),
+            "a/store.ts:3\na/view.tsx:8\na/view.tsx:10\na/view.tsx:11\n"
+        );
+        assert_eq!(
+            query("ref", "b/store.ts#Store.dispose"),
+            "a/view.tsx:15\nb/store.ts:3\nb/view.tsx:8\nb/view.tsx:10\nb/view.tsx:11\nb/view.tsx:15\n"
+        );
+        assert_eq!(query("ref", "a/store.ts#Runner.run"), "a/view.tsx:12\n");
+        assert_eq!(
+            query("ref", "Store.create"),
+            "a/view.tsx:13\nb/view.tsx:13\n"
+        );
+        assert_eq!(query("def", "Store.#clear"), "a/store.ts:5\nb/store.ts:5\n");
+        assert_eq!(query("ref", "a/store.ts#Store.#clear"), "a/store.ts:6\n");
+        assert_eq!(query("ref", "a/store.ts#start"), "a/view.tsx:16\n");
+        assert!(query("ref", "dispose").contains("a/view.tsx:9\n"));
+    }
+}
+
+#[test]
+fn typescript_default_import_and_moved_caller_follow_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    for d in ["one", "two"] {
+        fs::create_dir_all(root.join(d).join("lib")).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    for d in ["one", "two"] {
+        fs::write(
+            root.join(d).join("lib/index.ts"),
+            "export default class Stream { flush() {} }\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("one/client.ts"),
+        "import Local from './lib';\nconst x = new Local();\nx.flush();\n",
+    )
+    .unwrap();
+    for i in 0..16 {
+        fs::write(root.join(format!("extra{i}.ts")), "// empty\n").unwrap();
+    }
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(
+            cli(root, z, &["ref", "one/lib/index.ts#Stream.flush"]).0,
+            "one/client.ts:3\n"
+        );
+        assert_eq!(
+            cli(root, z, &["ref", "one/lib/index.ts#Stream"]).0,
+            "one/client.ts:2\n"
+        );
+    }
+    fs::rename(root.join("one/client.ts"), root.join("two/client.ts")).unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (hits, log) = cli(root, z, &["ref", "two/lib/index.ts#Stream.flush"]);
+        assert!(log.contains("parsed=0 kind=delta"), "{log}");
+        assert_eq!(hits, "two/client.ts:3\n");
+        assert!(
+            cli(root, z, &["ref", "one/lib/index.ts#Stream.flush"])
+                .0
+                .is_empty()
+        );
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(
+                root,
+                z,
+                &["ref", "one/lib/index.ts#Stream.flush", "--rev", "HEAD~1"]
+            )
+            .0,
+            "one/client.ts:3\n"
+        );
+    }
+}
+
+#[test]
+fn typescript_barrels_inheritance_and_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("base.ts"), "export default class Base<T> { run() {} }\nexport interface Api { update(): void }\nexport function start() {}\n").unwrap();
+    fs::write(root.join("other.ts"), "export function start() {}\n").unwrap();
+    fs::write(root.join("barrel.ts"), "export { default as Parent, type Api, start as begin } from './base.js';\nexport * from './index';\n").unwrap();
+    fs::write(root.join("index.ts"), "export * from './barrel';\n").unwrap();
+    fs::write(
+        root.join("child.ts"),
+        r#"import { Parent as P, Api, begin } from './index.js';
+export class Child extends P<number> { call() { this.run(); } }
+class Grandchild extends Child { test() { this.run(); } }
+class Override extends Child {
+    run() { super.run(); }
+    test() { this.run(); }
+}
+interface Extended extends Api { }
+function invoke(a: Extended) { a.update(); }
+begin();
+new Grandchild().run();
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("ambiguous.ts"),
+        "export * from './base';\nexport * from './other';\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("client.ts"),
+        "import { start } from './ambiguous';\nstart();\n",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |op: &str, s: &str| cli(root, z, &[op, s]).0;
+        assert_eq!(query("def", "child.ts#Grandchild.run"), "base.ts:1\n");
+        assert_eq!(query("def", "index.ts#Parent.run"), "base.ts:1\n");
+        assert_eq!(query("def", "Override.run"), "child.ts:5\n");
+        assert_eq!(
+            query("ref", "base.ts#Base.run"),
+            "child.ts:2\nchild.ts:3\nchild.ts:5\nchild.ts:11\n"
+        );
+        assert_eq!(query("ref", "Override.run"), "child.ts:6\n");
+        assert_eq!(query("ref", "base.ts#Api.update"), "child.ts:9\n");
+        assert_eq!(query("ref", "base.ts#start"), "child.ts:10\n");
+        assert_eq!(query("def", "ambiguous.ts#start"), "");
+    }
+    fs::write(
+        root.join("index.ts"),
+        "export { start as begin } from './other';\n",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &["ref", "base.ts#start"]).0, "");
+        assert_eq!(cli(root, z, &["ref", "other.ts#start"]).0, "child.ts:10\n");
+        assert_eq!(
+            cli(root, z, &["ref", "base.ts#start", "--rev", "HEAD~1"]).0,
+            "child.ts:10\n"
+        );
+    }
+}
+
+#[test]
+fn typescript_explicit_returns_follow_the_declaring_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("types.ts"),
+        "export class First { run() {} }\nexport class Second { run() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("client.tsx"),
+        r#"import { make as build, Factory as F } from './factory.js';
+import { First } from './types';
+build().run();
+const result = build();
+result.run();
+F.create().run();
+class View {
+    field = F.create();
+    test() { this.field.run(); }
+}
+function use(x: unknown) { (x as First).run(); }
+function shadow(build: unknown) { build().run(); }
+"#,
+    )
+    .unwrap();
+    for i in 0..16 {
+        fs::write(root.join(format!("extra{i}.ts")), "// empty\n").unwrap();
+    }
+    for ty in ["First", "Second"] {
+        fs::write(root.join("factory.ts"),format!("import {{ {ty} as Result }} from './types';\nexport function make(): Result {{ return new Result(); }}\nexport class Factory {{ static create(): Result {{ return make(); }} }}\n")).unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("types.ts#{ty}.run")]);
+            let common = "client.tsx:3\nclient.tsx:5\nclient.tsx:6\nclient.tsx:9\n";
+            let first = format!("{common}client.tsx:11\n");
+            if ty == "First" {
+                assert_eq!(hits, first);
+            } else {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert_eq!(hits, common);
+                assert_eq!(
+                    cli(root, z, &["ref", "types.ts#First.run"]).0,
+                    "client.tsx:11\n"
+                );
+                assert_eq!(
+                    cli(root, z, &["ref", "types.ts#First.run", "--rev", "HEAD~1"]).0,
+                    first
+                );
+            }
+        }
+    }
+}

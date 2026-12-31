@@ -2,6 +2,7 @@ mod c_family;
 pub(crate) mod go;
 mod rust;
 pub(crate) mod rust_scopes;
+mod typescript;
 use crate::parser::{Blob, BlobReader, Tags};
 use anyhow::{Context, Result};
 use std::{
@@ -30,6 +31,7 @@ enum Extractor {
     CFamily(c_family::Extractor),
     Rust(rust::Extractor),
     Go(go::Extractor),
+    TypeScript(typescript::Extractor),
     Tags(TagsConfiguration),
 }
 
@@ -49,7 +51,6 @@ impl Language {
 
     fn compile(self) -> Result<Extractor> {
         let js = tree_sitter_javascript::TAGS_QUERY;
-        let ts = tree_sitter_typescript::TAGS_QUERY;
         let (language, queries): (_, &[&str]) = match self {
             Self::C | Self::Cpp => {
                 return Ok(Extractor::CFamily(c_family::Extractor::new(
@@ -59,8 +60,11 @@ impl Language {
             Self::Go => return Ok(Extractor::Go(go::Extractor::new()?)),
             Self::Rust => return Ok(Extractor::Rust(rust::Extractor::new()?)),
             Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
-            Self::Typescript => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT, &[ts, js]),
-            Self::Tsx => (tree_sitter_typescript::LANGUAGE_TSX, &[ts, js, JSX]),
+            Self::Typescript | Self::Tsx => {
+                return Ok(Extractor::TypeScript(typescript::Extractor::new(
+                    self == Self::Tsx,
+                )?));
+            }
         };
         TagsConfiguration::new(language.into(), &queries.join("\n"), "")
             .map(Extractor::Tags)
@@ -70,7 +74,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v6\n");
+    let mut key = String::from("tree-sitter-v9\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -139,6 +143,9 @@ impl Worker {
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
         };
         let config = match extractor {
+            Extractor::TypeScript(parser) => {
+                return parser.collect(&self.source, blob.id, tags, &mut self.links);
+            }
             Extractor::Go(parser) => {
                 return parser.collect(
                     &self.source,

@@ -8,6 +8,7 @@ mod modules;
 mod parser;
 mod snapshot;
 mod syntax;
+mod ts_search;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use parser::{Blob, output};
@@ -254,8 +255,12 @@ impl Search<'_> {
             return Ok(Vec::new());
         }
         let rooted = symbol.starts_with("crate::");
-        let mut hits = if symbol.contains('.') && !symbol.contains("::") {
-            go_search::search(self, symbol, def)?
+        let mut hits = if ts_search::file_symbol(symbol).is_some() {
+            ts_search::search(self.db, self.id, symbol, def)?
+        } else if symbol.contains('.') && !symbol.contains("::") {
+            let mut hits = go_search::search(self, symbol, def)?;
+            hits.extend(ts_search::search(self.db, self.id, symbol, def)?);
+            hits
         } else if rooted {
             Vec::new()
         } else {

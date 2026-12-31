@@ -1,0 +1,318 @@
+//! Resolve relative TypeScript imports at the paths in a single Git snapshot.
+use crate::{Hits, lines};
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Component, Path, PathBuf},
+};
+
+fn resolves(caller: &Path, source: &str, mut contains: impl FnMut(&Path) -> bool) -> bool {
+    if source.is_empty() {
+        return contains(caller);
+    }
+    if !(source.starts_with("./") || source.starts_with("../")) {
+        return false;
+    }
+    let mut target = caller.parent().unwrap_or(Path::new("")).to_path_buf();
+    for part in Path::new(source).components() {
+        match part {
+            Component::Normal(p) => target.push(p),
+            Component::CurDir => {}
+            Component::ParentDir if target.pop() => {}
+            _ => return false,
+        }
+    }
+    if contains(&target) {
+        return true;
+    }
+    let extensions: &[&str] = match target.extension().and_then(|e| e.to_str()) {
+        Some("js" | "jsx") => &["ts", "tsx", "d.ts"],
+        Some("mjs") => &["mts", "d.mts"],
+        Some("cjs") => &["cts", "d.cts"],
+        _ => {
+            let base = target.to_string_lossy();
+            return ["ts", "tsx", "d.ts", "mts", "cts"].iter().any(|ext| {
+                contains(Path::new(&format!("{base}.{ext}")))
+                    || contains(&target.join(format!("index.{ext}")))
+            });
+        }
+    };
+    extensions
+        .iter()
+        .any(|ext| contains(&target.with_extension(ext)))
+}
+
+pub fn file_symbol(symbol: &str) -> Option<(&str, &str)> {
+    symbol.split_once('#').filter(|(path, _)| {
+        [".ts", ".tsx", ".mts", ".cts"]
+            .iter()
+            .any(|ext| path.ends_with(ext))
+    })
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+struct Item {
+    file: PathBuf,
+    name: String,
+}
+
+#[derive(Clone)]
+struct Edge {
+    file: PathBuf,
+    source: String,
+    name: String,
+    target: String,
+    inherits: bool,
+}
+
+// Apply the same snapshot and invalidation rules to definitions, calls and edges.
+const LAYERS: &str = "WITH layers(id) AS (
+    SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
+)";
+const ACTIVE: &str = " AND f.snapshot=layers.id AND f.blob=t.blob
+    AND (layers.id=?1 OR NOT EXISTS (
+        SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))";
+
+struct Resolver<'a> {
+    db: &'a Connection,
+    id: i64,
+    suffix: &'a str,
+    sites: rusqlite::CachedStatement<'a>,
+    stars: Vec<Edge>,
+    definitions: HashMap<Item, Vec<u32>>,
+    loaded: HashSet<String>,
+    visited: HashSet<(Item, String, String)>,
+}
+
+impl Resolver<'_> {
+    fn edges(&self, key: &str, reverse: bool) -> Result<Vec<Edge>> {
+        let column = if reverse { "target" } else { "name" };
+        let mut stmt = self.db.prepare_cached(&format!(
+            "{LAYERS} SELECT f.path,t.source,t.name,t.target,t.inherits
+             FROM layers CROSS JOIN ts_edges t CROSS JOIN files f
+             WHERE t.{column}=?2 {ACTIVE}"
+        ))?;
+        let rows = stmt.query_map(params![self.id, key], |row| {
+            Ok(Edge {
+                file: PathBuf::from(row.get::<_, String>(0)?),
+                source: row.get(1)?,
+                name: row.get(2)?,
+                target: row.get(3)?,
+                inherits: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn inherited(&self) -> bool {
+        !self.suffix.is_empty() && !self.suffix.starts_with(".#") && self.suffix != ".constructor"
+    }
+
+    fn load(&mut self, name: &str) -> Result<()> {
+        if self.loaded.insert(name.to_owned()) {
+            let mut rows =
+                self.sites
+                    .query(params![self.id, format!("{name}{}", self.suffix), true])?;
+            while let Some(row) = rows.next()? {
+                let item = Item {
+                    file: PathBuf::from(row.get::<_, String>(0)?),
+                    name: name.into(),
+                };
+                self.definitions
+                    .entry(item)
+                    .or_default()
+                    .extend(lines::unpack(row.get_ref(2)?)?);
+            }
+        }
+        Ok(())
+    }
+
+    // Resolve a public alias or inherited method to its declaring file.
+    fn roots(
+        &mut self,
+        name: &str,
+        file: Option<&Path>,
+        from: Option<&Edge>,
+        depth: usize,
+    ) -> Result<HashSet<Item>> {
+        let mut found = HashSet::new();
+        if depth > 64 {
+            return Ok(found);
+        }
+        self.load(name)?;
+        let matches = |path: &Path| {
+            file.is_none_or(|f| f == path)
+                && from.is_none_or(|e| resolves(&e.file, &e.source, |p| p == path))
+        };
+        for item in self.definitions.keys() {
+            if item.name == name && matches(&item.file) {
+                found.insert(item.clone());
+            }
+        }
+        let mut explicit = HashSet::new();
+        for edge in self.edges(name, false)? {
+            if !matches(&edge.file) || (edge.inherits && !self.inherited()) {
+                continue;
+            }
+            explicit.insert(edge.file.clone());
+            let here = Item {
+                file: edge.file.clone(),
+                name: name.into(),
+            };
+            if self.definitions.contains_key(&here)
+                || !self
+                    .visited
+                    .insert((here, edge.source.clone(), edge.target.clone()))
+            {
+                continue;
+            }
+            found.extend(self.roots(&edge.target, None, Some(&edge), depth + 1)?);
+        }
+        if name != "default" && (file.is_some() || from.is_some()) {
+            let stars: Vec<_> = self
+                .stars
+                .iter()
+                .filter(|e| matches(&e.file) && !explicit.contains(&e.file))
+                .cloned()
+                .collect();
+            let mut via_star = HashSet::new();
+            for edge in stars {
+                let here = Item {
+                    file: edge.file.clone(),
+                    name: name.into(),
+                };
+                if self.definitions.contains_key(&here)
+                    || !self
+                        .visited
+                        .insert((here, edge.source.clone(), name.into()))
+                {
+                    continue;
+                }
+                via_star.extend(self.roots(name, None, Some(&edge), depth + 1)?);
+            }
+            if via_star.len() == 1 {
+                found.extend(via_star);
+            }
+        }
+        Ok(found)
+    }
+
+    fn references(&mut self, roots: HashSet<Item>) -> Result<Hits> {
+        let mut hits = Vec::new();
+        // Expand wildcard paths once, even when a base class has thousands of descendants.
+        let mut barrels: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
+        let stars = self.stars.clone();
+        for edge in &stars {
+            resolves(&edge.file, &edge.source, |path| {
+                barrels.entry(path.to_owned()).or_default().push(&edge.file);
+                false
+            });
+        }
+        let mut pending: BTreeMap<String, HashSet<PathBuf>> = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for root in roots {
+            seen.insert(root.clone());
+            pending.entry(root.name).or_default().insert(root.file);
+        }
+        while let Some((name, files)) = pending.pop_first() {
+            let mut rows =
+                self.sites
+                    .query(params![self.id, format!("{name}{}", self.suffix), false])?;
+            while let Some(row) = rows.next()? {
+                let caller: String = row.get(0)?;
+                if resolves(Path::new(&caller), row.get_ref(1)?.as_str()?, |p| {
+                    files.contains(p)
+                }) {
+                    hits.push((caller, lines::unpack(row.get_ref(2)?)?));
+                }
+            }
+            drop(rows);
+            let mut next = Vec::new();
+            for edge in self.edges(&name, true)? {
+                if edge.name.ends_with("()") && self.suffix.is_empty() {
+                    continue;
+                }
+                if (!edge.inherits || self.inherited())
+                    && resolves(&edge.file, &edge.source, |p| files.contains(p))
+                {
+                    next.push((
+                        Item {
+                            file: edge.file,
+                            name: edge.name,
+                        },
+                        false,
+                    ));
+                }
+            }
+            if name != "default" {
+                for path in &files {
+                    for &barrel in barrels.get(path).into_iter().flatten() {
+                        next.push((
+                            Item {
+                                file: barrel.clone(),
+                                name: name.clone(),
+                            },
+                            true,
+                        ));
+                    }
+                }
+            }
+            for (item, star) in next {
+                if seen.contains(&item) {
+                    continue;
+                }
+                self.load(&item.name)?;
+                if self.definitions.contains_key(&item) {
+                    continue;
+                }
+                if star {
+                    self.visited.clear();
+                    let targets = self.roots(&item.name, Some(&item.file), None, 0)?;
+                    if targets.is_empty() || !targets.iter().any(|t| seen.contains(t)) {
+                        continue;
+                    }
+                }
+                if seen.insert(item.clone()) {
+                    pending.entry(item.name).or_default().insert(item.file);
+                }
+            }
+        }
+        Ok(hits)
+    }
+}
+
+pub fn search(db: &Connection, id: i64, symbol: &str, def: bool) -> Result<Hits> {
+    let (file, symbol) =
+        file_symbol(symbol).map_or((None, symbol), |(p, s)| (Some(Path::new(p)), s));
+    let (name, suffix) = symbol.split_at(symbol.find('.').unwrap_or(symbol.len()));
+    let sites = db.prepare_cached(&format!(
+        "{LAYERS} SELECT f.path,t.source,t.line FROM layers CROSS JOIN ts_scopes t CROSS JOIN files f
+        WHERE t.symbol=?2 AND t.def=?3 {ACTIVE}"
+    ))?;
+    let mut resolver = Resolver {
+        db,
+        id,
+        suffix,
+        sites,
+        stars: vec![],
+        definitions: HashMap::new(),
+        loaded: HashSet::new(),
+        visited: HashSet::new(),
+    };
+    resolver.stars = resolver.edges("*", true)?;
+    let roots = resolver.roots(name, file, None, 0)?;
+    if def {
+        Ok(roots
+            .into_iter()
+            .map(|item| {
+                (
+                    item.file.to_string_lossy().into_owned(),
+                    resolver.definitions.remove(&item).unwrap(),
+                )
+            })
+            .collect())
+    } else {
+        resolver.references(roots)
+    }
+}

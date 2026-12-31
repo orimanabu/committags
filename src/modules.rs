@@ -6,6 +6,20 @@ use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 pub enum Link {
+    TypeScriptEdge {
+        blob: i64,
+        name: String,
+        target: String,
+        source: String,
+        inherits: bool,
+    },
+    TypeScript {
+        blob: i64,
+        symbol: String,
+        def: bool,
+        source: String,
+        lines: Vec<u32>,
+    },
     Go {
         blob: i64,
         name: String,
@@ -21,6 +35,30 @@ pub enum Link {
 impl Link {
     pub fn store(self, db: &Connection) -> Result<()> {
         match self {
+            Link::TypeScriptEdge {
+                blob,
+                name,
+                target,
+                source,
+                inherits,
+            } => db
+                .prepare_cached("INSERT OR IGNORE INTO ts_edges VALUES(?,?,?,?,?)")?
+                .execute(params![target, name, blob, source, inherits])?,
+            Link::TypeScript {
+                blob,
+                symbol,
+                def,
+                source,
+                mut lines,
+            } => db
+                .prepare_cached("INSERT INTO ts_scopes VALUES(?,?,?,?,?)")?
+                .execute(params![
+                    symbol,
+                    def,
+                    blob,
+                    source,
+                    crate::lines::pack(&mut lines)
+                ])?,
             Link::Rust { blob, name, path } => db
                 .prepare_cached("INSERT OR IGNORE INTO rust_links VALUES(?,?,?)")?
                 .execute(params![blob, name, path])?,
