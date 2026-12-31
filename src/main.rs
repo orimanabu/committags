@@ -149,7 +149,7 @@ fn main() -> Result<()> {
         let mut db = open_db(common.trim_end_matches('\n'), cli.zstd)?;
         return cache::run(&mut db, action, opt);
     }
-    let (common, tree, config) = std::thread::scope(|scope| -> Result<_> {
+    let (common, tree, mut config) = std::thread::scope(|scope| -> Result<_> {
         let probe = scope.spawn(|| parser::config(cli.parser));
         let output = git(&[
             "rev-parse",
@@ -172,11 +172,12 @@ fn main() -> Result<()> {
         Ok((common.to_owned(), tree.to_owned(), config))
     })?;
     let mut db = open_db(&common, cli.zstd)?;
+    parser::complete_config(&db, cli.parser, &mut config)?;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let workers = |limit| cli.jobs.map(usize::from).unwrap_or(available.min(limit));
     let jobs = workers(4);
     let parse_jobs = match cli.parser {
-        parser::Mode::Global => jobs,
+        parser::Mode::Global | parser::Mode::NativePygments => jobs,
         parser::Mode::TreeSitter => workers(6),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

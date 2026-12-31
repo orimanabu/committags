@@ -1,6 +1,6 @@
 # committags
 
-Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。未コミットの編集は検索対象に含まれません。
+Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。既定では C/C++ が対象です。未コミットの編集は検索対象に含まれません。
 
 ## 使い方
 
@@ -17,7 +17,17 @@ committags def schedule --rev v6.12
 
 索引は初回検索時にも作成されます。標準出力にリポジトリルートからの相対パスと行番号を `path:line` 形式で、標準エラーに tree ID、索引の再利用有無、解析した blob 数を表示します。該当なしの場合は標準出力が空になります。
 
-## Tree-sitter による多言語検索（案 A）
+## パーサーの選択
+
+| 指定 | 対象 | Git 以外の実行時依存 |
+|---|---|---|
+| 省略または `--parser global` | C/C++ | GNU Global |
+| `--parser native-pygments` | C/C++、Go、Rust、JS、TS | GNU Global、Pygments プラグイン、Python、Pygments、Universal Ctags |
+| `--parser tree-sitter` | 上記に加えて JSX、TSX など | なし |
+
+パーサーはコマンドごとに指定します。同じコミットでもパーサーごとに索引が分かれ、切り替えて戻ると以前の索引を再利用します。全モードで `--zstd` を利用できます。
+
+## Tree-sitter による多言語検索
 
 `--parser tree-sitter` を指定すると GNU Global、Universal Ctags、Python を使わずに解析・検索できます。インデックス作成と検索で同じオプションを指定してください。
 
@@ -45,6 +55,26 @@ Git blob をメモリ上で直接解析します。ワーカーごとにパー�
 - 引数や局所変数と同じ名前の参照は C/C++ の構文上の範囲で抑制します。型・言語をまたぐ同名シンボルの厳密な区別はできません。Rust の定数参照は大文字の名前を引数や式で使う場合などに対応します。検索例と計測値は [案 A の改善結果](docs/parser-comparison.md#案-a-の改善結果) を参照してください。
 - 旧版の Tree-sitter 索引は解析設定が異なるため、更新後の初回検索時に再構築します。古い索引は GC まで保持されます。
 - 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
+
+## GNU Global の native-pygments による多言語検索
+
+`--parser native-pygments` を指定すると C/C++ に加えて Go（.go）、Rust（.rs）、JavaScript（.js）、TypeScript（.ts）を検索できます。JSX と TSX は対象外です。通常版と `--zstd` の両方で使えます。
+
+```sh
+committags --parser native-pygments index
+committags --parser native-pygments def parse_batch
+committags --parser native-pygments ref parse_batch --rev HEAD~1
+committags --parser native-pygments --zstd def parse_batch
+```
+
+GNU Global の native-pygments 設定、Pygments プラグイン、Universal Ctags、Python と Pygments が必要です。組み込みパーサーが C/C++ を扱い、追加言語では Universal Ctags が定義、Pygments が参照候補を抽出します。名前の一致で検索するため、別の型、スコープ、言語の同名シンボルも混在します。元のパスに依存する言語判定には対応していません。
+
+- インデックス作成と検索の両方で同じ `--parser` を指定してください。省略時は従来の C/C++ 専用キャッシュを使用し、追加の依存は不要です。
+- 永続化先は従来の SQLite です。GTAGS 一式は解析中の一時ファイルです。解析設定が異なると C/C++ も別々に保存します。`cache stats` と `cache gc` は選択した DB 内の全パーサー設定が対象です。
+- GNU Global の設定・版、Universal Ctags と Pygments の版、プラグインと補助スクリプトの内容をキャッシュキーに含めます。Universal Ctags の個人設定など外部ツールの設定変更をすべて検出するわけではありません。
+- 起動時は GNU Global の版と有効な設定を毎回確認します。追加ツールの版とハッシュは各 SQLite DB の `pygments_probe` に 1 件保存します。実行ファイル、プラグイン、Python のパッケージや検索パスなどの変更を検出すると再確認します。以前の案 C の索引もそのまま再利用できます。
+- 新規解析する追加言語ごとに、同じバッチで小さな関数の定義と呼び出しを抽出できるか確認します。失敗した場合、その索引は保存されません。
+- 追加依存をインストールした環境では `cargo test --locked --test native_pygments -- --include-ignored` で多言語の結合テストを実行できます。
 
 ## 現在の実装
 

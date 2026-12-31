@@ -18,7 +18,15 @@ pub fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn tool(name: &str) -> Command {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Mode {
+    #[value(alias = "default")]
+    Global,
+    NativePygments,
+    TreeSitter,
+}
+
+fn tool(name: &str, mode: Mode) -> Command {
     let mut c = Command::new(name);
     for key in [
         "GTAGSROOT",
@@ -35,14 +43,12 @@ fn tool(name: &str) -> Command {
     ] {
         c.env_remove(key);
     }
+    if mode == Mode::NativePygments {
+        c.env("GTAGSLABEL", "native-pygments")
+            .env_remove("GTAGSPYGMENTSOPTS");
+    }
     c.env("LC_ALL", "C");
     c
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Mode {
-    Global,
-    TreeSitter,
 }
 
 pub fn config(mode: Mode) -> Result<String> {
@@ -59,8 +65,9 @@ pub fn config(mode: Mode) -> Result<String> {
     // Preserve the cache key order even if the probes finish out of order.
     std::thread::scope(|scope| -> Result<()> {
         let path = dir.path();
-        let probes = commands
-            .map(|(name, arg)| scope.spawn(move || output(tool(name).current_dir(path).arg(arg))));
+        let probes = commands.map(|(name, arg)| {
+            scope.spawn(move || output(tool(name, mode).current_dir(path).arg(arg)))
+        });
         for probe in probes {
             key.push_str(
                 &probe
@@ -70,7 +77,197 @@ pub fn config(mode: Mode) -> Result<String> {
         }
         Ok(())
     })?;
+    if mode == Mode::NativePygments {
+        key.push_str("\nnative-pygments-v1\n");
+    }
     Ok(key)
+}
+
+// GNU Global's effective configuration and versions are checked on every run.
+// Only reuse the plugin suffix for the exact same configuration and inputs.
+pub fn complete_config(db: &Connection, mode: Mode, key: &mut String) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    if mode != Mode::NativePygments {
+        return Ok(());
+    }
+    let cached = db
+        .query_row(
+            "SELECT paths,stamp,suffix FROM pygments_probe WHERE id=1 AND config=?1",
+            [key.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((paths, stamp, suffix)) = cached
+        && probe_stamp(&paths).as_ref() == Some(&stamp)
+    {
+        key.push_str(&suffix);
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut suffix = String::new();
+    let paths = plugin_config(&mut suffix, dir.path()).context(
+        "native-pygments requires GNU Global's Pygments plugin, Universal Ctags and Python Pygments"
+    )?;
+    if let Some(stamp) = probe_stamp(&paths) {
+        db.execute(
+            "INSERT OR REPLACE INTO pygments_probe(id,config,paths,stamp,suffix)
+             VALUES(1,?1,?2,?3,?4)",
+            rusqlite::params![key.as_str(), paths, stamp, suffix],
+        )?;
+    }
+    key.push_str(&suffix);
+    Ok(())
+}
+
+fn plugin_config(key: &mut String, dir: &std::path::Path) -> Result<String> {
+    let setting = |name: &str| -> Result<String> {
+        Ok(output(
+            tool("gtags", Mode::NativePygments)
+                .current_dir(dir)
+                .arg(format!("--config={name}")),
+        )?
+        .trim()
+        .to_owned())
+    };
+    let ctags = setting("ctagscom")?;
+    let version = output(Command::new(&ctags).current_dir(dir).arg("--version"))?;
+    ensure!(
+        version.contains("Universal Ctags"),
+        "expected Universal Ctags at {ctags}"
+    );
+    key.push_str(&version);
+
+    // Use the interpreter selected by GNU Global's helper, which can differ from PATH.
+    let script =
+        std::path::PathBuf::from(setting("datadir")?).join("gtags/script/pygments_parser.py");
+    let source = std::fs::read_to_string(&script)
+        .with_context(|| format!("reading {}", script.display()))?;
+    let shebang = source
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("#!");
+    let python = shebang
+        .split_whitespace()
+        .next()
+        .filter(|p| p.contains("python"))
+        .unwrap_or("python3");
+    let info = output(
+        Command::new(python)
+            .current_dir(dir)
+            .args(["-c", PYTHON_PROBE]),
+    )?;
+    let (version, roots) = info.split_once('\n').context("invalid Pygments probe")?;
+    key.push_str(version);
+    key.push('\n');
+    let lib = std::path::PathBuf::from(setting("pygmentslib")?);
+    let candidates = [lib.with_extension("so"), lib.with_extension("dylib"), lib];
+    let library = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .context("missing pygments-parser library")?;
+    key.push_str(&output(
+        Command::new("git")
+            .args(["hash-object", "--no-filters", "--"])
+            .arg(&script)
+            .arg(library),
+    )?);
+    let mut paths = format!("{roots}{ctags}\n{}\n", script.display());
+    for path in candidates {
+        paths.push_str(&path.to_string_lossy());
+        paths.push('\n');
+    }
+    Ok(paths)
+}
+
+// Watch import roots as well as the selected package so a new installation
+// earlier in sys.path invalidates the cached result.
+const PYTHON_PROBE: &str = r#"
+import os, sys, site, pygments
+print(sys.executable, pygments.__version__)
+print(sys.executable)
+print(pygments.__file__)
+for root in sys.path + [site.getusersitepackages()]:
+    if root:
+        print(os.path.abspath(root))
+        print(os.path.abspath(os.path.join(root, "pygments")))
+"#;
+
+fn probe_stamp(paths: &str) -> Option<String> {
+    use std::fmt::Write;
+    let mut stamp = String::from("v1");
+    for name in [
+        "PATH",
+        "HOME",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PYTHONNOUSERSITE",
+        "VIRTUAL_ENV",
+    ] {
+        write!(stamp, " {:?}", std::env::var_os(name)).ok()?;
+    }
+    let gtags = std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|p| p.join("gtags"))
+        .find(|p| p.is_file())?;
+    for path in std::iter::once(gtags.as_path()).chain(paths.lines().map(std::path::Path::new)) {
+        write!(stamp, " {path:?}").ok()?;
+        if !path.is_absolute() {
+            return None;
+        }
+        match path.metadata() {
+            Ok(m) => {
+                write!(stamp, " {} {:?}", m.len(), m.modified().ok()?).ok()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    write!(
+                        stamp,
+                        " {} {} {} {}",
+                        m.dev(),
+                        m.ino(),
+                        m.ctime(),
+                        m.ctime_nsec()
+                    )
+                    .ok()?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamp.push_str(" missing"),
+            Err(_) => return None,
+        }
+    }
+    Some(stamp)
+}
+
+// Include one known definition and call for each plugin language in a batch.
+// The helper can exit successfully even when the definitions backend is absent.
+const PLUGIN_LANGUAGES: &[(&str, &str)] = &[
+    (
+        "go",
+        "package probe\nfunc Probe() {}\nfunc Use() { Probe() }\n",
+    ),
+    ("rs", "fn Probe() {}\nfn main() { Probe(); }\n"),
+    ("js", "function Probe() {}\nProbe();\n"),
+    ("ts", "function Probe() {}\nProbe();\n"),
+];
+
+impl Mode {
+    pub fn supports(self, ext: &str) -> bool {
+        if self == Self::TreeSitter {
+            return crate::syntax::Language::from_ext(ext).is_some();
+        }
+        matches!(
+            ext,
+            "c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H"
+        ) || (self == Self::NativePygments
+            && PLUGIN_LANGUAGES.iter().any(|(suffix, _)| *suffix == ext))
+    }
 }
 
 pub struct Blob {
@@ -190,7 +387,7 @@ pub fn parse(
                         let Some(batch) = next else { break };
                         let (tags, g, p) = match &mut syntax {
                             Some(worker) => worker.parse_batch(git, batch),
-                            None => parse_batch(git, batch),
+                            None => parse_batch(git, batch, mode),
                         }?;
                         let count = tags.len();
                         let start = Instant::now();
@@ -255,7 +452,11 @@ pub fn parse(
     Ok(())
 }
 
-fn parse_batch(git: &mut BlobReader, blobs: &[Blob]) -> Result<(Tags, Duration, Duration)> {
+fn parse_batch(
+    git: &mut BlobReader,
+    blobs: &[Blob],
+    mode: Mode,
+) -> Result<(Tags, Duration, Duration)> {
     let start = Instant::now();
     let dir = tempfile::tempdir()?;
     // global -f requires registered source paths. Build GPATH with empty
@@ -264,10 +465,18 @@ fn parse_batch(git: &mut BlobReader, blobs: &[Blob]) -> Result<(Tags, Duration, 
         .iter()
         .map(|b| format!("{}.{}", b.id, b.ext))
         .collect();
-    for name in &filenames {
+    let probes: Vec<_> = PLUGIN_LANGUAGES
+        .iter()
+        .filter(|(ext, _)| mode == Mode::NativePygments && blobs.iter().any(|b| b.ext == *ext))
+        .map(|(ext, source)| (format!("probe.{ext}"), source))
+        .collect();
+    for name in filenames.iter().chain(probes.iter().map(|(name, _)| name)) {
         File::create(dir.path().join(name))?;
     }
-    output(tool("gtags").current_dir(dir.path()))?;
+    output(tool("gtags", mode).current_dir(dir.path()))?;
+    for (name, source) in &probes {
+        std::fs::write(dir.path().join(name), source)?;
+    }
     let setup = start.elapsed();
     let fetch = Instant::now();
     git.read(blobs, |b, reader| {
@@ -280,11 +489,13 @@ fn parse_batch(git: &mut BlobReader, blobs: &[Blob]) -> Result<(Tags, Duration, 
     let mut tags = Tags::new();
     for kind in ["-d", "-rs"] {
         let data = output(
-            tool("global")
+            tool("global", mode)
                 .current_dir(dir.path())
                 .args(["--result=ctags", "-f", kind])
-                .args(&filenames),
+                .args(&filenames)
+                .args(probes.iter().map(|(name, _)| name)),
         )?;
+        let mut verified = std::collections::HashSet::new();
         for row in data.lines() {
             let mut fields = row.split('\t');
             let symbol = fields.next().unwrap();
@@ -292,6 +503,12 @@ fn parse_batch(git: &mut BlobReader, blobs: &[Blob]) -> Result<(Tags, Duration, 
                 .next()
                 .context("missing tag path")?
                 .trim_start_matches("./");
+            if path.starts_with("probe.") {
+                if symbol == "Probe" {
+                    verified.insert(path);
+                }
+                continue;
+            }
             let id: i64 = path
                 .split_once('.')
                 .context("invalid tag path")?
@@ -302,6 +519,12 @@ fn parse_batch(git: &mut BlobReader, blobs: &[Blob]) -> Result<(Tags, Duration, 
             tags.entry((symbol.to_owned(), kind == "-d", id))
                 .or_default()
                 .push(line);
+        }
+        for (name, _) in &probes {
+            ensure!(
+                verified.contains(name.as_str()),
+                "native-pygments failed {kind} check for {name}, check the language map, Universal Ctags and Pygments"
+            );
         }
     }
     Ok((tags, git_time, setup + parsing.elapsed()))

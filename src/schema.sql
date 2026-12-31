@@ -39,3 +39,9 @@ CREATE TABLE IF NOT EXISTS ranged_tags (
     bucket INTEGER, symbol TEXT, def INTEGER, blob INTEGER, line INTEGER,
     PRIMARY KEY(bucket, symbol, def, blob)
 ) WITHOUT ROWID;
+
+-- This singleton accelerates version discovery without changing snapshot keys.
+CREATE TABLE IF NOT EXISTS pygments_probe (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    config TEXT NOT NULL, paths TEXT NOT NULL, stamp TEXT NOT NULL, suffix TEXT NOT NULL
+);

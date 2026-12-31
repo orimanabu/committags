@@ -15,17 +15,10 @@ pub struct Plan {
 }
 
 fn supported(path: &str, mode: Mode) -> bool {
-    if mode == Mode::TreeSitter {
-        return Path::new(path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(crate::syntax::Language::from_ext)
-            .is_some();
-    }
-    matches!(
-        Path::new(path).extension().and_then(|s| s.to_str()),
-        Some("c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H")
-    )
+    Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| mode.supports(ext))
 }
 
 fn full(tree: &str, mode: Mode) -> Result<Plan> {
