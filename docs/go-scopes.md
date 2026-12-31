@@ -1,5 +1,7 @@
 # Go のパッケージ・レシーバー別検索
 
+[修飾名検索のテスト対応表と既知の制約の再現方法](scope-test-coverage.md)
+
 Tree-sitter の Go 構文木を [Go 抽出器](../src/syntax/go.rs) で一度走査し、[検索時](../src/go_search.rs) に対象リビジョンのファイル配置と結合する。Go コンパイラ、gopls、外部モジュールのダウンロードは不要。通常 SQLite と `--zstd` に対応する。
 
 ## キーの選び方

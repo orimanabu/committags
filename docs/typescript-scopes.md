@@ -1,5 +1,7 @@
 # TypeScript の修飾名検索と VS Code での評価
 
+[修飾名検索のテスト対応表と既知の制約の再現方法](scope-test-coverage.md)
+
 既定の Tree-sitter パーサーで `.ts`、`.tsx`、`.mts`、`.cts` を対象にする。TypeScript コンパイラや言語サーバーの起動、依存パッケージのインストールは不要。
 
 ## 使い分け

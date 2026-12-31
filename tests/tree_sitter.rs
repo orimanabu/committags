@@ -1458,3 +1458,6 @@ async def test(f: Factory, pending: Awaitable[A]):
         }
     }
 }
+
+#[path = "tree_sitter/scope_cases.rs"]
+mod scope_cases;

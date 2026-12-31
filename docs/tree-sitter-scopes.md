@@ -1,5 +1,7 @@
 # Tree-sitter によるスコープと名前空間の検証
 
+[修飾名検索のテスト対応表と既知の制約の再現方法](scope-test-coverage.md)
+
 基準は committags `03fd98f`。Rust の同名関数・メソッドの検索候補を絞るため、既存 CLI に修飾名を追加した。[単独の試作](../examples/rust_scopes.rs) も同じ解析コードを使用する。
 
 ## CLI への統合

@@ -1,0 +1,68 @@
+# Rust・Go・TypeScript の修飾名検索テスト
+
+`59a1470` 時点の実装、検証資料、テストを照合した。対象は Tree-sitter による名前解決と Git のスナップショットを使った CLI 検索。対象言語のコンパイラは実行しない。各構文を小さな Git リポジトリで再現し、候補のファイル名と行番号まで比較する。
+
+## 実行と読み方
+
+```sh
+cargo test --locked --test tree_sitter
+cargo test --locked --test tree_sitter scope_cases
+cargo test --locked --test tree_sitter known_gaps
+cargo test --locked --example rust_scopes
+```
+
+- [既存の CLI テスト](../tests/tree_sitter.rs) は履歴、差分更新、GC、従来の単純名検索も検証する。[Rust の試作](../examples/rust_scopes.rs) では同一ファイル内での候補の一意性も検証する。
+- [追加の CLI テスト](../tests/tree_sitter/scope_cases.rs) は通常 SQLite と `--zstd` の両方で実行する。`check(op, symbol, expected)` は期待する出力との完全一致を調べる。空の期待値は、同名の別定義やスコープ外の参照を返していないかの検証にも使う。
+- `known_gaps` の付いた12テストに、21件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
+- 例えば `rust_known_gaps_receiver_inference_and_function_values` の `Job::new()` は実際には Other を返す。現在は15行目を Job に誤って含め、Other から落とす。両方の検索結果を検証するので片側だけの修正も検出できる。
+- 出力が変わると、テストは理由、検索語、圧縮の有無、改善後の期待値を表示して失敗する。改善したら該当の `gap` を `check` に移す。一部だけ改善した場合は、直った行を確認して `current` を更新し、残る差と理由を保つ。既知の差がなくなったケースはテスト名から `known_gaps` を外す。
+
+## Rust
+
+[スコープ解析](tree-sitter-scopes.md)・[モジュール解決](rust-scope-storage.md) と照合した。表のテスト名には `rust_` が付く。試作の3件を除く。
+
+| 観点 | テスト名 | 確認内容 |
+|---|---|---|
+| 単純名 | `constant_values_and_c_enum_references`、`type_paths_and_function_values` | 定数、型注釈、ジェネリック、関数値、マクロ引数、文字列の除外 |
+| 試作 | `modules_receivers_and_forward_references`、`shadowing_starts_after_initialization_and_ends_at_block_exit`、`ambiguous_and_unknown_targets_stay_unresolved` | 前方参照、束縛開始・終了、重複定義や未知の型を一意とみなさないこと |
+| 字句スコープ | `qualified_calls_follow_scope_and_revision`、`lexical_paths_forward_calls_and_trait_boundaries` | self、Self、super、クロージャ、構造体リテラル、関連定数、trait 実装と固有メソッドの区別 |
+| パス | `generic_receivers_and_nested_imports`、`imports_resolve_calls_within_the_selected_crate_and_revision` | 型引数を持つレシーバー、入れ子の use、別名、同じ blob を持つ別クレート |
+| 同名候補 | `qualified_names_keep_ambiguous_suffixes_and_require_live_definitions`、`suffix_lookup_keeps_boundaries_and_merges_lines` | 末尾名の境界、複数定義、行の重複、定義削除 |
+| 起点と履歴 | `modules_follow_manifest_and_revision_without_checkout`、`parent_changes_and_cfg_paths_survive_gc`、`cargo_targets_respect_discovery_flags_and_explicit_paths` | lib、bin、example、bench、build、検出無効化、mod.rs、path、cfg の複数候補、GC |
+| 既知の差 | `known_gaps_receiver_inference_and_function_values` | new の戻り値、Deref、タプル分解、関数値 |
+| 既知の差 | `known_gaps_globs_reexports_and_macro_expansion`、`known_gaps_cfg_attr_and_include` | ワイルドカード、再公開、マクロ、cfg_attr、include! |
+| 既知の差 | `known_gaps_trait_dispatch_and_cross_file_super` | trait 選択、別ファイルからの super |
+
+## Go
+
+[Go のパッケージ・レシーバー別検索](go-scopes.md) と照合した。テスト名には `go_` が付く。
+
+| 観点 | テスト名 | 確認内容 |
+|---|---|---|
+| 名前解決 | `packages_receivers_and_shadowing` | 同名パッケージ、明示的な別名、ポインター、ジェネリック、new、型不明の局所変数 |
+| 履歴 | `module_paths_follow_snapshots_and_interface_receivers` | 入れ子の go.mod、同じ blob、module 行だけの変更、GC と過去リビジョン |
+| パス | `vendor_copies_range_and_initializer_scope`、`no_manifest_relative_paths_and_ambiguous_short_names` | vendor、go.mod なし、パッケージ名と型名の衝突、変数コピー、複数の短い変数宣言 |
+| スコープ | `control_flow_shadows_and_restores_receivers` | if、range、関数リテラル、switch、組み込み new の遮蔽、単純名での検索 |
+| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、埋め込み、フィールド、関数の戻り値、メソッド値 |
+| 既知の差 | `known_gaps_import_names_and_build_constraints` | ドット import、末尾とパッケージ名の不一致、ビルドタグ |
+| 既知の差 | `known_gaps_workspace_replacement_and_range_elements` | go.work の replace、range の要素型 |
+
+## TypeScript
+
+[TypeScript の修飾名検索](typescript-scopes.md) と照合した。テスト名には `typescript_` が付く。
+
+| 観点 | テスト名 | 確認内容 |
+|---|---|---|
+| スコープ | `scopes_and_relative_imports`、`namespace_this_satisfies_and_shadowing` | TSX、型注釈、型専用・別名・namespace import、private、引数プロパティ、export namespace、this、satisfies、非 null 表明、catch とコールバック |
+| モジュール | `default_import_and_moved_caller_follow_history`、`module_extensions_and_explicit_reexport_precedence` | index.ts、default、.mjs/.mts、.cjs/.cts、明示的再公開の優先、移動後の相対パス、差分更新と GC |
+| 継承と再公開 | `barrels_inheritance_and_overrides`、`star_excludes_default_and_preserves_explicit_default_alias` | 循環、名前衝突、別名、default の除外、多段継承、super、オーバーライド、interface 継承 |
+| 戻り値 | `explicit_returns_follow_the_declaring_revision` | 関数・メソッドの型、as、呼び出し元を変更せずに宣言だけ変更 |
+| 既知の差 | `known_gaps_inferred_generic_async_and_chained_returns` | 暗黙の戻り値、型引数、await、複数段、Union、関数値 |
+| 既知の差 | `known_gaps_paths_and_reexported_return`、`known_gaps_inherited_results_and_anonymous_default` | tsconfig の paths、再公開・継承経由の戻り値、匿名 default クラス |
+| 既知の差 | `known_gaps_overload_selection_and_mixins`、`known_gaps_unexported_namespace_and_static_instance_collision` | オーバーロードの誤検出、Mixin、非公開 namespace。static とインスタンスの同名候補が混在する挙動も確認 |
+
+## 言語をまたぐ境界と未検証範囲
+
+`typed_interface_calls_stay_on_the_declared_interface` では Go と TypeScript のインターフェース経由の呼び出しが宣言側に残り、具象型の検索に混入しないことを確認する。同じリポジトリで Go・TypeScript・Python の `Job.Run` が合流し、パッケージや定義ファイル指定で分離できることも検証する。
+
+今回の対象は過去の実装と資料に登場した主要な構文の代表例。コンパイラとの全件照合、外部依存のバージョン選択、生成コード、すべてのビルド設定や構文の組み合わせ、再帰深度の上限、実リポジトリの性能値はこのテスト群では検証していない。

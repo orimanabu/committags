@@ -190,7 +190,7 @@ GNU Global 系と Universal Ctags 系のモードでは、タグ出力のうち 
 
 Phase 1 の既存索引は完全索引として利用できます。旧バージョンは差分索引を解釈できないため、更新後の DB を旧バージョンと共有しないでください。
 
-開発時の確認には `cargo test --locked` を使います。[設計文書](docs/design.md) と [課題・ロードマップ案](docs/issues.md) も参照してください。
+開発時の確認には `cargo test --locked` を使います。Rust・Go・TypeScript の[修飾名検索のテスト対応表](docs/scope-test-coverage.md)には、既知の取りこぼしや誤検出の再現方法もまとめています。[設計文書](docs/design.md) と [課題・ロードマップ案](docs/issues.md) も参照してください。
 
 ## 並列解析とキャッシュ管理
 
