@@ -79,7 +79,7 @@ committags ref 'src/vs/base/common/uri.ts#URI.parse'
 committags --rev HEAD~1 def 'src/vs/base/common/event.ts#Emitter.fire'
 ```
 
-TypeScript / TSX ではクラスやインターフェースのメソッド、namespace の関数をドットで指定できます。同名の定義が複数ある場合は、定義ファイルのリポジトリ相対パスを `#` の前に指定します。型注釈、`new`、`this`、相対 import から呼び出し先を推定します。`URI.file(path).with(...)` のような呼び出しでは、明示された戻り値型を1段たどります。再エクスポートとクラス・インターフェースの `extends` をたどります。例えば `committags ref Disposable._register` には派生クラスからの呼び出しも含まれます。型が不明な呼び出しも調べるには `ref dispose` のように単純名で検索してください。[仕組み・制約・VS Code での実測](docs/typescript-scopes.md)
+TypeScript / TSX ではクラスやインターフェースのメソッド、namespace の関数をドットで指定できます。同名の定義が複数ある場合は、定義ファイルのリポジトリ相対パスを `#` の前に指定します。型注釈、`new`、`this`、相対 import から呼び出し先を推定します。`URI.file(path).with(...)` のような呼び出しでは、明示された戻り値型を1段たどります。再エクスポートとクラス・インターフェースの `extends` をたどります。例えば `committags ref Disposable._register` には派生クラスからの呼び出しも含まれます。型が不明な呼び出しも調べるには `ref dispose` のように単純名で検索してください。[仕組み・制約・VS Code と LangChain.js での実測](docs/typescript-scopes.md)
 
 ### Go の修飾名検索（実験的）
 

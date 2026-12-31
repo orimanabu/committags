@@ -106,3 +106,66 @@ uri.with();
 | Disposable._register | 19,214 | 19,214 | 96.37 ms | 96.15 ms |
 
 URI の2件は追加前の検索結果をすべて含んでいた。増分は参照候補で、全件の正解判定は行っていない。初回構築は11.26秒から12.83秒（各1回）、DB は76.13 MiB から83.38 MiB（約9.5%増）。
+
+## LangChain.js での評価
+
+対象は langchain-ai/langchainjs の `07dcbf89cd191ab98871fcef04ba1f71c7fad81f`。追跡対象に .ts が2,280ファイル、.tsx が3ファイル、package.json が61ファイルある。committags は `72923a9` を `cargo build --release --locked` でビルドした。既定の Tree-sitter でリポジトリ全体を解析した。
+
+**主な課題は、同じリポジトリにある別パッケージへの import が修飾名検索で漏れること。** 以下で調べた3種類の直接呼び出しでは、459行中335行が該当した。単純名検索にはこの制約がない。
+
+### 構築と履歴の切り替え
+
+ローカル共有クローンを checkout せずに毎回新規作成し、通常版と `--zstd` を交互に測定した。初回の `index` は2,327エントリー、解析した blob は2,241件。DB 容量は初回構築直後の SQLite ファイルのサイズ。初回と HEAD~1 往復は各3回の中央値。OS のファイルキャッシュはクリアしていない。
+
+| 操作 | 通常版 | --zstd |
+|---|---:|---:|
+| 初回構築 | 850.20 ms | 871.44 ms |
+| DB 容量 | 2.87 MiB | 2.10 MiB |
+| HEAD → HEAD~1（解析対象の変更なし） | 19.58 ms | 15.22 ms |
+| HEAD~1 → HEAD（キャッシュ再利用） | 14.68 ms | 13.38 ms |
+| HEAD → HEAD~2（.ts 2件変更、各1回） | 93.17 ms | 93.83 ms |
+| HEAD~2 → HEAD（キャッシュ再利用、各1回） | 7.25 ms | 9.53 ms |
+
+直近の変更はリリース用のファイルだけなので、別の新規クローンで `index`、`index --rev HEAD~2`、`index` も実行した。両形式で HEAD~2 は `parsed=2 kind=delta`、HEAD に戻ると `cached=true parsed=0`。再解析対象は ReactAgent.ts と state.test.ts に限られた。
+
+### 検索
+
+各形式の3回目のクローンで HEAD に対して測定した。検索ごとに1回ウォームアップ後、プロセス起動と出力回収を含む5回の中央値。件数はファイルと行番号の組。単純名6種（fromMessages、fromTemplate、from、invoke、pipe、format）と修飾名7種の def/ref 計26検索で、両形式の標準出力が一致した。
+
+| 検索語 | def 行数 | ref 行数 | 通常 def / ref（ms） | --zstd def / ref（ms） |
+|---|---:|---:|---:|---:|
+| fromMessages | 1 | 226 | 7.30 / 11.85 | 9.60 / 13.16 |
+| invoke | 54 | 3,132 | 8.70 / 14.84 | 11.79 / 18.52 |
+| ChatPromptTemplate.fromMessages | 1 | 53 | 8.96 / 26.92 | 11.82 / 27.22 |
+| PromptTemplate.fromTemplate | 4 | 53 | 11.92 / 18.57 | 10.88 / 19.82 |
+| RunnableSequence.from | 1 | 20 | 9.86 / 12.62 | 11.21 / 12.47 |
+| BaseChatModel.invoke | 1 | 36 | 9.88 / 22.96 | 10.41 / 22.55 |
+| ChatOpenAI.invoke | 1 | 81 | 10.70 / 13.85 | 10.03 / 13.57 |
+| Runnable.pipe | 1 | 42 | 9.14 / 132.71 | 11.44 / 147.78 |
+| PromptTemplate.format | 1 | 19 | 7.95 / 17.20 | 4.97 / 17.89 |
+
+`ChatOpenAI.invoke` は継承元の libs/providers/langchain-openai/src/chat_models/base.ts の841行目を返した。`PromptTemplate.fromTemplate` の4行は同じファイル内のオーバーロード宣言3件と実装1件。`Runnable.pipe` の ref は他の検索より時間がかかっており、関係の探索コストを調べる余地がある。
+
+### パッケージ経由の参照漏れを切り分ける
+
+別の Tree-sitter 走査で、追跡対象の全 TS/TSX ファイルから `call_expression` の関数部分が `member_expression` で、オブジェクトとメソッドが下表の表記に一致する行を抽出した。コメントと文字列を除き、同一ファイルの同一行は1件とした。これを `ref` の出力と突き合わせ、名前付き import のモジュール名で漏れを分類した。別名、変数、派生型を含むすべての呼び出しの再現率ではない。
+
+| 直接呼び出し | 構文木の行数 | 現行 ref との共通行 | パッケージ経由の漏れ | 相対パスに置換後の共通行 |
+|---|---:|---:|---:|---:|
+| ChatPromptTemplate.fromMessages | 224 | 51 | 173 | 224 |
+| PromptTemplate.fromTemplate | 161 | 53 | 108 | 161 |
+| RunnableSequence.from | 74 | 20 | 54 | 74 |
+| 合計 | 459 | 124 | 335 | 459 |
+
+`ChatPromptTemplate.fromMessages` の ref 53行には、直接表記の51行に加えて chat.ts の1179行目の `this.fromMessages` と structured.ts の114行目の `StructuredPrompt.fromMessages` が含まれる。
+
+例えば environment_tests/test-exports-tsc/main.ts の2行目で `@langchain/core/prompts` から import した `ChatPromptTemplate` を9行目で使うケースが漏れる。[抽出器](../src/syntax/typescript.rs) は相対パス以外の import 元を修飾名索引から除外している。
+
+原因を確かめるため、一時クローン内でのみ、該当する180ファイルの import 元を libs/langchain-core/package.json の `exports` にある `input` を参考に次の相対パスへ置換した。行数を変えずに `git write-tree` で比較用 tree を作り、通常版の `--rev` で同じ検索を行った。
+
+| 元のモジュール名 | 各呼び出し元からの相対パスの行き先 |
+|---|---|
+| @langchain/core/prompts | libs/langchain-core/src/prompts/index.js |
+| @langchain/core/runnables | libs/langchain-core/src/runnables/index.js |
+
+既存の .js → .ts 解決と再エクスポート処理で、漏れていた335行もすべて取得できた。比較用 tree の変更は実装に含めていない。改善候補はリポジトリ内の package.json の `name` と `exports` をコミットごとに照合し、ソースへの対応が明示されたパッケージを解決すること。この例の `input` はパッケージ固有の設定として扱い、配布先の dist から一律に src を推測しない。
