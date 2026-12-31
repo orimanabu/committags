@@ -22,6 +22,7 @@ committags def schedule --rev v6.12
 | 指定 | 対象 | Git 以外の実行時依存 |
 |---|---|---|
 | 省略または `--parser tree-sitter` | C/C++、Go、Rust、JS、TS、JSX、TSX | なし |
+| `--parser ctags` | Universal Ctags の対応拡張子（定義のみ） | Universal Ctags |
 | `--parser global` | C/C++ | GNU Global |
 | `--parser global-pygments` | C/C++、Go、Rust、JS、TS | GNU Global、Pygments プラグイン、Python、Pygments、Universal Ctags |
 
@@ -55,6 +56,21 @@ Git blob をメモリ上で直接解析します。ワーカーごとにパー�
 - 引数や局所変数と同じ名前の参照は C/C++ の構文上の範囲で抑制します。型・言語をまたぐ同名シンボルの厳密な区別はできません。Rust の定数参照は大文字の名前を引数や式で使う場合などに対応します。検索例と計測値は [案 A の改善結果](docs/parser-comparison.md#案-a-の改善結果) を参照してください。
 - 旧版の Tree-sitter 索引は解析設定が異なるため、更新後の初回検索時に再構築します。古い索引は GC まで保持されます。
 - 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
+
+## Universal Ctags による定義検索（実験版）
+
+`--parser ctags` は PATH 上の Universal Ctags の `ctags` を直接呼び出します。GNU Global は不要です。Universal Ctags 6.2.1 で動作を確認しています。
+
+```sh
+committags --parser ctags index
+committags --parser ctags def schedule
+committags --parser ctags def schedule --rev HEAD~1
+committags --parser ctags --zstd def schedule
+```
+
+- `index` と `def` で定義のみを保存します。`ref` は未対応のためエラーで終了します。関数に加え、同名の構造体フィールドなども定義に含まれます。
+- `ctags --options=NONE --list-map-extensions` の拡張子を対象にします。Git blob は ID と末尾の拡張子を使った一時ファイルに展開するため、Makefile など拡張子のないファイルや元のファイル名に依存する言語判定には対応しません。
+- 個人の ctags 設定は読み込みません。バージョンと拡張子マップをキャッシュキーに含めます。通常版と `--zstd` 版の結合テストは `cargo test --locked --test ctags -- --include-ignored` で実行できます。
 
 ## GNU Global による多言語検索（global-pygments）
 
@@ -99,7 +115,7 @@ Phase 1 の既存索引は完全索引として利用できます。旧バージ
 
 Tree-sitter の C/C++ 解析では、64 KiB 以上のソースで単純な数値マクロ定義だけが並ぶ場合、構文木の生成を省略します。ファイル全体を確認し、対応できない条件分岐、行継続、複雑なマクロなどがあれば通常の構文解析に戻ります。
 
-既定の並列度は利用可能な CPU 数を基準に、Tree-sitter の解析は最大 6、GNU Global の解析と圧縮ブロックの展開は最大 4 です。`-j 1` で直列にできます。ワーカー数を増やすとメモリと一時領域の使用量も増えます。
+既定の並列度は利用可能な CPU 数を基準に、Tree-sitter の解析は最大 6、GNU Global・Universal Ctags の解析と圧縮ブロックの展開は最大 4 です。`-j 1` で直列にできます。ワーカー数を増やすとメモリと一時領域の使用量も増えます。
 
 ```sh
 committags index -j 4

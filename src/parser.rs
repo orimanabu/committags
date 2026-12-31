@@ -25,6 +25,8 @@ pub enum Mode {
     #[value(alias = "native-pygments")]
     GlobalPygments,
     TreeSitter,
+    /// Universal Ctags (definitions only)
+    Ctags,
 }
 
 fn tool(name: &str, mode: Mode) -> Command {
@@ -52,7 +54,26 @@ fn tool(name: &str, mode: Mode) -> Command {
     c
 }
 
-pub fn config(mode: Mode) -> Result<String> {
+pub struct Config {
+    pub mode: Mode,
+    pub key: String,
+    extensions: std::collections::HashSet<String>,
+}
+
+pub fn config(mode: Mode) -> Result<Config> {
+    let (key, extensions) = if mode == Mode::Ctags {
+        crate::ctags::config()?
+    } else {
+        (config_key(mode)?, Default::default())
+    };
+    Ok(Config {
+        mode,
+        key,
+        extensions,
+    })
+}
+
+fn config_key(mode: Mode) -> Result<String> {
     if mode == Mode::TreeSitter {
         return Ok(crate::syntax::config());
     }
@@ -258,15 +279,18 @@ const PLUGIN_LANGUAGES: &[(&str, &str)] = &[
     ("ts", "function Probe() {}\nProbe();\n"),
 ];
 
-impl Mode {
-    pub fn supports(self, ext: &str) -> bool {
-        if self == Self::TreeSitter {
+impl Config {
+    pub fn supports(&self, ext: &str) -> bool {
+        if self.mode == Mode::Ctags {
+            return self.extensions.contains(ext);
+        }
+        if self.mode == Mode::TreeSitter {
             return crate::syntax::Language::from_ext(ext).is_some();
         }
         matches!(
             ext,
             "c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H"
-        ) || (self == Self::GlobalPygments
+        ) || (self.mode == Mode::GlobalPygments
             && PLUGIN_LANGUAGES.iter().any(|(suffix, _)| *suffix == ext))
     }
 }
@@ -460,23 +484,26 @@ fn parse_batch(
 ) -> Result<(Tags, Duration, Duration)> {
     let start = Instant::now();
     let dir = tempfile::tempdir()?;
-    // global -f requires registered source paths. Build GPATH with empty
-    // placeholders so gtags never builds a second full symbol index.
     let filenames: Vec<_> = blobs
         .iter()
         .map(|b| format!("{}.{}", b.id, b.ext))
         .collect();
-    let probes: Vec<_> = PLUGIN_LANGUAGES
-        .iter()
-        .filter(|(ext, _)| mode == Mode::GlobalPygments && blobs.iter().any(|b| b.ext == *ext))
-        .map(|(ext, source)| (format!("probe.{ext}"), source))
-        .collect();
-    for name in filenames.iter().chain(probes.iter().map(|(name, _)| name)) {
-        File::create(dir.path().join(name))?;
-    }
-    output(tool("gtags", mode).current_dir(dir.path()))?;
-    for (name, source) in &probes {
-        std::fs::write(dir.path().join(name), source)?;
+    let mut probes = Vec::new();
+    if mode != Mode::Ctags {
+        // global -f requires registered source paths. Build GPATH with empty
+        // placeholders so gtags never builds a second full symbol index.
+        probes = PLUGIN_LANGUAGES
+            .iter()
+            .filter(|(ext, _)| mode == Mode::GlobalPygments && blobs.iter().any(|b| b.ext == *ext))
+            .map(|(ext, source)| (format!("probe.{ext}"), source))
+            .collect();
+        for name in filenames.iter().chain(probes.iter().map(|(name, _)| name)) {
+            File::create(dir.path().join(name))?;
+        }
+        output(tool("gtags", mode).current_dir(dir.path()))?;
+        for (name, source) in &probes {
+            std::fs::write(dir.path().join(name), source)?;
+        }
     }
     let setup = start.elapsed();
     let fetch = Instant::now();
@@ -487,6 +514,10 @@ fn parse_batch(
     })?;
     let git_time = fetch.elapsed();
     let parsing = Instant::now();
+    if mode == Mode::Ctags {
+        let tags = crate::ctags::definitions(dir.path(), &filenames, blobs)?;
+        return Ok((tags, git_time, setup + parsing.elapsed()));
+    }
     let mut tags = Tags::new();
     for kind in ["-d", "-rs"] {
         let data = output(
