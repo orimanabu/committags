@@ -88,7 +88,7 @@ pub(crate) fn rows(search: &Search, lang: char, name: &str, def: bool) -> Result
     ))?;
     let kind = if def { '+' } else { '-' };
     let other = if lang == 'G' && def {
-        dictionary::alternate(search.db, name)?
+        dictionary::go_alternate(search.db, name)?
     } else {
         None
     };

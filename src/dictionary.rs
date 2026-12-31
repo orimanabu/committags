@@ -1,5 +1,12 @@
 //! Intern repeated names across deferred calls and scoped JavaScript/TypeScript sites.
 //! IDs are local to a database. A blob never needs rewriting after promotion.
+mod deferred;
+mod sites;
+use deferred::Deferred;
+pub(crate) use deferred::go_alternate;
+use sites::Site;
+pub(crate) use sites::site_alternate;
+
 use crate::modules::Link;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
@@ -32,17 +39,8 @@ fn parse_id(value: &[u8]) -> Result<Option<usize>> {
     Ok(Some(1 + decode(value[1]) * RADIX + decode(value[2])))
 }
 
-fn go_key(id: usize, member: &str) -> String {
-    format!("G#{id}.{member}")
-}
-
-pub(super) fn alternate(db: &Connection, name: &str) -> Result<Option<String>> {
-    let Some((owner, method)) = name.split_once('.') else {
-        return Ok(None);
-    };
-    let id = lookup(db, owner)?;
-    Ok(id.map(|id| go_key(id, method)))
-}
+type Ids = HashMap<String, usize>;
+type Counts<'a> = HashMap<&'a str, usize>;
 
 fn lookup(db: &Connection, name: &str) -> Result<Option<usize>> {
     Ok(db
@@ -51,37 +49,62 @@ fn lookup(db: &Connection, name: &str) -> Result<Option<usize>> {
         .optional()?)
 }
 
-// A BLOB key cannot collide with a literal TEXT key. Keep the suffix
-// verbatim and use the fixed-width reference in place of the owner and dot.
-fn site_key(id: usize, member: &str) -> Vec<u8> {
-    [reference(id).as_slice(), member.as_bytes()].concat()
-}
-
-pub(crate) fn site_alternate(db: &Connection, symbol: &str) -> Result<Option<Vec<u8>>> {
+fn alternate<T>(db: &Connection, symbol: &str, encode: fn(usize, &str) -> T) -> Result<Option<T>> {
     let Some((owner, member)) = symbol.split_once('.') else {
         return Ok(None);
     };
-    Ok(lookup(db, owner)?.map(|id| site_key(id, member)))
+    Ok(lookup(db, owner)?.map(|id| encode(id, member)))
 }
 
-struct Site {
-    blob: i64,
-    symbol: String,
-    def: bool,
-    source: String,
-    lines: Vec<u32>,
+fn count<'a>(counts: &mut Counts<'a>, name: &'a str) {
+    if name.len() > 3 {
+        *counts.entry(name).or_default() += 1;
+    }
+}
+
+// Each storage layout owns both the encoding and the matching GC scan.
+// All layouts in a window compete for IDs using the same savings estimate.
+trait Record: Sized {
+    const INSERT: &'static str;
+    fn heap_bytes(&self) -> usize;
+    fn count_names<'a>(&'a self, counts: &mut Counts<'a>) -> Result<()>;
+    fn insert(
+        self,
+        stmt: &mut rusqlite::Statement<'_>,
+        ids: &Ids,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()>;
+    fn mark_live(db: &Connection, live: &mut HashSet<usize>) -> Result<()>;
+}
+
+fn queue<R: Record>(batch: &mut Vec<R>, record: R) -> usize {
+    let bytes = std::mem::size_of::<R>() + record.heap_bytes();
+    batch.push(record);
+    bytes
+}
+
+fn write<R: Record>(db: &Connection, batch: &mut Vec<R>, ids: &Ids) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = db.prepare_cached(R::INSERT)?;
+    let mut scratch = Vec::new();
+    for row in batch.drain(..) {
+        row.insert(&mut stmt, ids, &mut scratch)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 pub(crate) struct Writer {
     sites: Vec<Site>,
-    pending: Vec<(i64, String, Vec<u8>)>,
+    deferred: Vec<Deferred>,
     bytes: usize,
 }
 
 impl Writer {
     pub fn store(&mut self, db: &Connection, link: Link) -> Result<()> {
-        match link {
+        self.bytes += match link {
             Link::ScopeSite {
                 intern: true,
                 blob,
@@ -89,140 +112,46 @@ impl Writer {
                 def,
                 source,
                 lines,
-            } => {
-                self.bytes +=
-                    std::mem::size_of::<Site>() + symbol.len() + source.len() + lines.len() * 4;
-                self.sites.push(Site {
+            } => queue(
+                &mut self.sites,
+                Site {
                     blob,
                     symbol,
                     def,
                     source,
                     lines,
-                });
-                if self.bytes >= WINDOW {
-                    self.flush(db)?;
-                }
-                Ok(())
+                },
+            ),
+            Link::Deferred { blob, key, data } if Deferred::accepts(&key) => {
+                queue(&mut self.deferred, Deferred { blob, key, data })
             }
-            Link::Deferred { blob, key, data }
-                if key.starts_with("r-") || key.starts_with("G+") =>
-            {
-                self.bytes +=
-                    key.len() + data.len() + std::mem::size_of::<(i64, String, Vec<u8>)>();
-                self.pending.push((blob, key, data));
-                if self.bytes >= WINDOW {
-                    self.flush(db)?;
-                }
-                Ok(())
-            }
-            other => other.store(db),
+            other => return other.store(db),
+        };
+        if self.bytes >= WINDOW {
+            self.flush(db)?;
         }
+        Ok(())
     }
 
     pub fn flush(&mut self, db: &Connection) -> Result<()> {
-        if self.pending.is_empty() && self.sites.is_empty() {
+        if self.bytes == 0 {
             return Ok(());
         }
-        let mut counts = HashMap::<&str, usize>::new();
-        for (_, key, data) in &self.pending {
-            if let Some(name) = key.strip_prefix("G+") {
-                if let Some((owner, _)) = name.split_once('.') {
-                    *counts.entry(owner).or_default() += 1;
-                }
-                *counts
-                    .entry(std::str::from_utf8(&data[..data.len() - 1])?)
-                    .or_default() += 1;
-            } else {
-                for recipe in data.split(|&b| b == 0).step_by(2) {
-                    for part in std::str::from_utf8(recipe)?.split(';') {
-                        if part.len() > 3 {
-                            *counts.entry(part).or_default() += 1;
-                        }
-                    }
-                }
-            }
+        let mut counts = Counts::new();
+        for row in &self.deferred {
+            row.count_names(&mut counts)?;
         }
-        for site in &self.sites {
-            if site.source.len() > 3 {
-                *counts.entry(&site.source).or_default() += 1;
-            }
-            if let Some((owner, _)) = site.symbol.split_once('.')
-                && owner.len() > 3
-            {
-                *counts.entry(owner).or_default() += 1;
-            }
+        for row in &self.sites {
+            row.count_names(&mut counts)?;
         }
         let ids = intern(db, counts)?;
-        if !self.sites.is_empty() {
-            use rusqlite::types::Value;
-            let mut stmt = db.prepare_cached("INSERT INTO ts_scopes VALUES(?,?,?,?,?)")?;
-            for Site {
-                blob,
-                symbol,
-                def,
-                source,
-                mut lines,
-            } in self.sites.drain(..)
-            {
-                let key = symbol
-                    .split_once('.')
-                    .and_then(|(owner, member)| ids.get(owner).map(|&id| site_key(id, member)));
-                let key = key.map(Value::Blob).unwrap_or(Value::Text(symbol));
-                let source = match ids.get(&source) {
-                    Some(&id) => Value::Blob(reference(id).to_vec()),
-                    None => Value::Text(source),
-                };
-                stmt.execute(rusqlite::params![
-                    key,
-                    def,
-                    blob,
-                    source,
-                    crate::lines::pack(&mut lines)
-                ])?;
-            }
-        }
-        let mut insert = db.prepare_cached("INSERT INTO deferred VALUES(?,?,?)")?;
-        let mut buf = Vec::new();
-        for (blob, mut key, data) in self.pending.drain(..) {
-            buf.clear();
-            if let Some(name) = key.strip_prefix("G+") {
-                if let Some((owner, method)) = name.split_once('.')
-                    && let Some(&id) = ids.get(owner)
-                {
-                    key = go_key(id, method);
-                }
-                if let Some(&id) = ids.get(std::str::from_utf8(&data[..data.len() - 1])?) {
-                    buf.extend(reference(id));
-                    buf.push(0);
-                } else {
-                    buf.extend_from_slice(&data);
-                }
-            } else {
-                let mut fields = data.split(|&b| b == 0);
-                while let (Some(recipe), Some(lines)) = (fields.next(), fields.next()) {
-                    for (i, part) in std::str::from_utf8(recipe)?.split(';').enumerate() {
-                        if i > 0 {
-                            buf.push(b';');
-                        }
-                        if let Some(&id) = ids.get(part) {
-                            buf.extend(reference(id));
-                        } else {
-                            buf.extend_from_slice(part.as_bytes());
-                        }
-                    }
-                    buf.push(0);
-                    buf.extend_from_slice(lines);
-                    buf.push(0);
-                }
-            }
-            insert.execute(rusqlite::params![key, blob, buf])?;
-        }
+        write(db, &mut self.sites, &ids)?;
+        write(db, &mut self.deferred, &ids)?;
         self.bytes = 0;
         Ok(())
     }
 }
-
-fn intern(db: &Connection, counts: HashMap<&str, usize>) -> Result<HashMap<String, usize>> {
+fn intern(db: &Connection, counts: Counts<'_>) -> Result<Ids> {
     let mut ids = HashMap::<String, usize>::new();
     // Most deltas only mention a few names. Look those up directly
     // instead of scanning the dictionary or allocating an ID bitmap.
@@ -282,7 +211,7 @@ fn intern(db: &Connection, counts: HashMap<&str, usize>) -> Result<HashMap<Strin
 }
 
 #[derive(Default)]
-pub(super) struct Reader(HashMap<usize, String>);
+pub(crate) struct Reader(HashMap<usize, String>);
 impl Reader {
     pub(crate) fn source<'a>(
         &mut self,
@@ -331,40 +260,9 @@ pub(crate) fn gc(db: &Connection) -> Result<()> {
         return Ok(());
     }
     let mut live = HashSet::new();
-    let mut stmt = db
-        .prepare("SELECT symbol,data FROM deferred WHERE substr(symbol,1,2) IN ('r-','G+','G#')")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let key = row.get_ref(0)?.as_str()?;
-        if let Some(rest) = key.strip_prefix("G#") {
-            live.insert(
-                rest.split_once('.')
-                    .context("invalid Go dictionary key")?
-                    .0
-                    .parse::<usize>()?,
-            );
-        }
-        let data = row.get_ref(1)?.as_blob()?;
-        for field in data.split(|&b| b == 0).step_by(2) {
-            for part in field.split(|&b| key.starts_with("r-") && b == b';') {
-                if let Some(id) = parse_id(part)? {
-                    live.insert(id);
-                }
-            }
-        }
-    }
-    let mut sites = db.prepare(
-        "SELECT symbol,source FROM ts_scopes WHERE typeof(symbol)='blob' OR typeof(source)='blob'",
-    )?;
-    let mut rows = sites.query([])?;
-    while let Some(row) = rows.next()? {
-        for i in 0..2 {
-            if let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(i)? {
-                let prefix = bytes.get(..3).context("short scope dictionary reference")?;
-                live.insert(parse_id(prefix)?.context("invalid scope dictionary reference")?);
-            }
-        }
-    }
+
+    Deferred::mark_live(db, &mut live)?;
+    Site::mark_live(db, &mut live)?;
     let ids = db
         .prepare("SELECT id FROM scope_names")?
         .query_map([], |r| r.get::<_, usize>(0))?
@@ -379,119 +277,4 @@ pub(crate) fn gc(db: &Connection) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn references_are_reversible_and_delimiter_safe() {
-        for id in 1..=LIMIT {
-            let bytes = reference(id);
-            assert_eq!(parse_id(&bytes).unwrap(), Some(id));
-        }
-        assert!(parse_id(&[MARK, 1]).is_err());
-        assert!(parse_id(&[MARK, 1, 0]).is_err());
-        assert!(parse_id(&[MARK, b';', 1]).is_err());
-        assert_eq!(parse_id("名前".as_bytes()).unwrap(), None);
-    }
-
-    #[test]
-    fn gc_distinguishes_references_from_line_gaps_and_reuses_holes() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch(
-            "INSERT INTO scope_names VALUES (1,'Receiver'),(2,'Unused'),(3,'Result'),(4,'step');",
-        )?;
-        db.execute(
-            "INSERT INTO deferred VALUES('G#1.Build',1,?)",
-            [[&reference(3)[..], &[0]].concat()],
-        )?;
-        // A valid three-byte gap happens to match the marker and two digits.
-        let recipe = [&b";"[..], &reference(4), &[0, MARK, 129, 1, 0]].concat();
-        db.execute("INSERT INTO deferred VALUES('r-run',2,?)", [recipe])?;
-        gc(&db)?;
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM scope_names", [], |r| r
-                .get::<_, usize>(0))?,
-            3
-        );
-        assert_eq!(
-            alternate(&db, "Receiver.Build")?.as_deref(),
-            Some("G#1.Build")
-        );
-        let mut read = Reader::default();
-        assert_eq!(read.decode(&db, &reference(3), false)?, "Result");
-        assert_eq!(read.decode(&db, &reference(4), true)?, "step");
-        assert!(read.decode(&db, &reference(2), true).is_err());
-        let mut writer = Writer::default();
-        for i in 0..10 {
-            writer.store(
-                &db,
-                Link::Deferred {
-                    blob: 3,
-                    key: format!("G+VeryLongNewOwner.M{i}"),
-                    data: vec![0],
-                },
-            )?;
-        }
-        writer.flush(&db)?;
-        assert_eq!(
-            alternate(&db, "VeryLongNewOwner.M1")?.as_deref(),
-            Some("G#2.M1")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn gc_tracks_site_keys_and_sources_independently() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch(
-            "INSERT INTO scope_names VALUES(1,'LongReceiver'),(2,'../module.js'),(3,'unused')",
-        )?;
-        let key = site_alternate(&db, "LongReceiver.実行")?.unwrap();
-        db.execute(
-            "INSERT INTO ts_scopes VALUES(?,0,1,?,1)",
-            rusqlite::params![key, reference(2)],
-        )?;
-        gc(&db)?;
-        assert_eq!(lookup(&db, "unused")?, None);
-        assert_eq!(site_alternate(&db, "LongReceiver.実行")?, Some(key));
-        assert_eq!(lookup(&db, "../module.js")?, Some(2));
-        db.execute("DELETE FROM ts_scopes", [])?;
-        gc(&db)?;
-        assert_eq!(lookup(&db, "LongReceiver")?, None);
-        assert_eq!(lookup(&db, "../module.js")?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn full_dictionary_keeps_new_values_literal() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch(
-            "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<64516)
-            INSERT INTO scope_names SELECT id,'reserved'||id FROM ids;",
-        )?;
-        let mut writer = Writer::default();
-        for i in 0..10 {
-            writer.store(
-                &db,
-                Link::Deferred {
-                    blob: 1,
-                    key: format!("G+LongReceiverName.M{i}"),
-                    data: b"LongResultName\0".to_vec(),
-                },
-            )?;
-        }
-        writer.flush(&db)?;
-        assert_eq!(
-            db.query_row(
-                "SELECT data FROM deferred WHERE symbol='G+LongReceiverName.M0'",
-                [],
-                |r| r.get::<_, Vec<u8>>(0)
-            )?,
-            b"LongResultName\0"
-        );
-        Ok(())
-    }
-}
+mod tests;
