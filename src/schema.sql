@@ -58,7 +58,11 @@ CREATE TABLE IF NOT EXISTS go_names (
 );
 CREATE INDEX IF NOT EXISTS go_modules ON go_names(blob) WHERE module=1;
 
--- The ts_ tables are shared by TypeScript and Python for database compatibility.
+-- One posting list per language, operation, name and source blob.
+CREATE TABLE IF NOT EXISTS deferred (
+    symbol TEXT, blob INTEGER, data BLOB, PRIMARY KEY(symbol,blob)
+) WITHOUT ROWID;
+
 -- Module metadata belongs to the caller blob, not its checkout path.
 CREATE TABLE IF NOT EXISTS ts_scopes (
     symbol TEXT, def INTEGER, blob INTEGER, source TEXT, line INTEGER,
@@ -97,4 +101,10 @@ CREATE TABLE IF NOT EXISTS java_chains (
 CREATE TABLE IF NOT EXISTS java_bindings (
     child INTEGER, parent INTEGER, blob INTEGER, signature TEXT,
     PRIMARY KEY(child,parent,blob)
+) WITHOUT ROWID;
+
+-- A delta overrides only crates whose module layout changed. An empty
+-- payload masks a removed crate in the base snapshot.
+CREATE TABLE IF NOT EXISTS rust_routes (
+    snapshot INTEGER, root TEXT, data BLOB, PRIMARY KEY(snapshot,root)
 ) WITHOUT ROWID;

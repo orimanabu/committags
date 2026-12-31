@@ -62,3 +62,87 @@ v21 では型を解決した後に型引数を除去する。`rust_reference_imp
 - vLLM では `benchmarks/benchmark_prioritization.py` 110行目などが該当する。Django では比較した6語の変化はなく、構文別の正解集合は用意していない。
 
 固定の検索語と構文別の標本には重複があるため加算しない。次の評価では Rust の親モジュールと、別ファイルの関数を使う呼び出しを分離して測る。
+
+## v22 の親モジュール・ファイル間解決
+
+Rust のインラインモジュールで `use super::*` を検出すると、直接の親の宣言と import を引き継ぐ。子の同名の宣言と明示的な import を優先する。マクロ引数に現れる単純な `factory().method()` も、同じファイルの宣言を使って追跡する。マクロ展開や一般の glob 展開は行わない。
+
+Go と Rust は同じファイルで解決できなかった呼び出し順と戻り値の宣言を blob 単位で `ts_scopes` に保存する。検索時に対象メソッド名で候補を絞り、差分で無効になったファイルを除いてから、各操作に対応する宣言の型引数を置換する。宣言だけを変更した場合、呼び出し元の再解析は不要。索引キーの変更により v22 の初回利用時は再構築する。
+
+- Go はディレクトリと package 名の組で照合する。別パッケージの関数の戻り値、複数の戻り値、インターフェースから具象型への推論は対象外。
+- Rust は Cargo ターゲットごとに mod 宣言をたどり、呼び出し元と宣言元のモジュールを区別する。明示的な crate、super、use の別名を扱う。対象定義に到達できるターゲットだけでチェーンを照合する。依存クレート、trait 選択、再公開は追跡しない。同じファイルで宣言を見つけられない `T::new()` には引き続き T を仮定する。
+
+### 実リポジトリでの再測定
+
+上記と同じ HEAD、release、通常 SQLite。構築は各1回で比較元は前回の測定。検索は比較元と交互に5回実行した中央値。Rust は v21、Go は v20 を比較元とした。v21 の修正は Rust のみ。
+
+| リポジトリ | 初回構築 秒 | DB MiB |
+|---|---:|---:|
+| Rust | 7.50 → 7.63 | 43.66 → 50.44 |
+| Kubernetes | 7.08 → 7.04 | 39.50 → 47.27 |
+
+| ref | 候補行数 | ms |
+|---|---:|---:|
+| UseTree::normalize | 2 → 33 | 13.40 → 49.47 |
+| UseTree::flatten | 0 → 2 | 11.41 → 46.46 |
+| UseTree::nest_trailing_self | 0 → 4 | 12.71 → 14.03 |
+| String::push_str | 962 → 971 | 12.48 → 52.51 |
+| Option::unwrap | 217 → 236 | 13.93 → 51.74 |
+| Vec::new | 2,611 → 2,611 | 18.80 → 49.71 |
+| rest.Request.Do | 6 → 14 | 12.34 → 13.11 |
+| rest.Request.Namespace | 5 → 10 | 12.65 → 14.39 |
+| rest.Request.Resource | 3 → 10 | 14.29 → 15.27 |
+| rest.Request.Body | 4 → 15 | 11.12 → 13.75 |
+| sets.String.Insert | 63 → 67 | 13.15 → 17.40 |
+
+前掲の固定検索語（Rust 8語、Go 7語）で消失した候補は0行。前掲の期待行との照合では UseTree が 0/36 → 36/36、ConfigBuilder は 79/79 を維持した。UseTree の検索結果は期待行以外も含む。Go は wrapResourceClaim 269/269、wrapDevice 355/355、podBuilder 24/25 と同じ。追加の全候補の正誤は未判定。
+
+Rust では候補数が増えない場合もモジュールグラフの走査に時間がかかる。現状は宣言と呼び出しのあるファイルを索引から取得し、モジュールの接続情報だけを別途読み込む。今後はグラフの読み込み範囲と、両言語で保存する未解決の呼び出しの量を削減する余地がある。
+
+## v23 の検索速度と容量
+
+v22 と同じ HEAD を使い、同一マシンで変更前後の release バイナリを交互に実行した。v22、v23 はいずれも開発時の索引バージョン。各語を1回ウォームアップして5回測定し、CLI 起動と出力取得を含む中央値を比較した。通常版の ref は Rust 16語、Kubernetes 12語で出力がバイト単位で一致した。全候補の正誤までは判定していない。
+
+| 通常版 ref | v22 ms | v23 ms |
+|---|---:|---:|
+| Rust 16語の中央値 | 46.96 | 14.58 |
+| crate::vec::Vec::new | 106.11 | 7.89 |
+| UseTree::normalize | 46.48 | 12.68 |
+| String::push_str | 47.43 | 14.86 |
+| Option::unwrap | 56.02 | 19.64 |
+| Kubernetes 12語の中央値 | 13.48 | 13.99 |
+| rest.Request.Do | 14.43 | 16.53 |
+| rest.Request.Resource | 18.41 | 17.19 |
+
+Rust はモジュールの対応表を索引化時に作成し、定義検索、直接の参照、戻り値を経由する参照で共有する。Go の検索速度はほぼ横ばい。v23 の初回構築は Rust 7.81秒、Kubernetes 7.18秒（各1回、前回の v22 は7.63秒、7.04秒）。
+
+### 履歴と GC
+
+新規のローカル共有クローンで HEAD から第一親を10回遡って索引を追加した。最古と最新で各言語4語の def と ref を照合してから `cache gc --keep 2` を実行し、HEAD の ref を再確認した。各欄は DB 本体の MiB、v22 → v23。履歴測定は対応表の SQLite 格納型を TEXT から BLOB に変更する直前の同一バイト列の実装を使った。ページ割り当てにより再構築ごとに小差がある。
+
+| 対象 | 初回 | 11世代 | GC 後 |
+|---|---:|---:|---:|
+| Rust 通常 | 50.50 → 49.80 | 51.94 → 51.22 | 46.70 → 46.15 |
+| Rust --zstd | 26.41 → 25.68 | 27.19 → 26.41 | 25.55 → 24.98 |
+| Kubernetes 通常 | 47.18 → 44.85 | 48.21 → 45.84 | 43.06 → 40.96 |
+| Kubernetes --zstd | 23.68 → 21.25 | 24.33 → 21.84 | 22.77 → 20.65 |
+
+Rust の対応表は完全索引で689行、後続10世代では合計1行の追加となった。v23 の通常版で SQLite ページ使用量を調べると、Rust の deferred は約5.69 MiB、rust_routes は約0.39 MiB、Go の deferred は約5.36 MiB。v22 で ts_scopes が占めた容量はそれぞれ約6.93、7.76 MiB。新形式のキーとデータ本体だけを合計すると Rust は宣言1.60 MiB・呼び出し2.51 MiB、Go は宣言3.41 MiB・呼び出し0.26 MiB。次の圧縮候補は Rust の呼び出し列と Go の長い型名。今回の11世代の結果だけでは、長期運用時の増分を予測できない。
+
+### 再測定
+
+[比較スクリプト](../benches/compare_scopes.py) は別々の一時クローンを使う。比較する2つのバイナリとローカルリポジトリを指定する。圧縮版では `--zstd` を追加する。上記の検索時間の比較には以下の語を使った。スクリプトは履歴についても指定した全語を検証する。
+
+```sh
+python3 benches/compare_scopes.py /path/to/rust /path/to/before /path/to/after \
+  --rev 17da35858678 Vec::new String::new Symbol::intern Ident::from_str \
+  Parser::parse_crate_mod Vec::push String::push_str String::as_str Option::unwrap \
+  Result::unwrap UseTree::normalize UseTree::flatten UseTree::nest_trailing_self \
+  ConfigBuilder::target ConfigBuilder::build crate::vec::Vec::new
+
+python3 benches/compare_scopes.py /path/to/kubernetes /path/to/before /path/to/after \
+  --rev bc998a1c03da kubelet.Kubelet.Run kubelet.Bootstrap.Run \
+  k8s.io/api/core/v1.Pod.DeepCopyInto strings.Builder.String bytes.Buffer.String \
+  rest.Request.Do rest.Request.Namespace rest.Request.Resource sets.String.Insert \
+  rest.Request.Body rest.Request.Param rest.Request.VersionedParams
+```

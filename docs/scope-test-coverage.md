@@ -92,3 +92,10 @@ cargo test --locked --example rust_scopes
 ## Python の戻り値と型引数
 
 `python_return_chains_across_modules` は別モジュールの宣言、await、添字、反復、8段の上限を検証する。`python_generic_returns_keep_argument_origins` は Generic、クラスの型パラメーター、同名型、親の型引数の並べ替えを扱う。宣言だけの変更と過去の検索は `python_return_types_self_and_await_follow_revision` で検証する。
+
+## v22 のファイル間解決
+
+- `rust_parent_glob_respects_shadowing_and_macro_arguments` は親の宣言、子の同名定義、マクロ引数、stringify の除外を検証する。
+- `go_cross_file_returns_are_package_local` は同名パッケージ、外部テストパッケージ、型引数を扱う。
+- `rust_cross_file_returns_follow_crate_and_type_arguments` は別名、super、crate、型引数、別クレートの除外を検証する。
+- `cross_file_results_follow_declaration_only_deltas` は両言語で宣言ファイルだけを変更し、差分更新と GC 後の旧コミットを検証する。

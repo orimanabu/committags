@@ -1,3 +1,4 @@
+DELETE FROM rust_routes WHERE snapshot NOT IN retained;
 DELETE FROM invalidated WHERE snapshot NOT IN retained;
 DELETE FROM deltas WHERE snapshot NOT IN retained;
 DELETE FROM full_sizes WHERE snapshot NOT IN retained;
@@ -11,6 +12,7 @@ DELETE FROM ranged_tags WHERE blob NOT IN live_blobs;
 DELETE FROM tag_ranges WHERE NOT EXISTS (SELECT 1 FROM ranged_tags WHERE bucket=tag_ranges.id);
 DELETE FROM rust_links WHERE blob NOT IN live_blobs;
 DELETE FROM go_names WHERE blob NOT IN live_blobs;
+DELETE FROM deferred WHERE blob NOT IN live_blobs;
 DELETE FROM ts_scopes WHERE blob NOT IN live_blobs;
 DELETE FROM ts_edges WHERE blob NOT IN live_blobs;
 DELETE FROM ts_manifests WHERE blob NOT IN live_blobs;

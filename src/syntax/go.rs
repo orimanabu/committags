@@ -1,6 +1,12 @@
 //! Go names are relative to the declaring package or an explicit import path.
-use crate::type_resolution::{MAX_STEPS, Returns, base, explicit_args, named_type, result_type};
-use crate::{modules::Link, parser::Tags};
+use crate::{
+    deferred::Sites,
+    modules::Link,
+    parser::Tags,
+    type_resolution::{
+        INTERNAL, MAX_STEPS, Returns, base, explicit_args, member, named_type, result_type,
+    },
+};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
@@ -66,6 +72,7 @@ impl Extractor {
             imports: HashMap::new(),
             bindings: Vec::new(),
             returns: Returns::default(),
+            sites: Sites::default(),
         };
         let package = root
             .named_children(&mut root.walk())
@@ -92,12 +99,15 @@ impl Extractor {
                 visitor.signature(child);
             }
         }
-        visitor.walk(root, 0)
+        visitor.walk(root, 0)?;
+        visitor.sites.store('G', id, &visitor.returns, links);
+        Ok(())
     }
 }
 
 struct Visitor<'a, 't> {
     returns: Returns,
+    sites: Sites,
     compressed: bool,
     source: &'a [u8],
     tags: &'t mut Tags,
@@ -132,6 +142,11 @@ impl<'a> Visitor<'a, '_> {
         Ok(())
     }
     fn tag(&mut self, node: Node, def: bool, target: Option<&str>) -> Result<()> {
+        if let Some(t) = target.filter(|t| t.starts_with(INTERNAL)) {
+            self.sites
+                .record(t, u32::try_from(node.start_position().row + 1)?);
+            return self.emit(node, def, self.text(node).into());
+        }
         if self.compressed || target.is_none() {
             self.emit(node, def, self.text(node).into())?;
         }
@@ -219,23 +234,24 @@ impl<'a> Visitor<'a, '_> {
             "call_expression" if depth < MAX_STEPS => {
                 let f = unwrapped(n.child_by_field_name("function")?);
                 match f.kind() {
-                    "identifier" if self.local(self.text(f)).is_none() => {
-                        self.returns
-                            .resolve(self.text(f), "", &explicit_args(n, |t| self.path(t)))
-                    }
+                    "identifier" if self.local(self.text(f)).is_none() => self.returns.call(
+                        "",
+                        ".",
+                        self.text(f),
+                        &explicit_args(n, |t| self.path(t)),
+                    ),
                     "index_expression" => {
                         let name = f.child_by_field_name("operand")?;
                         if name.kind() != "identifier" || self.local(self.text(name)).is_some() {
                             return None;
                         }
                         let arg = self.ty(f.child_by_field_name("index")?)?;
-                        self.returns.resolve(self.text(name), "", &[arg])
+                        self.returns.call("", ".", self.text(name), &[arg])
                     }
                     "selector_expression" => {
                         let owner = self.infer(f.child_by_field_name("operand")?, depth + 1)?;
                         let method = self.text(f.child_by_field_name("field")?);
-                        self.returns
-                            .resolve(&format!("{}.{method}", base(&owner)), &owner, &[])
+                        self.returns.call(&owner, ".", method, &[])
                     }
                     _ => None,
                 }
@@ -262,7 +278,7 @@ impl<'a> Visitor<'a, '_> {
             "selector_expression" => self.ty(value)?,
             _ => self.infer(value, 0)?,
         };
-        Some(format!("{}.{method}", base(&owner)))
+        Some(member(&owner, ".", method))
     }
     fn bind(&mut self, n: Node) {
         let field = |k| n.child_by_field_name(k);

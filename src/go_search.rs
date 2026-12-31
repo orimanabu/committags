@@ -110,6 +110,7 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         if allowed.is_empty() {
             continue;
         }
+        chained(search, local, &allowed, &mut hits)?;
         search.db.execute("DELETE FROM matches", [])?;
         if search.compressed {
             crate::blocks::lookup(search.db, &key, false, search.jobs)?;
@@ -134,4 +135,55 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         }
     }
     Ok(hits)
+}
+
+// Go package identity includes the directory even for unqualified searches.
+// A test package in the same directory is a separate namespace.
+fn chained(
+    search: &Search,
+    local: &str,
+    allowed: &HashSet<(String, String)>,
+    hits: &mut Hits,
+) -> Result<()> {
+    use crate::type_resolution::{arguments, base, substitute};
+    let Some((wanted, last)) = local.split_once('.') else {
+        return Ok(());
+    };
+    let mut cache = HashMap::new();
+    for site in crate::deferred::rows(search, 'G', last, false)? {
+        let pkg = (directory(&site.file).to_owned(), site.package);
+        if !allowed.contains(&pkg) {
+            continue;
+        }
+        let mut parts = site.source.split(';');
+        let mut owner = parts.next().unwrap().to_owned();
+        for op in parts {
+            let key = if owner.is_empty() {
+                base(op).to_owned()
+            } else {
+                format!("{}.{}", base(&owner), base(op))
+            };
+            if !cache.contains_key(&key) {
+                let mut signatures = HashMap::new();
+                for row in crate::deferred::rows(search, 'G', &key, true)? {
+                    let signature = signatures
+                        .entry((directory(&row.file).to_owned(), row.package))
+                        .or_insert_with(|| Some(row.source.clone()));
+                    if signature.as_ref() != Some(&row.source) {
+                        *signature = None;
+                    }
+                }
+                cache.insert(key.clone(), signatures);
+            }
+            let Some(Some(template)) = cache[&key].get(&pkg) else {
+                owner.clear();
+                break;
+            };
+            owner = substitute(template, &arguments(&owner), Some(&arguments(op)));
+        }
+        if base(&owner) == wanted {
+            hits.push((site.file, site.lines));
+        }
+    }
+    Ok(())
 }

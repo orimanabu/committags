@@ -97,11 +97,17 @@ impl Extractor {
                 add(&name, true, line)?;
             }
         }
+        let mut sites = crate::deferred::Sites::default();
         for (line, target) in analysis.calls {
             if let Some(name) = target {
-                add(&name, false, line)?;
+                if name.starts_with(crate::type_resolution::INTERNAL) {
+                    sites.record(&name, u32::try_from(line)?);
+                } else {
+                    add(&name, false, line)?;
+                }
             }
         }
+        sites.store('r', id, &analysis.returns, links);
         Ok(())
     }
 }

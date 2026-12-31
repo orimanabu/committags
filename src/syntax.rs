@@ -84,7 +84,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v21\n");
+    let mut key = String::from("tree-sitter-v23\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -148,7 +148,16 @@ impl Worker {
             return Ok(());
         }
         if blob.ext == "toml" {
+            let before = self.links.len();
             crate::modules::manifest(&self.source, blob.id, &mut self.links);
+            // Retain package boundaries even when all Cargo targets are disabled.
+            if self.links.len() == before {
+                self.links.push(crate::modules::Link::Rust {
+                    blob: blob.id,
+                    name: String::new(),
+                    path: String::new(),
+                });
+            }
             return Ok(());
         }
         let language = Language::from_ext(&blob.ext).context("unsupported extension")?;

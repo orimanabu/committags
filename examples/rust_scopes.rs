@@ -14,13 +14,16 @@ fn main() -> Result<()> {
         let source = std::fs::read_to_string(&path)?;
         let analysis = Analysis::analyze(&mut parser, &source)?;
         for (line, target) in &analysis.calls {
+            let target = target
+                .as_deref()
+                .filter(|s| !s.starts_with(type_resolution::INTERNAL));
             let def = analysis
-                .unique(target.as_deref())
+                .unique(target)
                 .map_or("-".into(), |n| n.to_string());
             println!(
                 "{}\t{line}\t{}\t{def}",
                 std::path::Path::new(&path).display(),
-                target.as_deref().unwrap_or("-")
+                target.unwrap_or("-")
             );
         }
     }

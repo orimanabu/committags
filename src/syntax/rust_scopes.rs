@@ -15,9 +15,17 @@ struct Scope<'a> {
 
 pub struct Analysis<'a> {
     source: &'a str,
-    returns: Returns,
+    pub(crate) returns: Returns,
     pub definitions: HashMap<String, Vec<usize>>,
     pub calls: Vec<(usize, Option<String>)>,
+}
+
+fn parent_module(module: &str) -> &str {
+    if module.is_empty() {
+        "super"
+    } else {
+        module.rsplit_once("::").map_or("", |(p, _)| p)
+    }
 }
 
 fn join(prefix: &str, name: &str) -> String {
@@ -129,12 +137,8 @@ impl<'a> Analysis<'a> {
         let mut prefix = match first {
             "Self" => scope.owner.clone()?,
             "self" => scope.module.clone(),
-            "crate" => String::new(),
-            "super" => scope
-                .module
-                .rsplit_once("::")
-                .map_or("", |(parent, _)| parent)
-                .to_owned(),
+            "crate" => "crate".into(),
+            "super" => parent_module(&scope.module).into(),
             _ if matches!(current.kind(), "identifier" | "type_identifier") => scope
                 .imports
                 .get(first)
@@ -165,8 +169,9 @@ impl<'a> Analysis<'a> {
                     "identifier" => scope.bindings.get(self.text(receiver))?.clone()?,
                     _ => self.infer(receiver, scope, depth)?,
                 };
-                Some(join(
-                    base(&owner),
+                Some(crate::type_resolution::member(
+                    &owner,
+                    "::",
                     self.text(node.child_by_field_name("field")?),
                 ))
             }
@@ -187,8 +192,12 @@ impl<'a> Analysis<'a> {
                 }
                 if f.kind() == "field_expression" {
                     let owner = self.infer(f.child_by_field_name("value")?, scope, depth + 1)?;
-                    let key = join(base(&owner), self.text(f.child_by_field_name("field")?));
-                    return self.returns.resolve(&key, &owner, &params);
+                    return self.returns.call(
+                        &owner,
+                        "::",
+                        self.text(f.child_by_field_name("field")?),
+                        &params,
+                    );
                 }
                 let key = self.target(f, scope, depth + 1)?;
                 let owner = f
@@ -200,7 +209,7 @@ impl<'a> Analysis<'a> {
                 } else if key.ends_with("::new") && !owner.is_empty() {
                     Some(owner)
                 } else {
-                    None
+                    crate::type_resolution::defer("", &key, &params)
                 }
             }
             _ => None,
@@ -239,9 +248,9 @@ impl<'a> Analysis<'a> {
                 let full = if let Some(rest) = full.strip_prefix("self::") {
                     join(&scope.module, rest)
                 } else if let Some(rest) = full.strip_prefix("super::") {
-                    join(scope.module.rsplit_once("::").map_or("", |(p, _)| p), rest)
+                    join(parent_module(&scope.module), rest)
                 } else {
-                    full.strip_prefix("crate::").unwrap_or(&full).to_owned()
+                    full
                 };
                 Rc::make_mut(&mut scope.imports).insert(self.text(alias), full);
             }
@@ -249,8 +258,40 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    // Macro arguments are token trees, not expression nodes. Only accept
-    // explicit paths followed by a parenthesized group, without expanding macros.
+    // A glob only imports names visible in the immediate parent. Explicit
+    // imports and items in the child take precedence regardless of source order.
+    fn parent_names(&self, module: Node, parent: &Scope<'a>) -> HashMap<&'a str, String> {
+        let Some(body) = module.child_by_field_name("body") else {
+            return HashMap::new();
+        };
+        let glob = body.named_children(&mut body.walk()).any(|n| {
+            n.kind() == "use_declaration"
+                && n.child_by_field_name("argument").is_some_and(|a| {
+                    a.kind() == "use_wildcard"
+                        && self.text(a).split_whitespace().collect::<String>() == "super::*"
+                })
+        });
+        if !glob {
+            return HashMap::new();
+        }
+        let mut names = (*parent.imports).clone();
+        if let Some(items) = module.parent() {
+            for n in items.named_children(&mut items.walk()) {
+                if let Some(id) = n.child_by_field_name("name") {
+                    names.insert(self.text(id), join(&parent.module, self.text(id)));
+                }
+            }
+        }
+        for n in body.named_children(&mut body.walk()) {
+            if let Some(id) = n.child_by_field_name("name") {
+                names.remove(self.text(id));
+            }
+        }
+        names
+    }
+
+    // Token trees expose paths and simple factory().method() calls without
+    // expanding the macro or interpreting string literals.
     fn macro_calls(&mut self, tree: Node, scope: &Scope, depth: usize) {
         if depth >= 128 {
             return;
@@ -265,6 +306,23 @@ impl<'a> Analysis<'a> {
             }
             if i >= 2 && tokens[i - 1].kind() == "!" && self.text(tokens[i - 2]) == "stringify" {
                 continue;
+            }
+            if i >= 2
+                && group.child(0).is_some_and(|n| n.kind() == "(")
+                && tokens[i - 1].kind() == "identifier"
+                && !matches!(tokens[i - 2].kind(), "." | "::")
+                && tokens.get(i + 1).is_some_and(|n| n.kind() == ".")
+                && let Some(member) = tokens.get(i + 2).filter(|n| n.kind() == "identifier")
+                && tokens.get(i + 3).is_some_and(|n| {
+                    n.kind() == "token_tree" && n.child(0).is_some_and(|c| c.kind() == "(")
+                })
+                && let Some(factory) = self.target(tokens[i - 1], scope, 0)
+                && let Some(owner) = self.returns.resolve(&factory, "", &[])
+            {
+                self.calls.push((
+                    member.start_position().row + 1,
+                    Some(join(base(&owner), self.text(*member))),
+                ));
             }
             if i >= 3
                 && group.child(0).is_some_and(|n| n.kind() == "(")
@@ -315,6 +373,7 @@ impl<'a> Analysis<'a> {
                 let Some(name) = field("name") else { return };
                 nested = Scope {
                     module: join(&scope.module, self.text(name)),
+                    imports: Rc::new(self.parent_names(node, scope)),
                     ..Scope::default()
                 };
                 &mut nested
@@ -433,6 +492,17 @@ impl<'a> Analysis<'a> {
             calls: vec![],
         };
         result.walk(root, &mut Scope::default(), 0);
+        // Only deferred recipes need the distinction between rooted and
+        // file-relative paths. Preserve the existing direct posting keys.
+        for (_, call) in &mut result.calls {
+            if let Some(path) = call
+                && let Some(normalized) = path
+                    .strip_prefix("crate::")
+                    .or_else(|| path.strip_prefix("super::"))
+            {
+                *path = normalized.to_owned();
+            }
+        }
         result
     }
 }

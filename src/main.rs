@@ -1,6 +1,7 @@
 mod blocks;
 mod cache;
 mod ctags;
+mod deferred;
 mod go_search;
 mod java_search;
 mod lexer;
@@ -91,6 +92,10 @@ fn index(
         tx.execute("INSERT INTO deltas VALUES(?,?)", [id, base])?;
     }
     let changed = plan.changes.len();
+    let rust_paths_changed = plan
+        .changes
+        .iter()
+        .any(|c| c.path.ends_with(".rs") && c.invalidate != c.oid.is_some());
     for change in plan.changes {
         let path = change.path;
         if change.invalidate {
@@ -120,6 +125,9 @@ fn index(
             .execute(params![id, blob, path])?;
     }
     parser::parse(tx, &pending, jobs, opt, parser.mode)?;
+    if parser.mode == parser::Mode::TreeSitter {
+        modules::index_routes(tx, id, plan.base, rust_paths_changed)?;
+    }
     let kind = if plan.base.is_some() { "delta" } else { "full" };
     eprintln!(
         "tree={tree} cached=false parsed={} kind={kind} entries={changed}",
@@ -281,6 +289,9 @@ impl Search<'_> {
                 |relative| self.lookup(relative, true, Lookup::FileDefinition),
                 !def,
             )?;
+            if !def && key.contains("::") {
+                hits.extend(modules::chained_references(self, key, rooted)?);
+            }
             if def {
                 hits.extend(definitions);
             } else if !callers.is_empty() && key.contains("::") {

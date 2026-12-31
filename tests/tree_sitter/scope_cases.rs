@@ -2114,3 +2114,260 @@ impl Execute for &mut Job {
         |c| c.check("ref", "Job::run", "lib.rs:5\nlib.rs:8\n"),
     );
 }
+
+#[test]
+fn rust_parent_glob_respects_shadowing_and_macro_arguments() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job;
+impl Job { fn run(&self) {} }
+mod test {
+    fn make() -> Job { Job }
+    fn check(j: Job) {
+        j.run();
+        make().run();
+        assert_eq!(make().run(), ());
+        stringify!(make().run());
+    }
+    use super::*;
+}
+mod other {
+    use super::*;
+    struct Job;
+    impl Job { fn run(&self) {} }
+    fn check(j: Job) { j.run(); }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "crate::Job::run", "lib.rs:6\nlib.rs:7\nlib.rs:8\n");
+            c.check("ref", "other::Job::run", "lib.rs:17\n");
+        },
+    );
+}
+
+#[test]
+fn go_cross_file_returns_are_package_local() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/app\n"),
+            (
+                "jobs/types.go",
+                "package jobs\ntype Job struct{}\nfunc(Job) Run() {}\ntype Box[T any] struct{}\nfunc(b Box[T]) Get() T {panic(0)}\n",
+            ),
+            (
+                "jobs/factory.go",
+                "package jobs\nfunc build() *Box[Job] {panic(0)}\nfunc makeT[T any]() T {panic(0)}\n",
+            ),
+            (
+                "jobs/use.go",
+                "package jobs\nfunc use(){\n build().Get().Run()\n b := build()\n b.Get().Run()\n makeT[Job]().Run()\n}\n",
+            ),
+            (
+                "jobs/use_test.go",
+                "package jobs_test\nfunc use(){build().Get().Run()}\n",
+            ),
+            (
+                "other/use.go",
+                "package jobs\nfunc use(){build().Get().Run()}\n",
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "example.org/app/jobs.Job.Run",
+                "jobs/use.go:3\njobs/use.go:5\njobs/use.go:6\n",
+            );
+            c.check("ref", "jobs.Box.Get", "jobs/use.go:3\njobs/use.go:5\n");
+        },
+    );
+}
+
+#[test]
+fn rust_cross_file_returns_follow_crate_and_type_arguments() {
+    fixture(
+        &[
+            ("lib.rs", "mod jobs; mod factory; mod client;"),
+            (
+                "jobs.rs",
+                "pub struct Job;\nimpl Job {pub fn run(&self) {}}\npub struct Boxed<T>(T);\nimpl<T> Boxed<T> {pub fn get(&self)->&T {&self.0}}\n",
+            ),
+            (
+                "factory.rs",
+                "use crate::jobs::{Boxed,Job};\npub fn build() -> Boxed<Job> {todo!()}\npub fn make<T>() -> T {todo!()}\n",
+            ),
+            (
+                "client.rs",
+                "use crate::factory::build as start;\nuse crate::jobs::Job;\nfn test(){\n start().get().run();\n let b = super::factory::build();\n b.get().run();\n crate::factory::make::<Job>().run();\n}\n",
+            ),
+            ("other/lib.rs", "mod client; mod factory;"),
+            (
+                "other/client.rs",
+                "use crate::factory::build as start;\nfn test(){start().get().run();}\n",
+            ),
+            ("other/factory.rs", "pub fn build() -> Other {todo!()}"),
+        ],
+        |c| {
+            let lines = "client.rs:4\nclient.rs:6\nclient.rs:7\n";
+            c.check("ref", "crate::jobs::Job::run", lines);
+            c.check("ref", "Job::run", lines);
+            c.check(
+                "ref",
+                "crate::jobs::Boxed::get",
+                "client.rs:4\nclient.rs:6\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn cross_file_results_follow_declaration_only_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..24 {
+        fs::write(root.join(format!("empty{i}.rs")), "").unwrap();
+    }
+    fs::write(
+        root.join("lib.rs"),
+        "mod factory; mod jobs;\nfn run(){factory::make().run();}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("jobs.rs"),
+        "pub struct A; pub struct B;\nimpl A {pub fn run(&self){}}\nimpl B {pub fn run(&self){}}",
+    )
+    .unwrap();
+    fs::write(root.join("jobs.go"),"package jobs\ntype A struct{}\ntype B struct{}\nfunc (A) Run(){}\nfunc (B) Run(){}\nfunc use(){makeJob().Run()}").unwrap();
+    for ty in ["A", "B"] {
+        fs::write(
+            root.join("factory.rs"),
+            format!("pub fn make()->crate::jobs::{ty} {{todo!()}}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("factory.go"),
+            format!("package jobs\nfunc makeJob() {ty} {{panic(0)}}"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (_, log) = cli(root, z, &["index"]);
+            if ty == "B" {
+                assert!(log.contains("parsed=2 kind=delta"), "{log}");
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+            }
+            for (a, b, line) in [
+                ("crate::jobs::A::run", "crate::jobs::B::run", "lib.rs:2\n"),
+                ("jobs.A.Run", "jobs.B.Run", "jobs.go:6\n"),
+            ] {
+                assert_eq!(
+                    cli(root, z, &["ref", a]).0,
+                    if ty == "A" { line } else { "" }
+                );
+                assert_eq!(
+                    cli(root, z, &["ref", b]).0,
+                    if ty == "B" { line } else { "" }
+                );
+                if ty == "B" {
+                    assert_eq!(cli(root, z, &["ref", a, "--rev", "HEAD~1"]).0, line);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_cached_routes_follow_leaf_addition_and_root_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..32 {
+        fs::write(root.join(format!("spare{i}.rs")), "").unwrap();
+    }
+    fs::write(root.join("lib.rs"), "mod item; mod client;").unwrap();
+    fs::write(
+        root.join("client.rs"),
+        "fn test(){crate::item::build().run();}",
+    )
+    .unwrap();
+    for revision in 0..3 {
+        if revision == 1 {
+            fs::write(
+                root.join("item.rs"),
+                "pub struct Job;\nimpl Job {pub fn run(&self){}}\npub fn build()->Job{Job}",
+            )
+            .unwrap();
+        } else if revision == 2 {
+            fs::remove_file(root.join("lib.rs")).unwrap();
+        }
+        commit(root);
+        for z in [false, true] {
+            let query = "crate::item::Job::run";
+            let (hits, log) = cli(root, z, &["ref", query]);
+            if revision > 0 {
+                assert!(log.contains("kind=delta"), "{log}");
+            }
+            assert_eq!(hits, if revision == 1 { "client.rs:1\n" } else { "" });
+            assert_eq!(
+                cli(root, z, &["def", query]).0,
+                if revision == 1 { "item.rs:2\n" } else { "" }
+            );
+            if revision == 2 {
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(root, z, &["ref", query, "--rev", "HEAD~1"]).0,
+                    "client.rs:1\n"
+                );
+                assert_eq!(cli(root, z, &["ref", query, "--rev", "HEAD~2"]).0, "");
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_cached_routes_preserve_repeated_path_subtrees() {
+    fixture(
+        &[
+            (
+                "lib.rs",
+                "#[path=\"shared.rs\"] mod left;\n#[path=\"shared.rs\"] mod right;",
+            ),
+            ("shared.rs", "pub mod inner;"),
+            ("shared/inner.rs", "pub fn execute() {}"),
+        ],
+        |c| {
+            c.check("def", "crate::left::inner::execute", "shared/inner.rs:1\n");
+            c.check("def", "crate::right::inner::execute", "shared/inner.rs:1\n");
+        },
+    );
+}
+
+#[test]
+fn packed_go_calls_distinguish_results_and_preserve_ambiguity() {
+    fixture(
+        &[
+            (
+                "types.go",
+                "package x\ntype A struct{}\ntype B struct{}\nfunc (A) Run(){}\nfunc (B) Run(){}\nfunc (a A) Next() A{return a}",
+            ),
+            (
+                "local.go",
+                "package x\nfunc makeA() A{return A{}}\nfunc makeB() B{return B{}}\nfunc maybe() A{return A{}}",
+            ),
+            (
+                "other.go",
+                "package x\nimport ext \"other\"\nfunc maybe() ext.A{panic(0)}",
+            ),
+            (
+                "client.go",
+                "package x\nfunc use(){\nmakeA().Next().Run()\nmakeB().Run()\nmakeA().Next().Run()\nmaybe().Run()\n}",
+            ),
+        ],
+        |c| {
+            c.check("ref", "x.A.Run", "client.go:3\nclient.go:5\n");
+            c.check("ref", "x.B.Run", "client.go:4\n");
+        },
+    );
+}

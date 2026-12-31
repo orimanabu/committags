@@ -6,6 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 pub enum Link {
+    Deferred {
+        blob: i64,
+        key: String,
+        data: Vec<u8>,
+    },
     JavaReturn {
         blob: i64,
         owner: String,
@@ -74,6 +79,9 @@ fn java_type(db: &Connection, name: &str) -> Result<i64> {
 impl Link {
     pub fn store(self, db: &Connection) -> Result<()> {
         match self {
+            Link::Deferred { blob, key, data } => db
+                .prepare_cached("INSERT INTO deferred VALUES(?,?,?)")?
+                .execute(params![key, blob, data])?,
             Link::JavaParent {
                 blob,
                 child,
@@ -289,16 +297,14 @@ struct Graph {
 impl Graph {
     fn load(db: &Connection, id: i64) -> Result<Self> {
         let mut graph = Self::default();
-        let mut stmt = db.prepare(
-            "WITH layers(id) AS (
-            SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
-        )
-        SELECT f.path,f.blob,l.name,l.path FROM layers
-        JOIN files f ON f.snapshot=layers.id JOIN blobs b ON b.id=f.blob
-        LEFT JOIN rust_links l ON l.blob=f.blob
-        WHERE b.ext IN ('rs','toml') AND (layers.id=?1 OR NOT EXISTS
+        let mut stmt = db.prepare(&format!(
+            "{} SELECT f.path,f.blob,l.name,l.path FROM layers
+            JOIN files f ON f.snapshot=layers.id JOIN blobs b ON b.id=f.blob
+            LEFT JOIN rust_links l ON l.blob=f.blob
+            WHERE b.ext IN ('rs','toml') AND (layers.id=?1 OR NOT EXISTS
             (SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))",
-        )?;
+            crate::scoped_search::LAYERS
+        ))?;
         let mut rows = stmt.query([id])?;
         let mut dirs = HashSet::new();
         let mut packages = HashSet::new();
@@ -309,7 +315,7 @@ impl Graph {
             if file.ends_with("Cargo.toml") {
                 let parent = file.parent().unwrap();
                 packages.insert(parent.to_owned());
-                if let Some(kind) = name
+                if let Some(kind) = name.filter(|s| !s.is_empty())
                     && let Some(p) = normalize(&parent.join(row.get::<_, String>(3)?))
                 {
                     if kind == "dir" {
@@ -443,6 +449,11 @@ pub fn resolve(
     {
         return Ok((Vec::new(), HashSet::new()));
     }
+    if let Some(result) = chains::direct(db, id, key, rooted, &mut definitions, references)? {
+        return Ok(result);
+    }
+    // A cycle or repeated module with children can have more than one path
+    // through the same branch. Walk just the requested key in that case.
     let graph = Graph::load(db, id)?;
     let mut hits = Vec::new();
     let mut roots = HashSet::new();
@@ -461,3 +472,6 @@ pub fn resolve(
     };
     Ok((hits, callers))
 }
+
+mod chains;
+pub use chains::{index_routes, references as chained_references};

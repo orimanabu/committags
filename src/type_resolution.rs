@@ -202,3 +202,59 @@ pub(crate) fn explicit_args(
         .map(|n| named_type(n, &[], 0, &resolve).unwrap_or_else(|| "?".into()))
         .collect()
 }
+
+// The marker is never a source identifier. Keep an unresolved receiver as a
+// bounded sequence of calls, including calls made through local variables.
+pub(crate) fn defer(owner: &str, call: &str, params: &[String]) -> Option<String> {
+    let mut path = if owner.starts_with(INTERNAL) {
+        if owner.matches(';').count() >= MAX_STEPS {
+            return None;
+        }
+        owner.to_owned()
+    } else {
+        format!("{INTERNAL}{owner}")
+    };
+    path.push(';');
+    path.push_str(call);
+    if !params.is_empty() {
+        path.push('<');
+        path.push_str(&params.join(","));
+        path.push('>');
+    }
+    (path.len() <= 16384).then_some(path)
+}
+
+pub(crate) fn member(owner: &str, separator: &str, name: &str) -> String {
+    if owner.starts_with(INTERNAL) {
+        format!("{owner};{name}")
+    } else {
+        format!("{}{separator}{name}", base(owner))
+    }
+}
+
+impl Returns {
+    pub fn templates(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .filter_map(|(key, val)| Some((key.as_str(), val.as_deref()?)))
+    }
+
+    pub fn call(
+        &self,
+        owner: &str,
+        separator: &str,
+        name: &str,
+        params: &[String],
+    ) -> Option<String> {
+        let key = if owner.is_empty() {
+            name.to_owned()
+        } else {
+            member(owner, separator, name)
+        };
+        if self.declares(&key) {
+            self.resolve(&key, owner, params)
+        } else {
+            defer(owner, name, params)
+        }
+    }
+}
