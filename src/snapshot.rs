@@ -15,6 +15,13 @@ pub struct Plan {
 }
 
 fn supported(path: &str, parser: &Config) -> bool {
+    if parser.mode == crate::parser::Mode::TreeSitter
+        && Path::new(path)
+            .file_name()
+            .is_some_and(|n| n == "Cargo.toml")
+    {
+        return true;
+    }
     Path::new(path)
         .extension()
         .and_then(|s| s.to_str())

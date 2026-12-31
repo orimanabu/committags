@@ -1,0 +1,264 @@
+//! Resolve Rust module paths against the requested snapshot, never the worktree.
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use tree_sitter::Node;
+
+pub struct Link {
+    blob: i64,
+    name: String,
+    path: String,
+}
+
+impl Link {
+    pub fn store(self, db: &Connection) -> Result<()> {
+        db.prepare_cached("INSERT OR IGNORE INTO rust_links VALUES(?,?,?)")?
+            .execute(params![self.blob, self.name, self.path])?;
+        Ok(())
+    }
+}
+
+// A manifest stores target paths and directories relative to its package.
+pub fn manifest(source: &[u8], blob: i64, links: &mut Vec<Link>) {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return;
+    };
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return;
+    };
+    let Some(package) = doc.get("package") else {
+        return;
+    };
+    let mut add = |kind: &str, path: &str| {
+        links.push(Link {
+            blob,
+            name: kind.into(),
+            path: path.into(),
+        })
+    };
+    let auto = |key: &str| package.get(key).and_then(toml::Value::as_bool) != Some(false);
+    if doc.contains_key("lib") || auto("autolib") {
+        add(
+            "root",
+            doc.get("lib")
+                .and_then(|v| v.get("path"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or("src/lib.rs"),
+        );
+    }
+    if auto("autobins") {
+        add("root", "src/main.rs");
+    }
+    if auto("build") {
+        add(
+            "root",
+            package
+                .get("build")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("build.rs"),
+        );
+    }
+    for (kind, folder, flag) in [
+        ("bin", "src/bin", "autobins"),
+        ("example", "examples", "autoexamples"),
+        ("test", "tests", "autotests"),
+        ("bench", "benches", "autobenches"),
+    ] {
+        if auto(flag) {
+            add("dir", folder);
+        }
+        if let Some(targets) = doc.get(kind).and_then(toml::Value::as_array) {
+            for target in targets {
+                if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
+                    add("root", path);
+                } else if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
+                    add("root", &format!("{folder}/{name}.rs"));
+                    add("root", &format!("{folder}/{name}/main.rs"));
+                    if kind == "bin"
+                        && package.get("name").and_then(toml::Value::as_str) == Some(name)
+                    {
+                        add("root", "src/main.rs");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn declarations(root: Node, source: &str, blob: i64, links: &mut Vec<Link>) {
+    let mut todo = vec![(root, String::new())];
+    while let Some((body, prefix)) = todo.pop() {
+        let mut path = "";
+        for node in body.named_children(&mut body.walk()) {
+            match node.kind() {
+                "attribute_item" => {
+                    let attr = &source[node.byte_range()];
+                    if let Some((key, value)) = attr.split_once('=')
+                        && key.trim_start_matches("#[").trim() == "path"
+                        && let Some(literal) = value.trim().strip_suffix(']').map(str::trim)
+                        && let Some(relative) =
+                            literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    {
+                        path = relative;
+                    }
+                    continue;
+                }
+                "line_comment" | "block_comment" => continue,
+                "mod_item" => {
+                    if let Some(id) = node.child_by_field_name("name") {
+                        let name = format!(
+                            "{prefix}{}",
+                            source[id.byte_range()].trim_start_matches("r#")
+                        );
+                        if let Some(inner) = node.child_by_field_name("body") {
+                            todo.push((inner, format!("{name}::")));
+                        } else {
+                            links.push(Link {
+                                blob,
+                                name,
+                                path: path.into(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            path = "";
+        }
+    }
+}
+
+// Resolve only repository-relative paths, even for untrusted #[path] strings.
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if out.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct Graph {
+    files: HashMap<PathBuf, i64>,
+    roots: HashSet<PathBuf>,
+    links: HashMap<i64, HashSet<(String, String)>>,
+}
+
+impl Graph {
+    fn load(db: &Connection, id: i64) -> Result<Self> {
+        let mut graph = Self::default();
+        let mut stmt = db.prepare(
+            "WITH layers(id) AS (
+            SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
+        )
+        SELECT f.path,f.blob,l.name,l.path FROM layers
+        JOIN files f ON f.snapshot=layers.id JOIN blobs b ON b.id=f.blob
+        LEFT JOIN rust_links l ON l.blob=f.blob
+        WHERE b.ext IN ('rs','toml') AND (layers.id=?1 OR NOT EXISTS
+            (SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut dirs = HashSet::new();
+        let mut packages = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let file = PathBuf::from(row.get::<_, String>(0)?);
+            let blob = row.get(1)?;
+            let name: Option<String> = row.get(2)?;
+            if file.ends_with("Cargo.toml") {
+                let parent = file.parent().unwrap();
+                packages.insert(parent.to_owned());
+                if let Some(kind) = name
+                    && let Some(p) = normalize(&parent.join(row.get::<_, String>(3)?))
+                {
+                    if kind == "dir" {
+                        dirs.insert(p);
+                    } else {
+                        graph.roots.insert(p);
+                    }
+                }
+            } else {
+                graph.files.insert(file, blob);
+                if let Some(name) = name {
+                    graph
+                        .links
+                        .entry(blob)
+                        .or_default()
+                        .insert((name, row.get(3)?));
+                }
+            }
+        }
+        for path in graph.files.keys() {
+            let dir = path.parent().unwrap();
+            if dirs.contains(dir)
+                || (path.ends_with("main.rs") && dir.parent().is_some_and(|p| dirs.contains(p)))
+                || ((path.ends_with("lib.rs") || path.ends_with("main.rs"))
+                    && !dir.ancestors().any(|p| packages.contains(p)))
+            {
+                graph.roots.insert(path.clone());
+            }
+        }
+        Ok(graph)
+    }
+
+    fn candidates<'a>(&self, key: &'a str, rooted: bool) -> HashMap<&'a str, HashSet<PathBuf>> {
+        let mut result = HashMap::<_, HashSet<_>>::new();
+        let mut todo: Vec<_> = self.roots.iter().map(|p| (p.clone(), key, true)).collect();
+        let mut seen = HashSet::new();
+        while let Some((file, rest, root)) = todo.pop() {
+            let Some(&blob) = self.files.get(&file) else {
+                continue;
+            };
+            if !seen.insert((file.clone(), rest)) {
+                continue;
+            }
+            if !root || rooted {
+                result.entry(rest).or_default().insert(file.clone());
+            }
+            let Some(edges) = self.links.get(&blob) else {
+                continue;
+            };
+            let parent = file.parent().unwrap();
+            let folder = if root || file.ends_with("mod.rs") {
+                parent.to_owned()
+            } else {
+                file.with_extension("")
+            };
+            for (name, attr) in edges {
+                let Some(next) = rest.strip_prefix(name).and_then(|s| s.strip_prefix("::")) else {
+                    continue;
+                };
+                let (inline, leaf) = name.rsplit_once("::").unwrap_or(("", name));
+                let base = folder.join(inline.replace("::", "/"));
+                if attr.is_empty() {
+                    for child in [
+                        base.join(format!("{leaf}.rs")),
+                        base.join(leaf).join("mod.rs"),
+                    ] {
+                        todo.push((child, next, false));
+                    }
+                } else {
+                    let dir = if inline.is_empty() { parent } else { &base };
+                    if let Some(child) = normalize(&dir.join(attr)) {
+                        todo.push((child, next, false));
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+pub fn candidates<'a>(
+    db: &Connection,
+    id: i64,
+    key: &'a str,
+    rooted: bool,
+) -> Result<HashMap<&'a str, HashSet<PathBuf>>> {
+    Ok(Graph::load(db, id)?.candidates(key, rooted))
+}

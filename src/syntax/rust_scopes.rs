@@ -1,0 +1,288 @@
+//! File-relative Rust names. Never bind a blob to a checkout path.
+use anyhow::Result;
+use std::{collections::HashMap, rc::Rc};
+use tree_sitter::{Node, Parser};
+
+#[derive(Default)]
+struct Scope<'a> {
+    module: String,
+    owner: Option<String>,
+    imports: Rc<HashMap<&'a str, String>>,
+    // An unknown binding still shadows an outer binding of the same name.
+    bindings: Rc<HashMap<&'a str, Option<String>>>,
+}
+
+pub struct Analysis<'a> {
+    source: &'a str,
+    pub definitions: HashMap<String, Vec<usize>>,
+    pub calls: Vec<(usize, Option<String>)>,
+}
+
+fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.into()
+    } else {
+        format!("{prefix}::{name}")
+    }
+}
+
+impl<'a> Analysis<'a> {
+    fn text(&self, node: Node) -> &'a str {
+        &self.source[node.byte_range()]
+    }
+
+    fn ty(&self, mut node: Node, scope: &Scope) -> Option<String> {
+        while matches!(node.kind(), "reference_type" | "generic_type") {
+            node = node.child_by_field_name("type")?;
+        }
+        self.path(node, scope)
+    }
+
+    fn path(&self, node: Node, scope: &Scope) -> Option<String> {
+        let mut current = node;
+        let mut parts = vec![];
+        loop {
+            match current.kind() {
+                "scoped_identifier" | "scoped_type_identifier" => {
+                    parts.push(self.text(current.child_by_field_name("name")?));
+                    current = current.child_by_field_name("path")?;
+                }
+                "generic_type" => current = current.child_by_field_name("type")?,
+                _ => break,
+            }
+        }
+        let first = self.text(current);
+        let mut prefix = match first {
+            "Self" => scope.owner.clone()?,
+            "self" => scope.module.clone(),
+            "crate" => String::new(),
+            "super" => scope
+                .module
+                .rsplit_once("::")
+                .map_or("", |(parent, _)| parent)
+                .to_owned(),
+            _ if matches!(current.kind(), "identifier" | "type_identifier") => scope
+                .imports
+                .get(first)
+                .cloned()
+                .unwrap_or_else(|| join(&scope.module, first)),
+            _ => return None,
+        };
+        for part in parts.into_iter().rev() {
+            if !prefix.is_empty() {
+                prefix.push_str("::");
+            }
+            prefix.push_str(part);
+        }
+        Some(prefix)
+    }
+
+    fn target(&self, mut node: Node, scope: &Scope) -> Option<String> {
+        if node.kind() == "generic_function" {
+            node = node.child_by_field_name("function")?;
+        }
+        match node.kind() {
+            "identifier" if !scope.bindings.contains_key(self.text(node)) => self.path(node, scope),
+            "scoped_identifier" => self.path(node, scope),
+            "field_expression" => {
+                let receiver = node.child_by_field_name("value")?;
+                let owner = match receiver.kind() {
+                    "self" => scope.owner.clone()?,
+                    "identifier" => scope.bindings.get(self.text(receiver))?.clone()?,
+                    _ => self.infer(receiver, scope)?,
+                };
+                Some(join(&owner, self.text(node.child_by_field_name("field")?)))
+            }
+            _ => None,
+        }
+    }
+
+    // Restrict inference to struct literals and conventional constructors.
+    fn infer(&self, value: Node, scope: &Scope) -> Option<String> {
+        match value.kind() {
+            "struct_expression" => self.path(value.child_by_field_name("name")?, scope),
+            "call_expression" => {
+                let f = value.child_by_field_name("function")?;
+                if f.kind() != "scoped_identifier"
+                    || self.text(f.child_by_field_name("name")?) != "new"
+                {
+                    return None;
+                }
+                self.path(f.child_by_field_name("path")?, scope)
+            }
+            _ => None,
+        }
+    }
+
+    // Import paths are lexical hints, independent of the order of items.
+    fn import(&self, node: Node, prefix: &str, scope: &mut Scope<'a>, depth: usize) {
+        if depth >= 64 {
+            return;
+        }
+        match node.kind() {
+            "use_list" => {
+                for child in node.named_children(&mut node.walk()) {
+                    self.import(child, prefix, scope, depth + 1);
+                }
+            }
+            "scoped_use_list" => {
+                if let Some(list) = node.child_by_field_name("list") {
+                    let prefix = node
+                        .child_by_field_name("path")
+                        .map_or_else(|| prefix.to_owned(), |path| join(prefix, self.text(path)));
+                    self.import(list, &prefix, scope, depth + 1);
+                }
+            }
+            "identifier" | "scoped_identifier" | "use_as_clause" => {
+                let path = node
+                    .child_by_field_name("path")
+                    .filter(|_| node.kind() == "use_as_clause")
+                    .unwrap_or(node);
+                let alias = node
+                    .child_by_field_name("alias")
+                    .or_else(|| path.child_by_field_name("name"))
+                    .unwrap_or(path);
+                let full = join(prefix, self.text(path));
+                let full = if let Some(rest) = full.strip_prefix("self::") {
+                    join(&scope.module, rest)
+                } else if let Some(rest) = full.strip_prefix("super::") {
+                    join(scope.module.rsplit_once("::").map_or("", |(p, _)| p), rest)
+                } else {
+                    full.strip_prefix("crate::").unwrap_or(&full).to_owned()
+                };
+                Rc::make_mut(&mut scope.imports).insert(self.text(alias), full);
+            }
+            _ => {}
+        }
+    }
+
+    fn walk(&mut self, node: Node, scope: &mut Scope<'a>, depth: usize) {
+        // Bound recursion on pathological input. Simple tags use the full tree.
+        if depth >= 128 || matches!(node.kind(), "token_tree" | "macro_definition") {
+            return;
+        }
+        let field = |key| node.child_by_field_name(key);
+        let mut nested;
+        let scope = match node.kind() {
+            "mod_item" => {
+                let Some(name) = field("name") else { return };
+                nested = Scope {
+                    module: join(&scope.module, self.text(name)),
+                    ..Scope::default()
+                };
+                &mut nested
+            }
+            "impl_item" => {
+                let owner = field("type").and_then(|t| self.ty(t, scope));
+                nested = Scope {
+                    module: scope.module.clone(),
+                    owner,
+                    imports: scope.imports.clone(),
+                    ..Scope::default()
+                };
+                &mut nested
+            }
+            "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+            | "const_item" | "static_item" | "function_item" => {
+                let parent = node.parent().and_then(|p| p.parent());
+                let inherent = parent.is_some_and(|p| {
+                    p.kind() == "impl_item"
+                        && p.child_by_field_name("trait").is_none()
+                        && scope.owner.is_some()
+                });
+                let free = node.parent().is_some_and(|p| p.kind() == "source_file")
+                    || parent.is_some_and(|p| p.kind() == "mod_item");
+                if (free || inherent)
+                    && let Some(name) = field("name")
+                {
+                    let prefix = scope.owner.as_ref().unwrap_or(&scope.module);
+                    self.definitions
+                        .entry(join(prefix, self.text(name)))
+                        .or_default()
+                        .push(name.start_position().row + 1);
+                }
+
+                nested = Scope {
+                    module: scope.module.clone(),
+                    owner: scope.owner.clone(),
+                    imports: scope.imports.clone(),
+                    ..Scope::default()
+                };
+                &mut nested
+            }
+            "block" | "closure_expression" => {
+                nested = Scope {
+                    module: scope.module.clone(),
+                    owner: scope.owner.clone(),
+                    imports: scope.imports.clone(),
+                    bindings: scope.bindings.clone(),
+                };
+                &mut nested
+            }
+            "identifier"
+                if node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "closure_parameters") =>
+            {
+                Rc::make_mut(&mut scope.bindings).insert(self.text(node), None);
+                scope
+            }
+            "call_expression" => {
+                if let Some(mut f) = field("function") {
+                    let target = self.target(f, scope);
+                    if f.kind() == "generic_function" {
+                        f = f.child_by_field_name("function").unwrap_or(f);
+                    }
+                    let name = f
+                        .child_by_field_name("field")
+                        .or_else(|| f.child_by_field_name("name"))
+                        .unwrap_or(f);
+                    self.calls.push((name.start_position().row + 1, target));
+                }
+                scope
+            }
+            _ => scope,
+        };
+        if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
+            for child in node.named_children(&mut node.walk()) {
+                if child.kind() == "use_declaration"
+                    && let Some(arg) = child.child_by_field_name("argument")
+                {
+                    self.import(arg, "", scope, 0);
+                }
+            }
+        }
+        for child in node.named_children(&mut node.walk()) {
+            if child.named_child_count() > 0 || node.kind() == "closure_parameters" {
+                self.walk(child, scope, depth + 1);
+            }
+        }
+        // A let binding becomes visible only after its initializer.
+        if matches!(node.kind(), "parameter" | "let_declaration")
+            && let Some(pat) = field("pattern")
+            && pat.kind() == "identifier"
+        {
+            let ty = match field("type") {
+                Some(t) => self.ty(t, scope),
+                None => field("value").and_then(|v| self.infer(v, scope)),
+            };
+            Rc::make_mut(&mut scope.bindings).insert(self.text(pat), ty);
+        }
+    }
+
+    pub fn from_root(root: Node, source: &'a str) -> Self {
+        let mut result = Self {
+            source,
+            definitions: HashMap::new(),
+            calls: vec![],
+        };
+        result.walk(root, &mut Scope::default(), 0);
+        result
+    }
+}
+
+pub fn parser() -> Result<Parser> {
+    let mut parser = Parser::new();
+    parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
+    Ok(parser)
+}

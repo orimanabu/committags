@@ -3,6 +3,7 @@ mod cache;
 mod ctags;
 mod lexer;
 mod lines;
+mod modules;
 mod parser;
 mod snapshot;
 mod syntax;
@@ -196,11 +197,18 @@ fn main() -> Result<()> {
         HAVING ?1 IS NOT (SELECT snapshot FROM visits ORDER BY sequence DESC LIMIT 1)",
         [id],
     )?;
+    let search = Search {
+        db: &tx,
+        id,
+        compressed: cli.zstd,
+        jobs,
+        tree_sitter: cli.parser == parser::Mode::TreeSitter,
+    };
     let hits = match cli.command {
         Action::Index => Vec::new(),
         Action::Cache(_) => unreachable!(),
-        Action::Def { symbol } => search(&tx, id, symbol, true, cli.zstd, jobs)?,
-        Action::Ref { symbol } => search(&tx, id, symbol, false, cli.zstd, jobs)?,
+        Action::Def { symbol } => search.run(&symbol, true)?,
+        Action::Ref { symbol } => search.run(&symbol, false)?,
     };
     tx.commit()?;
     for (path, lines) in hits {
@@ -211,23 +219,112 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn search(
-    db: &Connection,
+struct Search<'a> {
+    db: &'a Connection,
     id: i64,
-    symbol: String,
-    def: bool,
     compressed: bool,
     jobs: usize,
-) -> Result<Vec<(String, Vec<u32>)>> {
-    let mut hits = Vec::new();
-    db.execute_batch("CREATE TEMP TABLE matches(blob INTEGER,line BLOB,def INTEGER)")?;
-    if compressed {
-        blocks::lookup(db, &symbol, def, jobs)?;
+    tree_sitter: bool,
+}
+
+type Hits = Vec<(String, Vec<u32>)>;
+
+impl Search<'_> {
+    fn run(&self, symbol: &str, def: bool) -> Result<Hits> {
+        self.db
+            .execute_batch("CREATE TEMP TABLE matches(blob INTEGER,line BLOB,def INTEGER)")?;
+        if !self.tree_sitter {
+            return self.lookup(symbol, def, false);
+        }
+        if symbol.contains([syntax::FILE_ITEM, syntax::SUFFIX]) {
+            return Ok(Vec::new());
+        }
+        let rooted = def && symbol.starts_with("crate::");
+        let mut hits = if rooted {
+            Vec::new()
+        } else {
+            self.lookup(symbol, def, false)?
+        };
+        if def && symbol.contains("::") {
+            let key = symbol.strip_prefix("crate::").unwrap_or(symbol);
+            for (relative, paths) in modules::candidates(self.db, self.id, key, rooted)? {
+                hits.extend(
+                    self.lookup(relative, true, true)?
+                        .into_iter()
+                        .filter(|(file, _)| paths.contains(Path::new(file))),
+                );
+            }
+        }
+        // A short name can match several owners, including on the same line.
+        hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        hits.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            earlier.1.append(&mut later.1);
+            true
+        });
+        for (_, lines) in &mut hits {
+            lines.sort_unstable();
+            lines.dedup();
+        }
+        Ok(hits)
     }
-    let mut stmt = db.prepare(include_str!("search.sql"))?;
-    let mut rows = stmt.query(params![id, symbol, def])?;
-    while let Some(row) = rows.next()? {
-        hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
+
+    fn extra(&self, name: &str, def: bool) -> Result<()> {
+        if self.compressed {
+            blocks::lookup(self.db, name, def, self.jobs)?;
+        } else {
+            self.db.execute(
+                "INSERT INTO matches
+              SELECT t.blob,t.line,t.def FROM tag_ranges r CROSS JOIN ranged_tags t
+              WHERE t.bucket=r.id AND t.symbol=? AND t.def>=?",
+                params![name, def],
+            )?;
+        }
+        Ok(())
     }
-    Ok(hits)
+
+    fn lookup(&self, name: &str, def: bool, exact_file: bool) -> Result<Hits> {
+        self.db.execute("DELETE FROM matches", [])?;
+        let mut key = name.to_owned();
+        if self.tree_sitter {
+            match name.matches("::").count() {
+                0 => {
+                    let file_item = format!("{}{name}", syntax::FILE_ITEM);
+                    if exact_file {
+                        key = file_item;
+                    } else {
+                        self.extra(&file_item, true)?;
+                    }
+                }
+                n => {
+                    if !self.compressed {
+                        key = syntax::reverse_path(name);
+                    }
+                    if n == 1 && !exact_file {
+                        if self.compressed {
+                            self.extra(&format!("{}{name}", syntax::SUFFIX), def)?;
+                        } else {
+                            // Range over the complete separator, not an identifier prefix.
+                            self.db.execute("INSERT INTO matches
+                                SELECT t.blob,t.line,t.def FROM tag_ranges r CROSS JOIN ranged_tags t
+                                WHERE t.bucket=r.id AND t.symbol>=? AND t.symbol<? AND t.def>=?",
+                                params![format!("{key}::"), format!("{key}:;"),def])?;
+                        }
+                    }
+                }
+            }
+        }
+        if self.compressed {
+            blocks::lookup(self.db, &key, def, self.jobs)?;
+        }
+        let mut stmt = self.db.prepare_cached(include_str!("search.sql"))?;
+        let mut rows = stmt.query(params![self.id, key, def])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
+        }
+        Ok(hits)
+    }
 }

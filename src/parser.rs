@@ -448,7 +448,8 @@ pub fn parse(
             let batches = &batches;
             scope.spawn(move || {
                 let result = with_reader(|git| {
-                    let mut syntax = (mode == Mode::TreeSitter).then(crate::syntax::Worker::new);
+                    let mut syntax = (mode == Mode::TreeSitter)
+                        .then(|| crate::syntax::Worker::new(opt.is_some()));
                     loop {
                         let next = batches.lock().unwrap().next();
                         let Some(batch) = next else { break };
@@ -464,8 +465,12 @@ pub fn parse(
                             }
                             None => Batch::Rows(tags),
                         };
+                        let links = syntax
+                            .as_mut()
+                            .map(|w| std::mem::take(&mut w.links))
+                            .unwrap_or_default();
                         if sender
-                            .send(Ok((data, g, p + start.elapsed(), count)))
+                            .send(Ok((data, links, g, p + start.elapsed(), count)))
                             .is_err()
                         {
                             break;
@@ -482,10 +487,13 @@ pub fn parse(
         let mut wait = Instant::now();
         for result in receiver {
             waits += wait.elapsed();
-            let (data, g, p, rows) = result?;
+            let (data, links, g, p, rows) = result?;
             git_time += g;
             parsing += p;
             let write = Instant::now();
+            for link in links {
+                link.store(db)?;
+            }
             count += rows;
             match data {
                 Batch::Blocks(blocks) => directory.store(db, blocks)?,

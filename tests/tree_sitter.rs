@@ -394,3 +394,271 @@ fn build() {
         expect("ref", "make", &[12, 13, 14, 23, 26]);
     }
 }
+
+#[test]
+fn rust_qualified_calls_follow_scope_and_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("lib.rs"),
+        r#"mod left {
+    pub struct A;
+    impl A {
+        pub fn new() -> Self { Self }
+        pub fn run(&self) {}
+        fn again(&self) { self.run(); Self::run(self); }
+    }
+    pub fn start() {}
+}
+mod right {
+    pub struct B;
+    impl B { pub fn run(&self) {} }
+    pub fn start() {}
+}
+"#,
+    )
+    .unwrap();
+    let calls = r#"fn f(x: &Alias, other: right::B) {
+    x.run();
+    { let x = unknown(); x.run(); }
+    { let x = right::B {}; x.run(); }
+    x.run();
+    let a = Alias::new();
+    a
+        .run();
+    other.run();
+    crate::left::start();
+    right::start();
+    left::A::run(x);
+}
+use crate::left::{A as Alias};
+"#;
+    fs::write(root.join("calls.rs"), calls).unwrap();
+    commit(root);
+    for compressed in [false, true] {
+        let query = |args: &[&str]| cli(root, compressed, args).0;
+        assert_eq!(query(&["def", "run"]), "lib.rs:5\nlib.rs:12\n");
+        assert_eq!(query(&["def", "left::A::run"]), "lib.rs:5\n");
+        assert_eq!(
+            query(&["ref", "A::run"]),
+            "calls.rs:2\ncalls.rs:5\ncalls.rs:8\ncalls.rs:12\nlib.rs:6\n"
+        );
+        assert_eq!(query(&["ref", "right::B::run"]), "calls.rs:4\ncalls.rs:9\n");
+        assert_eq!(query(&["ref", "left::start"]), "calls.rs:10\n");
+        assert_eq!(query(&["ref", "right::start"]), "calls.rs:11\n");
+        assert_eq!(query(&["ref", "A::new"]), "calls.rs:6\n");
+        assert!(query(&["ref", "Alias::run"]).is_empty());
+    }
+    fs::write(root.join("calls.rs"), "fn f(x: &right::B) { x.run(); }\n").unwrap();
+    commit(root);
+    for compressed in [false, true] {
+        assert_eq!(cli(root, compressed, &["ref", "A::run"]).0, "lib.rs:6\n");
+        assert_eq!(
+            cli(root, compressed, &["--rev", "HEAD~1", "ref", "B::run"]).0,
+            "calls.rs:4\ncalls.rs:9\n"
+        );
+    }
+}
+
+#[test]
+fn rust_qualified_names_keep_ambiguous_suffixes_and_require_live_definitions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("types.rs"),
+        r#"mod a {
+    pub struct Job;
+    impl Job { pub fn run(&self) {} }
+}
+mod b {
+    pub struct Job;
+    impl Job { pub fn run(&self) {} }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("caller.rs"),
+        "fn f(x: &a::Job) { x.run(); }\nfn g(x: &b::Job) { x.run(); }\n",
+    )
+    .unwrap();
+    commit(root);
+    let query = |args: &[&str]| cli(root, false, args).0;
+    assert_eq!(query(&["def", "Job::run"]), "types.rs:3\ntypes.rs:7\n");
+    assert_eq!(query(&["ref", "Job::run"]), "caller.rs:1\ncaller.rs:2\n");
+    assert_eq!(query(&["ref", "a::Job::run"]), "caller.rs:1\n");
+    fs::remove_file(root.join("types.rs")).unwrap();
+    commit(root);
+    assert!(query(&["ref", "Job::run"]).is_empty());
+    assert_eq!(
+        query(&["--rev", "HEAD~1", "ref", "b::Job::run"]),
+        "caller.rs:2\n"
+    );
+}
+
+#[test]
+fn rust_modules_follow_manifest_and_revision_without_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root.join("code/parts/nested")).unwrap();
+    git(root, &["init", "-q"]);
+    let manifest = |file: &str| {
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname='demo'\n[lib]\npath='code/{file}.rs'\n"),
+        )
+        .unwrap();
+    };
+    manifest("one");
+    fs::write(
+        root.join("code/one.rs"),
+        "mod parts;\n#[path = \"alternate.rs\"] mod api;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("code/two.rs"),
+        "#[path=\"alternate.rs\"] mod renamed;\n",
+    )
+    .unwrap();
+    fs::write(root.join("code/parts.rs"), "mod nested;\n").unwrap();
+    fs::write(
+        root.join("code/parts/nested/mod.rs"),
+        "pub fn run() {}\nmod child;\n",
+    )
+    .unwrap();
+    let src = "pub struct Job;\nimpl Job { pub fn run(&self) {} }\npub fn run() {}\n";
+    for path in [
+        "code/parts/nested/child.rs",
+        "code/alternate.rs",
+        "code/api.rs",
+    ] {
+        fs::write(root.join(path), src).unwrap();
+    }
+    for i in 0..10 {
+        fs::write(root.join(format!("code/unused{i}.rs")), "fn run() {}").unwrap();
+    }
+    commit(root);
+    for z in [false, true] {
+        let def = |name| cli(root, z, &["def", name]).0;
+        assert_eq!(
+            def("crate::parts::nested::run"),
+            "code/parts/nested/mod.rs:1\n"
+        );
+        assert_eq!(
+            def("parts::nested::child::Job::run"),
+            "code/parts/nested/child.rs:2\n"
+        );
+        assert_eq!(def("api::run"), "code/alternate.rs:3\n");
+        assert_eq!(def("crate::api::Job::run"), "code/alternate.rs:2\n");
+        assert_eq!(def("crate::api::Job"), "code/alternate.rs:1\n");
+        assert!(def("crate::renamed::run").is_empty());
+    }
+    manifest("two");
+    commit(root);
+    manifest("one");
+    for z in [false, true] {
+        let result = cli(root, z, &["def", "crate::renamed::run"]);
+        assert!(result.1.contains("parsed=1 kind=delta"), "{}", result.1);
+        assert_eq!(result.0, "code/alternate.rs:3\n");
+        assert!(cli(root, z, &["def", "api::run"]).0.is_empty());
+        assert_eq!(
+            cli(root, z, &["--rev", "HEAD~1", "def", "api::run"]).0,
+            "code/alternate.rs:3\n"
+        );
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(root, z, &["def", "renamed::run"]).0,
+            "code/alternate.rs:3\n"
+        );
+    }
+}
+
+#[test]
+fn rust_suffix_lookup_keeps_boundaries_and_merges_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root.join("src/outer")).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"mod outer { mod nested; }
+struct Job;
+impl Job { fn run() {} }
+mod other {
+    pub struct Job;
+    impl Job { pub fn run() {} }
+    pub struct JobQueue;
+    impl JobQueue { pub fn run() {} }
+}
+fn calls() {
+    Job::run(); other::Job::run();
+    other::Job::run();
+    other::JobQueue::run();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/outer/nested.rs"), "fn execute() {}").unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |args: &[&str]| cli(root, z, args).0;
+        assert_eq!(query(&["def", "Job::run"]), "src/lib.rs:3\nsrc/lib.rs:6\n");
+        assert_eq!(
+            query(&["ref", "Job::run"]),
+            "src/lib.rs:11\nsrc/lib.rs:12\n"
+        );
+        assert_eq!(query(&["def", "crate::Job::run"]), "src/lib.rs:3\n");
+        assert_eq!(
+            query(&["def", "crate::outer::nested::execute"]),
+            "src/outer/nested.rs:1\n"
+        );
+        assert!(query(&["def", "JobQ::run"]).is_empty());
+    }
+}
+
+#[test]
+fn rust_parent_changes_and_cfg_paths_survive_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"#[cfg(unix)]
+#[path = "a.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "b.rs"]
+mod platform;
+"#,
+    )
+    .unwrap();
+    for path in ["a", "b", "platform"] {
+        fs::write(root.join(format!("src/{path}.rs")), "pub fn start() {}").unwrap();
+    }
+    commit(root);
+    let search = ["def", "crate::platform::start"];
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &search).0, "src/a.rs:1\nsrc/b.rs:1\n");
+    }
+    fs::write(root.join("src/lib.rs"), "mod platform;").unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &search).0, "src/platform.rs:1\n");
+        cli(root, z, &["cache", "gc", "--keep", "1"]);
+        assert_eq!(cli(root, z, &search).0, "src/platform.rs:1\n");
+        assert_eq!(
+            cli(
+                root,
+                z,
+                &["def", "crate::platform::start", "--rev", "HEAD~1"]
+            )
+            .0,
+            "src/a.rs:1\nsrc/b.rs:1\n"
+        );
+    }
+}

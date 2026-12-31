@@ -45,3 +45,9 @@ CREATE TABLE IF NOT EXISTS pygments_probe (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     config TEXT NOT NULL, paths TEXT NOT NULL, stamp TEXT NOT NULL, suffix TEXT NOT NULL
 );
+
+-- File-relative Rust mod declarations and Cargo target hints.
+CREATE TABLE IF NOT EXISTS rust_links (
+    blob INTEGER, name TEXT, path TEXT,
+    PRIMARY KEY(blob,name,path)
+) WITHOUT ROWID;

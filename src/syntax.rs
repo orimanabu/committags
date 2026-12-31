@@ -1,4 +1,6 @@
 mod c_family;
+mod rust;
+pub(crate) mod rust_scopes;
 use crate::parser::{Blob, BlobReader, Tags};
 use anyhow::{Context, Result};
 use std::{
@@ -25,6 +27,7 @@ const JSX: &str = include_str!("../queries/jsx.scm");
 
 enum Extractor {
     CFamily(c_family::Extractor),
+    Rust(rust::Extractor),
     Tags(TagsConfiguration),
 }
 
@@ -52,10 +55,7 @@ impl Language {
                 )?));
             }
             Self::Go => (tree_sitter_go::LANGUAGE, &[tree_sitter_go::TAGS_QUERY]),
-            Self::Rust => (
-                tree_sitter_rust::LANGUAGE,
-                &[tree_sitter_rust::TAGS_QUERY, RUST],
-            ),
+            Self::Rust => return Ok(Extractor::Rust(rust::Extractor::new()?)),
             Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
             Self::Typescript => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT, &[ts, js]),
             Self::Tsx => (tree_sitter_typescript::LANGUAGE_TSX, &[ts, js, JSX]),
@@ -68,7 +68,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v2\n");
+    let mut key = String::from("tree-sitter-v5\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -82,14 +82,18 @@ pub fn config() -> String {
 }
 
 pub struct Worker {
+    pub links: Vec<crate::modules::Link>,
+    compressed: bool,
     context: TagsContext,
     configs: BTreeMap<Language, Extractor>,
     source: Vec<u8>,
 }
 
 impl Worker {
-    pub fn new() -> Self {
+    pub fn new(compressed: bool) -> Self {
         Self {
+            compressed,
+            links: Vec::new(),
             context: TagsContext::new(),
             configs: BTreeMap::new(),
             source: Vec::new(),
@@ -119,12 +123,25 @@ impl Worker {
     }
 
     fn collect(&mut self, blob: &Blob, tags: &mut Tags) -> Result<()> {
+        if blob.ext == "toml" {
+            crate::modules::manifest(&self.source, blob.id, &mut self.links);
+            return Ok(());
+        }
         let language = Language::from_ext(&blob.ext).context("unsupported extension")?;
         let extractor = match self.configs.entry(language) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
         };
         let config = match extractor {
+            Extractor::Rust(parser) => {
+                return parser.collect(
+                    &self.source,
+                    blob.id,
+                    tags,
+                    self.compressed,
+                    &mut self.links,
+                );
+            }
             Extractor::CFamily(parser) => return parser.collect(&self.source, blob.id, tags),
             Extractor::Tags(config) => config,
         };
@@ -143,3 +160,12 @@ impl Worker {
         Ok(())
     }
 }
+
+pub fn reverse_path(name: &str) -> String {
+    name.rsplit("::").collect::<Vec<_>>().join("::")
+}
+
+// These bytes cannot occur in Rust identifiers. Keep file-level definitions
+// and compressed suffix aliases distinct from exact file-relative paths.
+pub const FILE_ITEM: char = '\u{1f}';
+pub const SUFFIX: char = '\u{1e}';
