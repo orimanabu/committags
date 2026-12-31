@@ -112,7 +112,7 @@ GNU Global の native-pygments 設定、Pygments プラグイン、Universal Cta
 - SQLite DB を Git common directory の `committags/metadata.sqlite3` に保存し、worktree 間で共有します。
 - 同一 tree と解析設定の索引を再利用します。異なる tree 間でもblob ID・拡張子・解析設定が一致するタグを共有します。
 - GNU Global 系のモードでは未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
-- UTF-8 のパスとタグを想定しています。容量管理と GC は未実装です。
+- UTF-8 のパスとタグを想定しています。キャッシュの使用量確認と手動 GC には `cache stats` と `cache gc` を使えます。
 
 ## 完全索引と差分索引
 
@@ -122,7 +122,7 @@ GNU Global の native-pygments 設定、Pygments プラグイン、Universal Cta
 
 Phase 1 の既存索引は完全索引として利用できます。旧バージョンは差分索引を解釈できないため、更新後の DB を旧バージョンと共有しないでください。
 
-開発時の確認には `cargo test --locked` を使います。今後の計画は [設計文書](docs/design.md) にあります。
+開発時の確認には `cargo test --locked` を使います。[設計文書](docs/design.md) と [課題・ロードマップ案](docs/issues.md) も参照してください。
 
 ## 並列解析とキャッシュ管理
 
