@@ -1,5 +1,6 @@
 mod blocks;
 mod cache;
+mod ctags;
 mod lines;
 mod parser;
 mod snapshot;
@@ -52,11 +53,11 @@ fn git(args: &[&str]) -> Result<String> {
 fn index(
     tx: &Connection,
     tree: &str,
-    config: &str,
-    mode: parser::Mode,
+    parser: &parser::Config,
     jobs: usize,
     opt: Option<blocks::Options>,
 ) -> Result<i64> {
+    let config = parser.key.as_str();
     tx.execute("INSERT OR IGNORE INTO configs(value) VALUES(?)", [config])?;
     let config: i64 = tx.query_row("SELECT id FROM configs WHERE value=?", [config], |r| {
         r.get(0)
@@ -72,7 +73,7 @@ fn index(
         eprintln!("tree={tree} cached=true parsed=0");
         return Ok(id);
     }
-    let plan = snapshot::plan(tx, tree, config, mode)?;
+    let plan = snapshot::plan(tx, tree, config, parser)?;
     tx.execute(
         "INSERT INTO snapshots(tree,config) VALUES(?,?)",
         params![tree, config],
@@ -111,7 +112,7 @@ fn index(
         tx.prepare_cached("INSERT INTO files VALUES(?,?,?)")?
             .execute(params![id, blob, path])?;
     }
-    parser::parse(tx, &pending, jobs, opt, mode)?;
+    parser::parse(tx, &pending, jobs, opt, parser.mode)?;
     let kind = if plan.base.is_some() { "delta" } else { "full" };
     eprintln!(
         "tree={tree} cached=false parsed={} kind={kind} entries={changed}",
@@ -149,6 +150,10 @@ fn main() -> Result<()> {
         let mut db = open_db(common.trim_end_matches('\n'), cli.zstd)?;
         return cache::run(&mut db, action, opt);
     }
+    ensure!(
+        cli.parser != parser::Mode::Ctags || !matches!(cli.command, Action::Ref { .. }),
+        "--parser ctags supports definitions only; ref is unavailable"
+    );
     let (common, tree, mut config) = std::thread::scope(|scope| -> Result<_> {
         let probe = scope.spawn(|| parser::config(cli.parser));
         let output = git(&[
@@ -172,16 +177,16 @@ fn main() -> Result<()> {
         Ok((common.to_owned(), tree.to_owned(), config))
     })?;
     let mut db = open_db(&common, cli.zstd)?;
-    parser::complete_config(&db, cli.parser, &mut config)?;
+    parser::complete_config(&db, cli.parser, &mut config.key)?;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let workers = |limit| cli.jobs.map(usize::from).unwrap_or(available.min(limit));
     let jobs = workers(4);
     let parse_jobs = match cli.parser {
-        parser::Mode::Global | parser::Mode::GlobalPygments => jobs,
+        parser::Mode::Global | parser::Mode::GlobalPygments | parser::Mode::Ctags => jobs,
         parser::Mode::TreeSitter => workers(6),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = index(&tx, &tree, &config, cli.parser, parse_jobs, opt)?;
+    let id = index(&tx, &tree, &config, parse_jobs, opt)?;
     tx.execute(
         "INSERT OR REPLACE INTO visits SELECT ?1,coalesce(max(sequence),0)+1 FROM visits
         HAVING ?1 IS NOT (SELECT snapshot FROM visits ORDER BY sequence DESC LIMIT 1)",
