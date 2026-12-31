@@ -1,6 +1,28 @@
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 const BIN: &str = env!("CARGO_BIN_EXE_committags");
+
+fn run(root: &Path, cmd: &mut Command) -> (String, String) {
+    let out = cmd.current_dir(root).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{cmd:?}: {log}");
+    (String::from_utf8(out.stdout).unwrap(), log)
+}
+
+fn commit(root: &Path) {
+    let git = |args: &[&str]| run(root, Command::new("git").args(args));
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "Fixture",
+    ]);
+}
 
 #[test]
 fn rejects_reference_search_before_indexing() {
@@ -19,27 +41,7 @@ fn rejects_reference_search_before_indexing() {
 fn indexes_only_definitions_and_reuses_previous_revisions() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let run = |cmd: &mut Command| {
-        let out = cmd.current_dir(root).output().unwrap();
-        let log = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.success(), "{cmd:?}: {log}");
-        (String::from_utf8(out.stdout).unwrap(), log)
-    };
-    let git = |args: &[&str]| run(Command::new("git").args(args));
-    let commit = || {
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "--no-gpg-sign",
-            "-qm",
-            "Fixture",
-        ]);
-    };
-    git(&["init", "-q"]);
+    run(root, Command::new("git").args(["init", "-q"]));
     fs::write(
         root.join("space name.py"),
         "def example():\n    pass\nexample()\n",
@@ -57,9 +59,9 @@ fn indexes_only_definitions_and_reuses_previous_revisions() {
         )
         .unwrap();
     }
-    commit();
+    commit(root);
     fs::write(root.join("space name.py"), "def replacement(): pass\n").unwrap();
-    commit();
+    commit(root);
     for compressed in [false, true] {
         let query = |args: &[&str]| {
             let mut cmd = Command::new(BIN);
@@ -67,7 +69,7 @@ fn indexes_only_definitions_and_reuses_previous_revisions() {
             if compressed {
                 cmd.arg("--zstd");
             }
-            run(cmd.args(args))
+            run(root, cmd.args(args))
         };
         let (hits, log) = query(&["def", "example", "--rev", "HEAD~1"]);
         assert_eq!(hits, "space name.py:1\n");
@@ -92,8 +94,52 @@ fn indexes_only_definitions_and_reuses_previous_revisions() {
         0
     );
     assert!(
-        run(Command::new(BIN).args(["def", "replacement"]))
+        run(root, Command::new(BIN).args(["def", "replacement"]))
             .0
             .is_empty()
     );
+}
+
+#[test]
+#[ignore = "requires Universal Ctags"]
+fn hybrid_reuses_calls_across_changes_to_definitions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    run(root, Command::new("git").args(["init", "-q"]));
+    fs::write(
+        root.join("client.c"),
+        "int caller(void){ return target(); }\n// target()\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("script.py"),
+        "def example():\n    pass\nexample()\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        fs::write(root.join(format!("padding{i}.c")), "").unwrap();
+    }
+    commit(root);
+    fs::write(root.join("lib.c"), "int target(void){return 1;}\n").unwrap();
+    commit(root);
+    for compressed in [false, true] {
+        let query = |mode: &str, args: &[&str]| {
+            let mut cmd = Command::new(BIN);
+            cmd.args(["--parser", mode]);
+            if compressed {
+                cmd.arg("--zstd");
+            }
+            run(root, cmd.args(args))
+        };
+        let hybrid = |args: &[&str]| query("ctags-hybrid", args);
+        assert_eq!(query("ctags", &["def", "target"]).0, "lib.c:1\n");
+        let old = ["ref", "target", "--rev", "HEAD~1"];
+        assert!(hybrid(&old).0.is_empty());
+        let (hits, log) = hybrid(&["ref", "target"]);
+        assert_eq!(hits, "client.c:1\n");
+        assert!(log.contains("parsed=1 kind=delta"), "{log}");
+        assert_eq!(hybrid(&["def", "target"]).0, "lib.c:1\n");
+        assert_eq!(hybrid(&["ref", "example"]).0, "script.py:3\n");
+        assert!(hybrid(&old).1.contains("cached=true parsed=0"));
+    }
 }

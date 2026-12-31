@@ -27,6 +27,14 @@ pub enum Mode {
     TreeSitter,
     /// Universal Ctags (definitions only)
     Ctags,
+    /// Universal Ctags definitions and lexical reference candidates
+    CtagsHybrid,
+}
+
+impl Mode {
+    fn uses_ctags(self) -> bool {
+        matches!(self, Self::Ctags | Self::CtagsHybrid)
+    }
 }
 
 fn tool(name: &str, mode: Mode) -> Command {
@@ -61,11 +69,14 @@ pub struct Config {
 }
 
 pub fn config(mode: Mode) -> Result<Config> {
-    let (key, extensions) = if mode == Mode::Ctags {
+    let (mut key, extensions) = if mode.uses_ctags() {
         crate::ctags::config()?
     } else {
         (config_key(mode)?, Default::default())
     };
+    if mode == Mode::CtagsHybrid {
+        key.push_str("\nlexical-references-v1\n");
+    }
     Ok(Config {
         mode,
         key,
@@ -281,7 +292,7 @@ const PLUGIN_LANGUAGES: &[(&str, &str)] = &[
 
 impl Config {
     pub fn supports(&self, ext: &str) -> bool {
-        if self.mode == Mode::Ctags {
+        if self.mode.uses_ctags() {
             return self.extensions.contains(ext);
         }
         if self.mode == Mode::TreeSitter {
@@ -388,7 +399,7 @@ pub fn parse(
     }
     let mut insert = db.prepare("INSERT INTO ranged_tags VALUES(?,?,?,?,?)")?;
     let sizing = Instant::now();
-    let batches = if mode == Mode::TreeSitter && blobs.len() > 1 {
+    let batches = if matches!(mode, Mode::TreeSitter | Mode::CtagsHybrid) && blobs.len() > 1 {
         split_batches(blobs, &blob_sizes(blobs)?)
     } else {
         blobs.chunks(MAX_BLOBS).collect()
@@ -489,7 +500,7 @@ fn parse_batch(
         .map(|b| format!("{}.{}", b.id, b.ext))
         .collect();
     let mut probes = Vec::new();
-    if mode != Mode::Ctags {
+    if !mode.uses_ctags() {
         // global -f requires registered source paths. Build GPATH with empty
         // placeholders so gtags never builds a second full symbol index.
         probes = PLUGIN_LANGUAGES
@@ -514,8 +525,16 @@ fn parse_batch(
     })?;
     let git_time = fetch.elapsed();
     let parsing = Instant::now();
-    if mode == Mode::Ctags {
-        let tags = crate::ctags::definitions(dir.path(), &filenames, blobs)?;
+    if mode.uses_ctags() {
+        let mut tags = crate::ctags::definitions(dir.path(), &filenames, blobs)?;
+        if mode == Mode::CtagsHybrid {
+            for (blob, name) in blobs.iter().zip(&filenames) {
+                if let Some(language) = crate::lexer::Language::from_ext(&blob.ext) {
+                    let source = std::fs::read(dir.path().join(name))?;
+                    language.references(&source, blob.id, &mut tags)?;
+                }
+            }
+        }
         return Ok((tags, git_time, setup + parsing.elapsed()));
     }
     let mut tags = Tags::new();

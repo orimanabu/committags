@@ -23,6 +23,7 @@ committags def schedule --rev v6.12
 |---|---|---|
 | 省略または `--parser tree-sitter` | C/C++、Go、Rust、JS、TS、JSX、TSX | なし |
 | `--parser ctags` | Universal Ctags の対応拡張子（定義のみ） | Universal Ctags |
+| `--parser ctags-hybrid` | Universal Ctags の定義と一部言語の参照候補 | Universal Ctags |
 | `--parser global` | C/C++ | GNU Global |
 | `--parser global-pygments` | C/C++、Go、Rust、JS、TS | GNU Global、Pygments プラグイン、Python、Pygments、Universal Ctags |
 
@@ -71,6 +72,20 @@ committags --parser ctags --zstd def schedule
 - `index` と `def` で定義のみを保存します。`ref` は未対応のためエラーで終了します。関数に加え、同名の構造体フィールドなども定義に含まれます。
 - `ctags --options=NONE --list-map-extensions` の拡張子を対象にします。Git blob は ID と末尾の拡張子を使った一時ファイルに展開するため、Makefile など拡張子のないファイルや元のファイル名に依存する言語判定には対応しません。
 - 個人の ctags 設定は読み込みません。バージョンと拡張子マップをキャッシュキーに含めます。通常版と `--zstd` 版の結合テストは `cargo test --locked --test ctags -- --include-ignored` で実行できます。
+
+## Universal Ctags と字句解析による参照検索（実験版）
+
+```sh
+committags --parser ctags-hybrid index
+committags --parser ctags-hybrid def schedule
+committags --parser ctags-hybrid ref schedule --rev HEAD~1
+committags --parser ctags-hybrid --zstd ref schedule
+```
+
+定義は `ctags` と同じ方法で抽出します。Universal Ctags が拡張子を認識するファイルのうち C/C++、Rust、Go、JavaScript/TypeScript、Python では、同じ一時ファイルを字句解析して参照候補も保存します。その他の言語は定義のみです。GNU Global と Pygments は不要です。既存の `ctags` とは独立した索引を作ります。
+
+- コメント、文字列、よく使われる予約語を読み飛ばし、ASCII の識別子を抽出します。同じ名前・行の出現から定義の件数を引き、同じ行の再帰呼び出しなどを残します。NUL を含むファイルは参照抽出を省きます。
+- 検索対象のコミット内に同名の定義がある場合に参照候補を表示します。スコープや型は解決しません。同名のローカル変数、宣言やマクロ引数も候補になり得ます。テンプレート文字列の埋め込み式、正規表現、複雑なリテラル、非 ASCII 識別子などでは取りこぼしや誤検出があります。
 
 ## GNU Global による多言語検索（global-pygments）
 

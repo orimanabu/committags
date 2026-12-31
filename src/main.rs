@@ -1,6 +1,7 @@
 mod blocks;
 mod cache;
 mod ctags;
+mod lexer;
 mod lines;
 mod parser;
 mod snapshot;
@@ -182,7 +183,10 @@ fn main() -> Result<()> {
     let workers = |limit| cli.jobs.map(usize::from).unwrap_or(available.min(limit));
     let jobs = workers(4);
     let parse_jobs = match cli.parser {
-        parser::Mode::Global | parser::Mode::GlobalPygments | parser::Mode::Ctags => jobs,
+        parser::Mode::Global
+        | parser::Mode::GlobalPygments
+        | parser::Mode::Ctags
+        | parser::Mode::CtagsHybrid => jobs,
         parser::Mode::TreeSitter => workers(6),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
