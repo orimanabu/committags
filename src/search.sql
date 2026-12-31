@@ -20,5 +20,6 @@ hits AS MATERIALIZED (
       ))
 )
 SELECT path, line FROM hits
-WHERE def = ?3 AND (?3 OR EXISTS (SELECT 1 FROM hits WHERE def = 1))
+-- Imported calls can have a different file-relative definition key verified by the caller.
+WHERE def = ?3 AND (?3 OR ?4 OR EXISTS (SELECT 1 FROM hits WHERE def = 1))
 ORDER BY path, line

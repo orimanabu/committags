@@ -229,29 +229,49 @@ struct Search<'a> {
 
 type Hits = Vec<(String, Vec<u32>)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Normal,
+    FileDefinition,
+    // The module graph has already verified a definition in the caller's crate.
+    ImportedCall,
+}
+
 impl Search<'_> {
     fn run(&self, symbol: &str, def: bool) -> Result<Hits> {
         self.db
             .execute_batch("CREATE TEMP TABLE matches(blob INTEGER,line BLOB,def INTEGER)")?;
         if !self.tree_sitter {
-            return self.lookup(symbol, def, false);
+            return self.lookup(symbol, def, Lookup::Normal);
         }
         if symbol.contains([syntax::FILE_ITEM, syntax::SUFFIX]) {
             return Ok(Vec::new());
         }
-        let rooted = def && symbol.starts_with("crate::");
+        let rooted = symbol.starts_with("crate::");
         let mut hits = if rooted {
             Vec::new()
         } else {
-            self.lookup(symbol, def, false)?
+            self.lookup(symbol, def, Lookup::Normal)?
         };
-        if def && symbol.contains("::") {
+        if symbol.contains("::") {
             let key = symbol.strip_prefix("crate::").unwrap_or(symbol);
-            for (relative, paths) in modules::candidates(self.db, self.id, key, rooted)? {
+            let (definitions, callers) = modules::resolve(
+                self.db,
+                self.id,
+                key,
+                rooted,
+                |relative| self.lookup(relative, true, Lookup::FileDefinition),
+                !def,
+            )?;
+            if def {
+                hits.extend(definitions);
+            } else if !callers.is_empty() && key.contains("::") {
+                // The definition was verified under a file-relative key. Look up
+                // the full imported call path only in files of those targets.
                 hits.extend(
-                    self.lookup(relative, true, true)?
+                    self.lookup(key, false, Lookup::ImportedCall)?
                         .into_iter()
-                        .filter(|(file, _)| paths.contains(Path::new(file))),
+                        .filter(|(file, _)| callers.contains(Path::new(file))),
                 );
             }
         }
@@ -285,14 +305,14 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn lookup(&self, name: &str, def: bool, exact_file: bool) -> Result<Hits> {
+    fn lookup(&self, name: &str, def: bool, mode: Lookup) -> Result<Hits> {
         self.db.execute("DELETE FROM matches", [])?;
         let mut key = name.to_owned();
         if self.tree_sitter {
             match name.matches("::").count() {
                 0 => {
                     let file_item = format!("{}{name}", syntax::FILE_ITEM);
-                    if exact_file {
+                    if mode == Lookup::FileDefinition {
                         key = file_item;
                     } else {
                         self.extra(&file_item, true)?;
@@ -302,7 +322,7 @@ impl Search<'_> {
                     if !self.compressed {
                         key = syntax::reverse_path(name);
                     }
-                    if n == 1 && !exact_file {
+                    if n == 1 && mode == Lookup::Normal {
                         if self.compressed {
                             self.extra(&format!("{}{name}", syntax::SUFFIX), def)?;
                         } else {
@@ -320,7 +340,7 @@ impl Search<'_> {
             blocks::lookup(self.db, &key, def, self.jobs)?;
         }
         let mut stmt = self.db.prepare_cached(include_str!("search.sql"))?;
-        let mut rows = stmt.query(params![self.id, key, def])?;
+        let mut rows = stmt.query(params![self.id, key, def, mode == Lookup::ImportedCall])?;
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
             hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));

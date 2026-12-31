@@ -662,3 +662,67 @@ mod platform;
         );
     }
 }
+
+#[test]
+fn rust_imports_resolve_calls_within_the_selected_crate_and_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root.join("other")).unwrap();
+    git(root, &["init", "-q"]);
+    let lib = "mod left; mod right; mod caller;\n";
+    fs::write(root.join("lib.rs"), lib).unwrap();
+    let module = "pub struct Job;\nimpl Job { pub fn run() {} }\npub fn start() {}\n";
+    for file in ["left.rs", "right.rs"] {
+        fs::write(root.join(file), module).unwrap();
+    }
+    let caller = r#"use crate::left::Job;
+use crate::right::Job as Other;
+use crate::left::{Job as Alias, start};
+fn f() {
+    Job::run();
+    Other::run();
+    Alias::run();
+    start();
+    let start = || {};
+    start();
+}
+"#;
+    fs::write(root.join("caller.rs"), caller).unwrap();
+    // The same caller blob belongs to another crate without a left module.
+    fs::write(root.join("other/lib.rs"), "mod caller; mod right;\n").unwrap();
+    fs::write(root.join("other/caller.rs"), caller).unwrap();
+    fs::write(root.join("other/right.rs"), module).unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |key: &str| cli(root, z, &["ref", key]).0;
+        for prefix in ["", "crate::"] {
+            assert_eq!(
+                query(&format!("{prefix}left::Job::run")),
+                "caller.rs:5\ncaller.rs:7\n"
+            );
+            assert_eq!(
+                query(&format!("{prefix}right::Job::run")),
+                "caller.rs:6\nother/caller.rs:6\n"
+            );
+            assert_eq!(query(&format!("{prefix}left::start")), "caller.rs:8\n");
+        }
+        assert_eq!(
+            query("Job::run"),
+            "caller.rs:5\ncaller.rs:6\ncaller.rs:7\nother/caller.rs:5\nother/caller.rs:6\nother/caller.rs:7\n"
+        );
+    }
+    fs::write(root.join("lib.rs"), "mod right; mod caller;\n").unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert!(cli(root, z, &["ref", "left::Job::run"]).0.is_empty());
+        assert_eq!(
+            cli(
+                root,
+                z,
+                &["--rev", "HEAD~1", "ref", "crate::left::Job::run"]
+            )
+            .0,
+            "caller.rs:5\ncaller.rs:7\n"
+        );
+    }
+}

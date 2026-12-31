@@ -206,59 +206,109 @@ impl Graph {
         Ok(graph)
     }
 
-    fn candidates<'a>(&self, key: &'a str, rooted: bool) -> HashMap<&'a str, HashSet<PathBuf>> {
-        let mut result = HashMap::<_, HashSet<_>>::new();
-        let mut todo: Vec<_> = self.roots.iter().map(|p| (p.clone(), key, true)).collect();
-        let mut seen = HashSet::new();
-        while let Some((file, rest, root)) = todo.pop() {
-            let Some(&blob) = self.files.get(&file) else {
-                continue;
-            };
-            if !seen.insert((file.clone(), rest)) {
-                continue;
-            }
-            if !root || rooted {
-                result.entry(rest).or_default().insert(file.clone());
-            }
-            let Some(edges) = self.links.get(&blob) else {
-                continue;
-            };
-            let parent = file.parent().unwrap();
-            let folder = if root || file.ends_with("mod.rs") {
-                parent.to_owned()
+    fn children(&self, file: &Path, root: bool, mut visit: impl FnMut(&str, PathBuf)) {
+        let Some(edges) = self.files.get(file).and_then(|id| self.links.get(id)) else {
+            return;
+        };
+        let parent = file.parent().unwrap();
+        let folder = if root || file.ends_with("mod.rs") {
+            parent.to_owned()
+        } else {
+            file.with_extension("")
+        };
+        for (name, attr) in edges {
+            let (inline, leaf) = name.rsplit_once("::").unwrap_or(("", name));
+            let base = folder.join(inline.replace("::", "/"));
+            if attr.is_empty() {
+                for child in [
+                    base.join(format!("{leaf}.rs")),
+                    base.join(leaf).join("mod.rs"),
+                ] {
+                    visit(name, child);
+                }
             } else {
-                file.with_extension("")
-            };
-            for (name, attr) in edges {
-                let Some(next) = rest.strip_prefix(name).and_then(|s| s.strip_prefix("::")) else {
-                    continue;
-                };
-                let (inline, leaf) = name.rsplit_once("::").unwrap_or(("", name));
-                let base = folder.join(inline.replace("::", "/"));
-                if attr.is_empty() {
-                    for child in [
-                        base.join(format!("{leaf}.rs")),
-                        base.join(leaf).join("mod.rs"),
-                    ] {
-                        todo.push((child, next, false));
-                    }
-                } else {
-                    let dir = if inline.is_empty() { parent } else { &base };
-                    if let Some(child) = normalize(&dir.join(attr)) {
-                        todo.push((child, next, false));
-                    }
+                let dir = if inline.is_empty() { parent } else { &base };
+                if let Some(child) = normalize(&dir.join(attr)) {
+                    visit(name, child);
                 }
             }
         }
+    }
+
+    // Keep the originating target even when identical files appear in several crates.
+    fn candidates<'a>(
+        &self,
+        key: &'a str,
+        rooted: bool,
+    ) -> HashMap<&'a str, HashMap<PathBuf, HashSet<&Path>>> {
+        let mut result = HashMap::<_, HashMap<_, HashSet<_>>>::new();
+        let mut todo: Vec<_> = self
+            .roots
+            .iter()
+            .map(|p| (p.clone(), key, p.as_path()))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some((file, rest, origin)) = todo.pop() {
+            if !self.files.contains_key(&file) || !seen.insert((file.clone(), rest, origin)) {
+                continue;
+            }
+            let root = rest == key;
+            if !root || rooted {
+                result
+                    .entry(rest)
+                    .or_default()
+                    .entry(file.clone())
+                    .or_default()
+                    .insert(origin);
+            }
+            self.children(&file, root, |name, child| {
+                if let Some(next) = rest.strip_prefix(name).and_then(|s| s.strip_prefix("::")) {
+                    todo.push((child, next, origin));
+                }
+            });
+        }
         result
+    }
+
+    fn reachable(&self, roots: HashSet<&Path>) -> HashSet<PathBuf> {
+        let mut files = HashSet::new();
+        let mut todo: Vec<_> = roots
+            .into_iter()
+            .map(|root| (root.to_owned(), true))
+            .collect();
+        while let Some((file, root)) = todo.pop() {
+            if !self.files.contains_key(&file) || (!files.insert(file.clone()) && !root) {
+                continue;
+            }
+            self.children(&file, root, |_, child| todo.push((child, false)));
+        }
+        files
     }
 }
 
-pub fn candidates<'a>(
+pub fn resolve(
     db: &Connection,
     id: i64,
-    key: &'a str,
+    key: &str,
     rooted: bool,
-) -> Result<HashMap<&'a str, HashSet<PathBuf>>> {
-    Ok(Graph::load(db, id)?.candidates(key, rooted))
+    mut definitions: impl FnMut(&str) -> Result<crate::Hits>,
+    references: bool,
+) -> Result<(crate::Hits, HashSet<PathBuf>)> {
+    let graph = Graph::load(db, id)?;
+    let mut hits = Vec::new();
+    let mut roots = HashSet::new();
+    for (relative, paths) in graph.candidates(key, rooted) {
+        for (file, lines) in definitions(relative)? {
+            if let Some(origins) = paths.get(Path::new(&file)) {
+                roots.extend(origins.iter().copied());
+                hits.push((file, lines));
+            }
+        }
+    }
+    let callers = if references {
+        graph.reachable(roots)
+    } else {
+        HashSet::new()
+    };
+    Ok((hits, callers))
 }

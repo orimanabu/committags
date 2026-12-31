@@ -71,7 +71,15 @@ Tree-sitter は固有メソッドやインラインモジュールの関数を�
 
 定義をモジュールで限定するには `def 'crate::foo::Job::run'` を使います。対象リビジョンの各クレートルートから `mod foo;` をたどり、`foo.rs`、`foo/mod.rs`、明示的な `#[path = "..."]` を解決します。`Cargo.toml` はターゲットの検出用に索引化します。Cargo の実行は不要です。`crate::` を省略すると従来のファイル内の修飾名にも一致します。複数のクレートや cfg 分岐で同じ名前があれば全候補を返します。
 
-モジュールをたどる処理は `def` のみです。参照検索ではファイル間の import 解決や trait の選択は行いません。型名が重複すると候補が混ざり、型が不明な呼び出しや関数値は漏れます。広く探す場合は `committags ref run` のように単純名で検索してください。[実測と制約](docs/tree-sitter-scopes.md)
+`ref` は明示的な `use crate::…` を経由した呼び出しにも対応します。例えば次の 3 通りのうちいずれかを使っている場合、`committags ref 'crate::left::Job::run'` で呼び出し行を検索できます。
+
+| インポート | 呼び出し |
+|---|---|
+| `use crate::left::Job;` | `Job::run()` |
+| `use crate::left::Job as A;` | `A::run()` |
+| `use crate::left::{Job, start};` | `Job::run()` |
+
+`crate::` を付けると、対象の定義があるクレートから到達できるファイルに絞ります。グループ内の自由関数も `committags ref 'crate::left::start'` で検索できます。対象は呼び出し行です。ワイルドカード、再エクスポートの追跡、依存クレートの解決、trait の選択には対応していません。型名が重複すると候補が混ざり、型が不明な呼び出しや関数値は漏れます。広く探す場合は `committags ref run` のように単純名で検索してください。[実測と制約](docs/tree-sitter-scopes.md)
 
 ## Universal Ctags による定義検索（実験版）
 
