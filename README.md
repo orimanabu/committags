@@ -1,10 +1,10 @@
 # committags
 
-Git にコミットされた C/C++ の定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。未コミットの編集は検索対象に含まれません。
+Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。未コミットの編集は検索対象に含まれません。
 
 ## 使い方
 
-Rust（edition 2024 対応）、Git、GNU Global の `gtags` と `global` が必要です。SQLite はビルド時に組み込まれます。
+ビルドには Rust（edition 2024 対応）と C コンパイラ、実行には Git が必要です。SQLite と Tree-sitter はビルド時に組み込まれます。既定の C/C++ 検索には GNU Global の `gtags` と `global` も必要です。
 
 このディレクトリで `cargo install --path . --locked` を実行し、検索対象の Git リポジトリ内で使用します。
 
@@ -17,11 +17,40 @@ committags def schedule --rev v6.12
 
 索引は初回検索時にも作成されます。標準出力にリポジトリルートからの相対パスと行番号を `path:line` 形式で、標準エラーに tree ID、索引の再利用有無、解析した blob 数を表示します。該当なしの場合は標準出力が空になります。
 
+## Tree-sitter による多言語検索（案 A）
+
+`--parser tree-sitter` を指定すると GNU Global、Universal Ctags、Python を使わずに解析・検索できます。インデックス作成と検索で同じオプションを指定してください。
+
+```sh
+committags --parser tree-sitter index
+committags --parser tree-sitter def parse_batch
+committags --parser tree-sitter ref parse_batch --rev HEAD~1
+committags --parser tree-sitter --zstd def parse_batch
+```
+
+| 文法 | 拡張子 |
+|---|---|
+| C | .c、.h |
+| C++ | .cpp、.cc、.cxx、.c++、.hpp、.hh、.hxx、.C、.H |
+| Go | .go |
+| Rust | .rs |
+| JavaScript / JSX | .js、.jsx、.mjs、.cjs |
+| TypeScript | .ts、.mts、.cts |
+| TSX | .tsx |
+
+Git blob をメモリ上で直接解析します。ワーカーごとにパーサーとコンパイル済みクエリを再利用します。C/C++ は [独自クエリ](queries/) と宣言の構造を使って定義と参照を分類します。他言語は文法付属のタグクエリを基に、Rust の修飾付き呼び出しや定数、JSX/TSX のコンポーネント参照なども抽出します。
+
+- 同じ SQLite DB 内でパーサーごとに索引を分けます。Tree-sitter 関連のロック済みパッケージ情報と追加クエリの内容を解析設定に含めます。省略時の `--parser global` は従来の索引を再利用します。`--zstd` の DB は通常版と別です。
+- C/C++ では関数本体を持つ定義とプロトタイプを区別し、関数ポインタ、値として渡す識別子、列挙定数、複数行のマクロ本体も検索します。マクロ本体では ASCII の識別子を対象に、仮引数、通常の文字列、文字定数、コメントを除外します。マクロの展開や条件付きコンパイルの評価は行いません。
+- 引数や局所変数と同じ名前の参照は C/C++ の構文上の範囲で抑制します。型・言語をまたぐ同名シンボルの厳密な区別はできません。Rust の定数参照は大文字の名前を引数や式で使う場合などに対応します。検索例と計測値は [案 A の改善結果](docs/parser-comparison.md#案-a-の改善結果) を参照してください。
+- 旧版の Tree-sitter 索引は解析設定が異なるため、更新後の初回検索時に再構築します。古い索引は GC まで保持されます。
+- 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
+
 ## 現在の実装
 
 - SQLite DB を Git common directory の `committags/metadata.sqlite3` に保存し、worktree 間で共有します。
 - 同一 tree と解析設定の索引を再利用します。異なる tree 間でもblob ID・拡張子・解析設定が一致するタグを共有します。
-- 未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
+- 既定モードでは未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
 - UTF-8 のパスとタグを想定しています。容量管理と GC は未実装です。
 
 ## 完全索引と差分索引
@@ -36,7 +65,11 @@ Phase 1 の既存索引は完全索引として利用できます。旧バージ
 
 ## 並列解析とキャッシュ管理
 
-未解析の blob は最大 128 個ずつに分け、既定で利用可能な CPU 数と 4 の小さい方まで並列に解析します。`-j 1` で直列にできます。ワーカー数を増やすとメモリと一時領域の使用量も増えます。
+未解析の blob は最大 128 個ずつに分けます。Tree-sitter では合計が 8 MiB を超える手前でも分割し、単体で 8 MiB を超える blob は単独で解析します。各ワーカーは複数のバッチで同じ `git cat-file --batch` を使い、同じバッチ内の次の blob を 1 件先読みします。
+
+Tree-sitter の C/C++ 解析では、64 KiB 以上のソースで単純な数値マクロ定義だけが並ぶ場合、構文木の生成を省略します。ファイル全体を確認し、対応できない条件分岐、行継続、複雑なマクロなどがあれば通常の構文解析に戻ります。
+
+既定の並列度は利用可能な CPU 数を基準に、Tree-sitter の解析は最大 6、GNU Global の解析と圧縮ブロックの展開は最大 4 です。`-j 1` で直列にできます。ワーカー数を増やすとメモリと一時領域の使用量も増えます。
 
 ```sh
 committags index -j 4
