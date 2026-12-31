@@ -93,10 +93,17 @@ fn indexes_only_definitions_and_reuses_previous_revisions() {
             .unwrap(),
         0
     );
-    assert!(
-        run(root, Command::new(BIN).args(["def", "replacement"]))
-            .0
-            .is_empty()
+    // Both parsers support Python, but the default parser must build its own index.
+    let (hits, log) = run(root, Command::new(BIN).args(["def", "replacement"]));
+    assert_eq!(hits, "space name.py:1\n");
+    assert!(log.contains("parsed=132"), "{log}");
+    assert_eq!(
+        run(
+            root,
+            Command::new(BIN).args(["ref", "example", "--rev", "HEAD~1"])
+        )
+        .0,
+        "space name.py:3\n"
     );
 }
 

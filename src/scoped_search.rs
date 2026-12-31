@@ -1,4 +1,4 @@
-//! Resolve relative TypeScript imports at the paths in a single Git snapshot.
+//! Resolve TypeScript and Python imports at the paths in a single Git snapshot.
 use crate::{Hits, lines};
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -10,6 +10,29 @@ use std::{
 fn resolves(caller: &Path, source: &str, mut contains: impl FnMut(&Path) -> bool) -> bool {
     if source.is_empty() {
         return contains(caller);
+    }
+    if matches!(
+        caller.extension().and_then(|e| e.to_str()),
+        Some("py" | "pyi")
+    ) {
+        let module = source.trim_start_matches('.');
+        let dots = source.len() - module.len();
+        let mut path = PathBuf::new();
+        if dots > 0 {
+            path = caller.parent().unwrap_or(Path::new("")).to_owned();
+            for _ in 1..dots {
+                if !path.pop() {
+                    return false;
+                }
+            }
+        }
+        if !module.is_empty() {
+            path.extend(module.split('.'));
+        }
+        return ["py", "pyi"].iter().any(|ext| {
+            (!module.is_empty() && contains(&path.with_extension(ext)))
+                || contains(&path.join(format!("__init__.{ext}")))
+        });
     }
     if !(source.starts_with("./") || source.starts_with("../")) {
         return false;
@@ -45,7 +68,7 @@ fn resolves(caller: &Path, source: &str, mut contains: impl FnMut(&Path) -> bool
 
 pub fn file_symbol(symbol: &str) -> Option<(&str, &str)> {
     symbol.split_once('#').filter(|(path, _)| {
-        [".ts", ".tsx", ".mts", ".cts"]
+        [".ts", ".tsx", ".mts", ".cts", ".py", ".pyi"]
             .iter()
             .any(|ext| path.ends_with(ext))
     })
@@ -152,6 +175,10 @@ impl Resolver<'_> {
         }
         let mut explicit = HashSet::new();
         for edge in self.edges(name, false)? {
+            // An unrestricted lookup already includes every file with this name.
+            if file.is_none() && from.is_none() && edge.target == name {
+                continue;
+            }
             if !matches(&edge.file) || (edge.inherits && !self.inherited()) {
                 continue;
             }

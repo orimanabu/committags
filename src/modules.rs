@@ -6,14 +6,14 @@ use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 pub enum Link {
-    TypeScriptEdge {
+    ScopeEdge {
         blob: i64,
         name: String,
         target: String,
         source: String,
         inherits: bool,
     },
-    TypeScript {
+    ScopeSite {
         blob: i64,
         symbol: String,
         def: bool,
@@ -35,7 +35,7 @@ pub enum Link {
 impl Link {
     pub fn store(self, db: &Connection) -> Result<()> {
         match self {
-            Link::TypeScriptEdge {
+            Link::ScopeEdge {
                 blob,
                 name,
                 target,
@@ -44,7 +44,7 @@ impl Link {
             } => db
                 .prepare_cached("INSERT OR IGNORE INTO ts_edges VALUES(?,?,?,?,?)")?
                 .execute(params![target, name, blob, source, inherits])?,
-            Link::TypeScript {
+            Link::ScopeSite {
                 blob,
                 symbol,
                 def,

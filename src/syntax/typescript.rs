@@ -78,7 +78,7 @@ impl Extractor {
                 || target.source.starts_with("./")
                 || target.source.starts_with("../")
             {
-                links.push(Link::TypeScriptEdge {
+                links.push(Link::ScopeEdge {
                     blob,
                     name,
                     target: target.name.into(),
@@ -88,7 +88,7 @@ impl Extractor {
             }
         }
         for ((symbol, def, source), lines) in visitor.sites {
-            links.push(Link::TypeScript {
+            links.push(Link::ScopeSite {
                 blob,
                 symbol,
                 def,

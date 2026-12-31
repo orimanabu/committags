@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS go_names (
 );
 CREATE INDEX IF NOT EXISTS go_modules ON go_names(blob) WHERE module=1;
 
--- A relative module specifier belongs to the caller blob, not its checkout path.
+-- The ts_ tables are shared by TypeScript and Python for database compatibility.
+-- Module metadata belongs to the caller blob, not its checkout path.
 CREATE TABLE IF NOT EXISTS ts_scopes (
     symbol TEXT, def INTEGER, blob INTEGER, source TEXT, line INTEGER,
     PRIMARY KEY(symbol,def,blob,source)

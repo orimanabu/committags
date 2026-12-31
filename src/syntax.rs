@@ -1,5 +1,6 @@
 mod c_family;
 pub(crate) mod go;
+mod python;
 mod rust;
 pub(crate) mod rust_scopes;
 mod typescript;
@@ -20,6 +21,7 @@ pub enum Language {
     Javascript,
     Typescript,
     Tsx,
+    Python,
 }
 
 const C: &str = include_str!("../queries/c.scm");
@@ -32,6 +34,7 @@ enum Extractor {
     Rust(rust::Extractor),
     Go(go::Extractor),
     TypeScript(typescript::Extractor),
+    Python(python::Extractor),
     Tags(TagsConfiguration),
 }
 
@@ -44,6 +47,7 @@ impl Language {
             "rs" => Self::Rust,
             "js" | "jsx" | "mjs" | "cjs" => Self::Javascript,
             "ts" | "mts" | "cts" => Self::Typescript,
+            "py" | "pyi" => Self::Python,
             "tsx" => Self::Tsx,
             _ => return None,
         })
@@ -57,6 +61,7 @@ impl Language {
                     self == Self::Cpp,
                 )?));
             }
+            Self::Python => return Ok(Extractor::Python(python::Extractor::new()?)),
             Self::Go => return Ok(Extractor::Go(go::Extractor::new()?)),
             Self::Rust => return Ok(Extractor::Rust(rust::Extractor::new()?)),
             Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
@@ -74,7 +79,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v9\n");
+    let mut key = String::from("tree-sitter-v12\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -143,6 +148,9 @@ impl Worker {
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
         };
         let config = match extractor {
+            Extractor::Python(parser) => {
+                return parser.collect(&self.source, blob.id, tags, &mut self.links);
+            }
             Extractor::TypeScript(parser) => {
                 return parser.collect(&self.source, blob.id, tags, &mut self.links);
             }

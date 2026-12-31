@@ -1129,3 +1129,332 @@ function shadow(build: unknown) { build().run(); }
         }
     }
 }
+
+#[test]
+fn python_modules_inheritance_and_shadowing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("pkg/core.py"),
+        r#"class Engine:
+    @classmethod
+    def generate(cls): pass
+    def run(self): self.generate()
+
+async def launch():
+    helper()
+def helper(): pass
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/__init__.py"),
+        "if TYPE_CHECKING:\n    from .core import Engine as LLM\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("client.py"),
+        r#"from pkg import LLM as Model
+from pkg import core
+import pkg.core as api
+from pkg.core import helper as begin
+
+class Child(Model):
+    def run(self): self.generate()
+class Override(Child):
+    def generate(self): super().generate()
+    def test(self): self.generate()
+
+class Worker:
+    def __init__(self): self.llm = Model()
+    async def run(self): self.llm.generate()
+
+def test(m: Model):
+    m.generate()
+    core.Engine().generate()
+    api.Engine.generate()
+    llm = Model()
+    llm.generate()
+    llm = unknown()
+    llm.generate()
+    begin()
+    # llm.generate()
+    text = "llm.generate()"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("other.pyi"),
+        "class Engine:\n    def generate(self): ...\n",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |op: &str, s: &str| cli(root, z, &[op, s]).0;
+        assert_eq!(
+            query("def", "Engine.generate"),
+            "other.pyi:2\npkg/core.py:3\n"
+        );
+        assert_eq!(query("def", "Child.generate"), "pkg/core.py:3\n");
+        assert_eq!(
+            query("def", "pkg/__init__.py#LLM.generate"),
+            "pkg/core.py:3\n"
+        );
+        assert_eq!(
+            query("ref", "pkg/core.py#Engine.generate"),
+            "client.py:7\nclient.py:9\nclient.py:14\nclient.py:17\nclient.py:18\nclient.py:19\nclient.py:21\npkg/core.py:4\n"
+        );
+        assert_eq!(query("ref", "Override.generate"), "client.py:10\n");
+        assert_eq!(
+            query("ref", "pkg/core.py#helper"),
+            "client.py:24\npkg/core.py:7\n"
+        );
+        assert_eq!(query("def", "launch"), "pkg/core.py:6\n");
+        let simple = query("ref", "generate");
+        assert!(simple.contains("client.py:23\n"));
+        assert!(!simple.contains("client.py:25\n") && !simple.contains("client.py:26\n"));
+    }
+}
+
+#[test]
+fn python_relative_imports_follow_renames_and_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    for dir in ["a", "b"] {
+        fs::create_dir_all(root.join(dir).join("sub")).unwrap();
+        fs::write(
+            root.join(dir).join("models.py"),
+            "class Model:\n    def save(self): pass\n",
+        )
+        .unwrap();
+    }
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("a/sub/client.py"),
+        "from .. import models\nclass Post(models.Model): pass\nPost().save()\n",
+    )
+    .unwrap();
+    for i in 0..16 {
+        fs::write(root.join(format!("extra{i}.py")), "# empty\n").unwrap();
+    }
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(
+            cli(root, z, &["ref", "a/models.py#Model.save"]).0,
+            "a/sub/client.py:3\n"
+        );
+    }
+    fs::rename(root.join("a/sub/client.py"), root.join("b/sub/client.py")).unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (hits, log) = cli(root, z, &["ref", "b/models.py#Model.save"]);
+        assert!(log.contains("parsed=0 kind=delta"), "{log}");
+        assert_eq!(hits, "b/sub/client.py:3\n");
+        assert!(
+            cli(root, z, &["ref", "a/models.py#Model.save"])
+                .0
+                .is_empty()
+        );
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(
+                root,
+                z,
+                &["ref", "a/models.py#Model.save", "--rev", "HEAD~1"]
+            )
+            .0,
+            "a/sub/client.py:3\n"
+        );
+    }
+}
+
+#[test]
+fn python_optional_forward_annotations_and_late_initializers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("engine.py"),
+        "class Engine:\n    def run(self): pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("use.py"),r#"import engine as m
+from engine import Engine as E
+import typing
+from typing import Optional, Union
+class Worker:
+    declared: "m.Engine"
+    def work(self):
+        self.llm.run()
+        self.declared.run()
+        self.local.run()
+    def __init__(self, model: Optional["E"]):
+        self.llm = model
+        self.local = E()
+def test(a: E | None, b: None | m.Engine, c: "E", d: typing.Optional[E], e: "E | None", f: Union[E, None], g: E | Worker):
+    a.run()
+    b.run()
+    c.run()
+    d.run()
+    e.run()
+    f.run()
+    g.run()
+    print("E.run()")
+"#).unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(
+            cli(root, z, &["ref", "engine.py#Engine.run"]).0,
+            "use.py:8\nuse.py:9\nuse.py:10\nuse.py:15\nuse.py:16\nuse.py:17\nuse.py:18\nuse.py:19\nuse.py:20\n"
+        );
+    }
+}
+
+#[test]
+fn python_rebindings_and_comprehension_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("scope.py"),
+        r#"class A:
+    def go(self): pass
+class B(Exception):
+    def go(self): pass
+def f(x: A, y: A, z: A, w: A):
+    x.go()
+    for x in [B()]:
+        x.go()
+    x.go()
+    with unknown() as y:
+        y.go()
+    y.go()
+    try: pass
+    except B as z:
+        z.go()
+    z.go()
+    [w.go() for w in [B()]]
+    w.go()
+    for key, w in items:
+        w.go()
+"#,
+    )
+    .unwrap();
+    commit(root);
+    assert_eq!(
+        cli(root, false, &["ref", "A.go"]).0,
+        "scope.py:6\nscope.py:18\n"
+    );
+    assert_eq!(
+        cli(root, false, &["ref", "B.go"]).0,
+        "scope.py:8\nscope.py:9\nscope.py:15\nscope.py:17\n"
+    );
+}
+
+#[test]
+fn python_container_annotations_distinguish_elements_and_containers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("data.py"),r#"from typing import Sequence, List, Iterable
+class Job:
+    def run(self): pass
+
+def f(xs: list[Job], ys: Sequence["Job"], zs: Iterable[Job], table: dict[str, Job], items: tuple[Job, ...]):
+    xs[0].run()
+    for x in xs: x.run()
+    ys[-1].run()
+    [z.run() for z in zs]
+    table["k"].run()
+    for v in table.values(): v.run()
+    items[0].run()
+    later: List[Job] = []
+    later[0].run()
+    xs.run()
+    xs[1:].run()
+    for key in table: key.run()
+    zs[0].run()
+
+class Factory:
+    model = Job
+    def process(self):
+        instance = self.model()
+        instance.run()
+"#).unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(
+            cli(root, z, &["ref", "Job.run"]).0,
+            "data.py:6\ndata.py:7\ndata.py:8\ndata.py:9\ndata.py:10\ndata.py:11\ndata.py:12\ndata.py:14\ndata.py:24\n"
+        );
+    }
+}
+
+#[test]
+fn python_return_types_self_and_await_follow_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("models.py"),
+        r#"from typing import Self
+class A:
+    def run(self): pass
+    def chain(self) -> Self: return self
+    def configure(self):
+        self.ready = True
+        return self
+    def ambiguous(self, flag):
+        if flag: return None
+        return self
+class B:
+    def run(self): pass
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("use.py"),
+        r#"from factory import make as build, fetch, Factory
+from models import A
+from typing import Awaitable
+async def test(f: Factory, pending: Awaitable[A]):
+    x = build()
+    x.run()
+    build().run()
+    (await fetch()).run()
+    value = await f.get()
+    value.run()
+    A().chain().run()
+    A().configure().run()
+    (await pending).run()
+    fetch().run()
+    f.get().run()
+    A().ambiguous(False).run()
+    (await build()).run()
+"#,
+    )
+    .unwrap();
+    for i in 0..16 {
+        fs::write(root.join(format!("extra{i}.py")), "# empty\n").unwrap();
+    }
+    for name in ["A", "B"] {
+        fs::write(root.join("factory.py"),format!("from models import {name} as Result\ndef make() -> Result: ...\nasync def fetch() -> 'Result': ...\nclass Factory:\n    async def get(self) -> Result: ...\n")).unwrap();
+        commit(root);
+        for z in [false, true] {
+            let calls = "use.py:6\nuse.py:7\nuse.py:8\nuse.py:10\n";
+            let local = "use.py:11\nuse.py:12\nuse.py:13\n";
+            let all = format!("{calls}{local}");
+            let (hits, log) = cli(root, z, &["ref", "models.py#A.run"]);
+            if name == "A" {
+                assert_eq!(hits, all);
+            } else {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert_eq!(hits, local);
+                assert_eq!(cli(root, z, &["ref", "B.run"]).0, calls);
+                assert_eq!(cli(root, z, &["ref", "A.run", "--rev", "HEAD~1"]).0, all);
+            }
+        }
+    }
+}
