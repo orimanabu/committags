@@ -417,6 +417,7 @@ pub fn parse(
     let mut parsing = Duration::ZERO;
     let mut count = 0;
     let mut directory = crate::blocks::Directory::default();
+    let mut dictionary = crate::deferred::dictionary::Writer::default();
 
     const RANGE: i64 = 1024;
     if opt.is_none() {
@@ -492,7 +493,7 @@ pub fn parse(
             parsing += p;
             let write = Instant::now();
             for link in links {
-                link.store(db)?;
+                dictionary.store(db, link)?;
             }
             count += rows;
             match data {
@@ -516,6 +517,7 @@ pub fn parse(
         Ok(())
     })?;
     let publish = Instant::now();
+    dictionary.flush(db)?;
     directory.publish(db)?;
     writes += publish.elapsed();
     if std::env::var_os("COMMITTAGS_PROFILE").is_some() {

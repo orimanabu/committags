@@ -108,3 +108,8 @@ CREATE TABLE IF NOT EXISTS java_bindings (
 CREATE TABLE IF NOT EXISTS rust_routes (
     snapshot INTEGER, root TEXT, data BLOB, PRIMARY KEY(snapshot,root)
 ) WITHOUT ROWID;
+
+-- Compact references reserve two non-delimiter bytes after a marker.
+CREATE TABLE IF NOT EXISTS scope_names (
+    id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 64516), name TEXT NOT NULL UNIQUE
+);

@@ -35,6 +35,7 @@ pub fn run(
         println!("dry_run={dry_run} remove_snapshots={removed}");
         if !dry_run {
             tx.execute_batch(include_str!("gc.sql"))?;
+            crate::deferred::dictionary::gc(&tx)?;
             if let Some(opt) = options {
                 crate::blocks::gc(&tx, opt.level)?;
             }

@@ -2371,3 +2371,84 @@ fn packed_go_calls_distinguish_results_and_preserve_ambiguity() {
         },
     );
 }
+
+#[test]
+fn dictionary_promotion_keeps_old_go_keys_and_rust_recipes_searchable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("unused{i}.rs")), "").unwrap();
+    }
+    fs::write(
+        root.join("lib.rs"),
+        "mod api;\nfn use_it(){api::long_factory_function().run();}",
+    )
+    .unwrap();
+    fs::write(root.join("api.rs"),"pub struct FinalResult;\nimpl FinalResult {pub fn run(&self){}}\npub fn long_factory_function()->FinalResult{FinalResult}").unwrap();
+    fs::write(root.join("types.go"),"package x\ntype LongReceiverName struct{}\ntype LongResultName struct{}\nfunc (LongResultName) Run(){}\nfunc (LongReceiverName) Old() LongResultName {panic(0)}").unwrap();
+    fs::write(
+        root.join("calls.go"),
+        "package x\nfunc use(r LongReceiverName){r.Old().Run()}",
+    )
+    .unwrap();
+    commit(&root);
+    for z in [false, true] {
+        assert_eq!(
+            cli(&root, z, &["ref", "x.LongResultName.Run"]).0,
+            "calls.go:2\n"
+        );
+    }
+    let mut methods = "package x\n".to_string();
+    let calls = "package x\nfunc more(r LongReceiverName){\nr.New0().Run()\n}\n".to_string();
+    let mut rust = "mod api;\nfn use_it(){\napi::long_factory_function().run();\n".to_string();
+    for i in 0..12 {
+        methods.push_str(&format!(
+            "func (LongReceiverName) New{i}() LongResultName {{panic(0)}}\n"
+        ));
+        rust.push_str(&format!("api::long_factory_function().extra{i}();\n"));
+    }
+    rust.push_str("}\n");
+    fs::write(root.join("lib.rs"), rust).unwrap();
+    fs::write(root.join("more.go"), &calls).unwrap();
+    fs::write(root.join("methods.go"), methods).unwrap();
+    commit(&root);
+    for z in [false, true] {
+        let (hits, log) = cli(&root, z, &["ref", "x.LongResultName.Run"]);
+        assert!(log.contains("kind=delta"), "{log}");
+        assert_eq!(hits, "calls.go:2\nmore.go:3\n");
+        let path = root.join(".git/committags").join(if z {
+            "zstd.sqlite3"
+        } else {
+            "metadata.sqlite3"
+        });
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM scope_names WHERE name IN ('LongReceiverName','LongResultName','api::long_factory_function')",[],|r|r.get::<_,usize>(0)).unwrap(),3);
+        drop(db);
+        cli(&root, z, &["cache", "gc", "--keep", "1"]);
+        assert_eq!(
+            cli(
+                &root,
+                z,
+                &["ref", "x.LongResultName.Run", "--rev", "HEAD~1"]
+            )
+            .0,
+            "calls.go:2\n"
+        );
+        assert_eq!(
+            cli(
+                &root,
+                z,
+                &["ref", "crate::api::FinalResult::run", "--rev", "HEAD~1"]
+            )
+            .0,
+            "lib.rs:2\n"
+        );
+        assert_eq!(
+            cli(&root, z, &["ref", "crate::api::FinalResult::run"]).0,
+            "lib.rs:3\n"
+        );
+        assert_eq!(cli(&root, z, &["ref", "x.LongResultName.Run"]).0, hits);
+    }
+}

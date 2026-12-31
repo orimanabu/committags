@@ -1,4 +1,5 @@
 //! Blob-local signatures and unresolved calls shared by Go and Rust.
+pub(crate) mod dictionary;
 use crate::{
     Search, lines,
     modules::Link,
@@ -83,10 +84,16 @@ pub(crate) fn rows(search: &Search, lang: char, name: &str, def: bool) -> Result
         "{LAYERS}
         SELECT f.path,g.name,t.data FROM layers CROSS JOIN deferred t CROSS JOIN files f
         LEFT JOIN go_names g ON g.blob=t.blob
-        WHERE t.symbol=?2 {ACTIVE}"
+        WHERE t.symbol IN (?2,?3) {ACTIVE}"
     ))?;
     let kind = if def { '+' } else { '-' };
-    let mut rows = stmt.query(params![search.id, format!("{lang}{kind}{name}")])?;
+    let other = if lang == 'G' && def {
+        dictionary::alternate(search.db, name)?
+    } else {
+        None
+    };
+    let mut reader = dictionary::Reader::default();
+    let mut rows = stmt.query(params![search.id, format!("{lang}{kind}{name}"), other])?;
     let mut out = vec![];
     while let Some(row) = rows.next()? {
         let mut data = row.get_ref(2)?.as_blob()?;
@@ -100,9 +107,10 @@ pub(crate) fn rows(search: &Search, lang: char, name: &str, def: bool) -> Result
                 data = &data[n + 1..];
                 Ok(value)
             };
-            let first = std::str::from_utf8(field()?)?;
+            let first = field()?;
             let source = match (lang, def) {
                 ('r', true) => {
+                    let first = std::str::from_utf8(first)?;
                     let result = std::str::from_utf8(field()?)?;
                     if first.is_empty() {
                         format!("{name}={result}")
@@ -115,7 +123,7 @@ pub(crate) fn rows(search: &Search, lang: char, name: &str, def: bool) -> Result
                     .context("missing Go receiver")?
                     .0
                     .to_owned(),
-                _ => first.into(),
+                _ => reader.decode(search.db, first, lang == 'r')?,
             };
             out.push(Row {
                 file: row.get(0)?,
