@@ -397,3 +397,51 @@ HEAD のパスと行番号の集合を比較した。6 語とも Tree-sitter の
 | file_from_location | 1 | 1 | 1 | 0 |
 
 例えば `drivers/i2c/busses/i2c-eg20t.c` の 257、270 行目は同名の局所変数であり、関数 schedule の呼び出しを探す場合はノイズとなる。全件の正誤判定はしていない。6 語の結果から他の言語や記号での再現率は推定できない。
+
+## Kubernetes v1.38.0 での Go 性能評価（2026-12-31）
+
+committags `d320b8a`、Kubernetes `bc998a1c03da86cbfa27d4904077a94ac827033f`。指定されたローカルリポジトリの HEAD を checkout なしの共有 clone に複製。8 CPU、release、通常 SQLite、既定並列度（Tree-sitter 6、ほか 4）。GNU Global 6.7、Universal Ctags 6.2.1、Python Pygments 2.21.0。C/C++ 専用の global は除外した。
+
+初回構築は各条件で空の DB を 2 回使用。全体を tree-sitter、global-pygments、ctags、ctags-hybrid の順、Go 限定を逆順に実行し、2 巡目は Go 限定、全体の順に各実行順を反転した。OS キャッシュは消去していない。エラーの調査も一部並行しており、実測値は目安。容量は DB ファイルの論理長（10 進 MB）。
+
+### そのままのリポジトリでの利用
+
+全 32,119 パスの tree に対して `committags --parser MODE index` を実行。**既定の tree-sitter のみ両回とも成功した。** 対象 18,391 ファイル、18,002 blob。初回 7.16 / 7.47 秒、平均 7.32 秒、平均 27.29 MB。
+
+1 回目の DB で HEAD → HEAD~1 → HEAD~10 → HEAD~100 → HEAD → 残る 97 コミットの順に追加。HEAD~1 は同一 tree で 9.27 ms、HEAD~10 は 412 ms、HEAD~100 は 1.64 秒、HEAD 再訪は 12.67 ms。残り 97 件は計 15.47 秒。101 コミットで 97 tree、42.71 MB（初回比 +15.37 MB）。この状態で HEAD を 1 回ウォームアップ後、各 21 回実行した中央値は index 9.52 ms、def NewMainKubelet 10.98 ms、ref NewMainKubelet 8.14 ms。
+
+- ctags と ctags-hybrid は両回とも UTF-8 変換で失敗。Universal Ctags の拡張子表で pb は Basic に割り当てられており、Kubernetes のバイナリテストデータ（例 `staging/src/k8s.io/api/testdata/HEAD/apps.v1.Deployment.pb`）から不正な UTF-8 を含むタグが出力された。別の一時 tree で .pb 988 件を除くと両方とも成功し、対象 27,586 ファイル、初回各 1 回で 2.30 秒 / 4.08 秒、23.61 MB / 67.42 MB。
+- global-pygments は全体でも Go 限定でも 2 回とも UTF-8 変換で失敗。全体での失敗を `vendor/github.com/beorn7/perks/quantile/stream.go` 単体で再現した。LC_ALL=C、GTAGSLABEL=native-pygments で `global --result=ctags -f -rs` が 50 行目の識別子 ƒ（C6 92）を C6 のみで出力した。Go 限定の失敗箇所は未特定。失敗までの 63〜70 秒は構築時間として扱わない。
+
+### 共通の Go ファイルだけでの比較
+
+各リビジョンの `git ls-tree -rz` から .go のパスを抽出し、一時 clone の空の index に `git update-index -z --index-info` で登録。`git write-tree` で得た tree ID を `--rev` に指定した。HEAD 相当は `b6cf456d2c80231247fa524009272709719e3990`、18,383 ファイル（vendor 配下 4,401 件を含む）、17,994 blob。tree 作成時間を除外。下表の結果は Go 限定の入力であり、実際の HEAD での成功を意味しない。
+
+| 指標 | tree-sitter | ctags | ctags-hybrid |
+|---|---:|---:|---:|
+| 初回秒（2 回） | 7.04 / 7.81 | 1.86 / 1.96 | 3.03 / 3.33 |
+| 初回平均秒 | 7.43 | 1.91 | 3.18 |
+| 最大 RSS（MiB、time の報告値） | 291 | 157 | 163 |
+| 初回 DB 平均 MB | 27.27 | 17.80 | 61.46 |
+| 定義行 | 176,423 | 444,533 | 444,533 |
+| 参照行 | 520,661 | 0 | 1,289,201 |
+| HEAD~10（180 blob） | 422 ms | 155 ms | 264 ms |
+| HEAD~100（523 blob） | 1,728 ms | 290 ms | 444 ms |
+| 残る 97 件の合計秒 | 15.58 | 7.09 | 9.72 |
+| 101 コミット（88 tree）DB 容量 MB | 42.30 | 27.62 | 87.81 |
+
+差分更新は全体と同じ順序で各 1 回。残る 97 件を追加する前に HEAD 相当を検索し、各操作を 1 回ウォームアップ後にモードを交互に 21 回起動。起動と出力回収を含む中央値 / p95（ms）を示す。
+
+| 操作 | tree-sitter | ctags | ctags-hybrid |
+|---|---:|---:|---:|
+| index 再訪 | 8.72 / 10.00 | 12.95 / 15.14 | 12.81 / 15.65 |
+| def NewMainKubelet | 9.40 / 12.25 | 13.90 / 16.19 | 14.79 / 16.15 |
+| ref NewMainKubelet | 9.56 / 11.91 | 非対応 | 14.40 / 16.75 |
+| def Run | 12.25 / 14.02 | 16.37 / 18.05 | 16.64 / 18.50 |
+| ref Run | 26.03 / 30.70 | 非対応 | 31.68 / 35.83 |
+
+### 検索結果の照合
+
+パス・行番号の組で比較。NewMainKubelet は全モードで定義が `pkg/kubelet/kubelet.go:482`、参照対応の両モードで呼び出し 3 件を取得した。NewAPIServerCommand（定義 1 / 参照 3）、IsPodReady（4 / 83）、DeepCopyInto（3,012 / 6,228）も一致した。
+
+Run の定義は Tree-sitter 476 件、ctags 系 523 件。参照は Tree-sitter 9,623 件、ハイブリッド 9,990 件。Pod の参照は順に 18,121 / 19,778 件で共通 18,116 件。Tree-sitter のみの 5 件は `struct{ v1.Pod }` などの埋め込みフィールドだった。ハイブリッドのみの例には生成コードの型変換も含まれる。名前一致では同名メソッドが混在するため、件数だけで精度の優劣は判断できない。
