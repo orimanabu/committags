@@ -1,0 +1,289 @@
+//! JavaScript-specific bindings for the shared scope visitor.
+use super::{Node, Result, Target, Visitor};
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+impl<'a> Visitor<'a> {
+    fn required(&self, call: Node) -> Option<&'a str> {
+        if call.kind() != "call_expression"
+            || self.text(call.child_by_field_name("function")?) != "require"
+            || self.bindings.iter().any(|(name, _)| *name == "require")
+        {
+            return None;
+        }
+        let args = call.child_by_field_name("arguments")?;
+        let path = args.named_child(0)?;
+        (args.named_child_count() == 1 && path.kind() == "string")
+            .then(|| self.text(path).trim_matches(['\'', '"']))
+    }
+
+    fn doc(&self, node: Node) -> Option<&'a str> {
+        let mut item = node;
+        while let Some(p) = item.parent().filter(|p| {
+            matches!(
+                p.kind(),
+                "export_statement"
+                    | "lexical_declaration"
+                    | "variable_declaration"
+                    | "expression_statement"
+                    | "assignment_expression"
+                    | "variable_declarator"
+            )
+        }) {
+            item = p;
+        }
+        let prev = item.prev_named_sibling()?;
+        (prev.kind() == "comment").then(|| self.text(prev).strip_prefix("/**"))?
+    }
+
+    fn doc_type(&self, name: &'a str) -> Option<Target<'a>> {
+        if name == "this" {
+            return self.owner.clone();
+        }
+        if !identifier(name) {
+            return None;
+        }
+        self.binding(name).or_else(|| {
+            // A documented constructor can be declared later in the file.
+            name.starts_with(char::is_uppercase)
+                .then(|| Target::new("", name))
+        })
+    }
+
+    pub(super) fn js_variable(&self, node: Node, name: Node) -> Option<Target<'a>> {
+        if let Some(doc) = self.doc(node)
+            && let Some((_, ty, _)) = annotations(doc).find(|(tag, _, _)| *tag == "type")
+            && let Some(target) = self.doc_type(ty)
+        {
+            return Some(target);
+        }
+        if let Some(value) = node.child_by_field_name("value") {
+            if let Some(source) = self.required(value) {
+                return Some(Target {
+                    commonjs: true,
+                    ..Target::new(source, "default")
+                });
+            }
+            if value.kind() == "member_expression"
+                && let Some(source) = self.required(value.child_by_field_name("object")?)
+            {
+                return Some(Target::new(
+                    source,
+                    self.text(value.child_by_field_name("property")?),
+                ));
+            }
+            if matches!(
+                value.kind(),
+                "object" | "arrow_function" | "function_expression"
+            ) || (value.kind() == "call_expression"
+                && value
+                    .child_by_field_name("function")
+                    .is_some_and(|f| self.text(f) == "Object.create"))
+            {
+                return Some(Target::new("", self.text(name)));
+            }
+        }
+        self.declared(node)
+    }
+
+    pub(super) fn assignment_owner(&self, node: Node) -> Option<Target<'a>> {
+        let assignment = node
+            .parent()
+            .filter(|p| p.kind() == "assignment_expression")?;
+        let obj = assignment
+            .child_by_field_name("left")?
+            .child_by_field_name("object")?;
+        let owner = self.text(obj);
+        let owner = owner.strip_suffix(".prototype").unwrap_or(owner);
+        (identifier(owner) && owner != "this" && owner != "exports").then(|| Target::new("", owner))
+    }
+
+    fn assignment(&mut self, node: Node) -> Result<()> {
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return Ok(());
+        };
+        let lhs = self.text(left);
+        if lhs == "module.exports" {
+            if right.kind() == "object" {
+                for item in right.named_children(&mut right.walk()) {
+                    let key = item
+                        .child_by_field_name("key")
+                        .or_else(|| item.child_by_field_name("name"))
+                        .unwrap_or(item);
+                    let name = self.text(key);
+                    if !identifier(name) {
+                        continue;
+                    }
+                    let value = item.child_by_field_name("value").unwrap_or(item);
+                    match value.kind() {
+                        "identifier" | "shorthand_property_identifier" => {
+                            if let Some(t) = self.binding(self.text(value))
+                                && (t.name != name || !t.source.is_empty())
+                            {
+                                self.edges.push((name.into(), t, false));
+                            }
+                        }
+                        "method_definition" | "function_expression" | "arrow_function" => {
+                            self.record(key, Target::new("", name), false, true)?;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if right.kind() == "identifier" {
+                self.edges
+                    .push(("default".into(), Target::new("", self.text(right)), false));
+            } else if let Some(path) = self.required(right) {
+                self.edges.push(("*".into(), Target::new(path, "*"), false));
+                self.edges
+                    .push(("default".into(), Target::new(path, "default"), false));
+            } else if matches!(
+                right.kind(),
+                "function_expression" | "arrow_function" | "class"
+            ) {
+                self.record(left, Target::new("", "default"), false, true)?;
+            }
+            return Ok(());
+        }
+        let (Some(obj), Some(prop)) = (
+            left.child_by_field_name("object"),
+            left.child_by_field_name("property"),
+        ) else {
+            return Ok(());
+        };
+        let base = self.text(obj);
+        let name = self.text(prop);
+        let export = matches!(base, "exports" | "module.exports");
+        if export
+            && right.kind() == "identifier"
+            && let Some(t) = self.binding(self.text(right))
+        {
+            if name != t.name || !t.source.is_empty() {
+                self.edges.push((name.into(), t, false));
+            }
+            return Ok(());
+        }
+        if !matches!(right.kind(), "function_expression" | "arrow_function") {
+            return Ok(());
+        }
+        if export {
+            self.record(prop, Target::new("", name), false, true)?;
+        } else {
+            let owner = base.strip_suffix(".prototype").unwrap_or(base);
+            if identifier(owner) && owner != "this" {
+                self.record(prop, Target::new("", owner), true, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn signature_key(&self, node: Node) -> Option<String> {
+        let parent = node.parent()?;
+        let name = |n: Node| n.child_by_field_name("name").map(|v| self.text(v));
+        match parent.kind() {
+            "variable_declarator" => Some(name(parent)?.into()),
+            "assignment_expression" => {
+                let left = parent.child_by_field_name("left")?;
+                let prop = self.text(left.child_by_field_name("property")?);
+                if matches!(
+                    self.text(left.child_by_field_name("object")?),
+                    "exports" | "module.exports"
+                ) {
+                    Some(prop.into())
+                } else {
+                    Some(self.assignment_owner(node)?.qualified(prop))
+                }
+            }
+            "class_body" => Some(self.owner.as_ref()?.qualified(name(node)?)),
+            "program" | "export_statement" => Some(name(node)?.into()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn js_param(&self, node: Node, name: &str) -> Option<Target<'a>> {
+        let (_, ty, _) =
+            annotations(self.doc(node)?).find(|(tag, _, arg)| *tag == "param" && *arg == name)?;
+        self.doc_type(ty)
+    }
+
+    pub(super) fn javascript(&mut self, node: Node) -> Result<()> {
+        match node.kind() {
+            "assignment_expression" => self.assignment(node)?,
+            "variable_declarator" => {
+                if let (Some(pattern), Some(value)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                ) {
+                    if pattern.kind() == "object_pattern" {
+                        let path = self.required(value);
+                        for entry in pattern.named_children(&mut pattern.walk()) {
+                            let key = entry.child_by_field_name("key").unwrap_or(entry);
+                            let alias = entry.child_by_field_name("value").unwrap_or(entry);
+                            if identifier(self.text(key)) && identifier(self.text(alias)) {
+                                self.bindings.push((
+                                    self.text(alias),
+                                    path.map(|p| Target::new(p, self.text(key))),
+                                ));
+                            }
+                        }
+                    } else if pattern.kind() == "identifier"
+                        && matches!(value.kind(), "arrow_function" | "function_expression")
+                    {
+                        self.record(pattern, Target::new("", self.text(pattern)), false, true)?;
+                    }
+                }
+            }
+            "method_definition"
+            | "function_declaration"
+            | "function_expression"
+            | "arrow_function" => {
+                let doc = self.doc(node).unwrap_or("");
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    for p in params.named_children(&mut params.walk()) {
+                        let p = p.child_by_field_name("left").unwrap_or(p);
+                        if p.kind() == "identifier" {
+                            let name = self.text(p);
+                            let ty = self.js_param(node, name);
+                            self.bindings.push((name, ty));
+                        }
+                    }
+                }
+                if let Some((_, ty, _)) =
+                    annotations(doc).find(|(tag, _, _)| matches!(*tag, "returns" | "return"))
+                    && let Some(target) = self.doc_type(ty)
+                    && let Some(key) = self.signature_key(node)
+                {
+                    self.metadata(
+                        format!("R{key}"),
+                        if ty == "this" {
+                            "%this".into()
+                        } else {
+                            target.ty()
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn annotations(doc: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    doc.split('@').skip(1).filter_map(|part| {
+        let (tag, rest) = part.split_once('{')?;
+        let (ty, rest) = rest.split_once('}')?;
+        let arg = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['[', ']']);
+        Some((tag.trim(), ty.trim(), arg))
+    })
+}

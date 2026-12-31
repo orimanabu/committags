@@ -1,4 +1,4 @@
-//! Share one TypeScript syntax tree between the stock tag query and lexical analysis.
+//! Share one JavaScript or TypeScript syntax tree between the stock tag query and lexical analysis.
 use crate::type_resolution::{INTERNAL, MAX_STEPS, chain_site};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
@@ -6,30 +6,34 @@ use std::collections::HashMap;
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
 pub(super) struct Extractor {
+    js: bool,
     parser: Parser,
     query: Query,
     cursor: QueryCursor,
 }
 
 impl Extractor {
-    pub(super) fn new(tsx: bool) -> Result<Self> {
-        let language = if tsx {
-            tree_sitter_typescript::LANGUAGE_TSX
-        } else {
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT
+    pub(super) fn new(kind: super::Language) -> Result<Self> {
+        let js = kind == super::Language::Javascript;
+        let language = match kind {
+            super::Language::Javascript => tree_sitter_javascript::LANGUAGE,
+            super::Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
+            _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
         }
         .into();
         let mut parser = Parser::new();
         parser.set_language(&language)?;
-        let mut queries = vec![
-            tree_sitter_typescript::TAGS_QUERY,
-            tree_sitter_javascript::TAGS_QUERY,
-        ];
-        if tsx {
+        let mut queries = vec![];
+        if !js {
+            queries.push(tree_sitter_typescript::TAGS_QUERY);
+        }
+        queries.push(tree_sitter_javascript::TAGS_QUERY);
+        if js || kind == super::Language::Tsx {
             queries.push(super::JSX);
         }
         let query = Query::new(&language, &queries.join("\n"))?;
         Ok(Self {
+            js,
             parser,
             query,
             cursor: QueryCursor::new(),
@@ -45,7 +49,7 @@ impl Extractor {
         let tree = self
             .parser
             .parse(bytes, None)
-            .context("TypeScript parse cancelled")?;
+            .context("JavaScript or TypeScript parse cancelled")?;
         let root = tree.root_node();
         let names = self.query.capture_names();
         let mut matches = self.cursor.matches(&self.query, root, bytes);
@@ -65,6 +69,7 @@ impl Extractor {
             }
         }
         let mut visitor = Visitor {
+            js: self.js,
             bytes,
             parent: None,
             edges: vec![],
@@ -104,6 +109,7 @@ struct Target<'a> {
     name: &'a str,
     args: String,
     steps: Vec<String>,
+    commonjs: bool,
 }
 
 impl<'a> Target<'a> {
@@ -113,6 +119,7 @@ impl<'a> Target<'a> {
             name,
             args: String::new(),
             steps: vec![],
+            commonjs: false,
         }
     }
 
@@ -147,7 +154,9 @@ impl<'a> Target<'a> {
     }
 }
 
+mod javascript;
 struct Visitor<'a> {
+    js: bool,
     bytes: &'a [u8],
     bindings: Vec<(&'a str, Option<Target<'a>>)>,
     owner: Option<Target<'a>>,
@@ -172,6 +181,10 @@ impl<'a> Visitor<'a> {
     fn record(&mut self, n: Node, target: Target<'a>, member: bool, def: bool) -> Result<()> {
         if target.name.is_empty() && !target.args.is_empty() {
             return Ok(());
+        }
+        // require() may expose either named exports or a default object.
+        if member && target.commonjs && target.steps.is_empty() {
+            self.record(n, Target::new(target.source, ""), true, def)?;
         }
         let (name, source) = if !target.steps.is_empty() {
             if !member {
@@ -289,6 +302,12 @@ impl<'a> Visitor<'a> {
     fn heritage(&mut self, node: Node, owner: &Target<'a>) {
         for clause in node.named_children(&mut node.walk()) {
             match clause.kind() {
+                "class_heritage" if self.js => {
+                    if let Some(parent) = clause.named_child(0).and_then(|n| self.infer(n)) {
+                        self.parent = Some(parent.clone());
+                        self.edges.push((owner.name.into(), parent, true));
+                    }
+                }
                 "class_heritage" => self.heritage(clause, owner),
                 "extends_clause" | "extends_type_clause" => {
                     let key = if clause.kind() == "extends_clause" {
@@ -435,6 +454,7 @@ impl<'a> Visitor<'a> {
             "generic_type" | "new_expression" => {
                 let mut t = infer(field("name").or_else(|| field("constructor"))?)?;
                 t.args = args();
+                t.commonjs = false;
                 Some(t)
             }
             "member_expression" | "nested_type_identifier" => {
@@ -444,7 +464,8 @@ impl<'a> Visitor<'a> {
                     return self.fields.get(name).cloned();
                 }
                 let ns = self.binding(self.text(object))?;
-                (ns.name.is_empty() && ns.args.is_empty()).then_some(Target::new(ns.source, name))
+                ((ns.commonjs || ns.name.is_empty()) && ns.args.is_empty())
+                    .then_some(Target::new(ns.source, name))
             }
             _ => None,
         }
@@ -510,8 +531,10 @@ impl<'a> Visitor<'a> {
         for item in body.named_children(&mut body.walk()) {
             if matches!(
                 item.kind(),
-                "public_field_definition" | "property_signature"
-            ) && let Some(name) = item.child_by_field_name("name")
+                "field_definition" | "public_field_definition" | "property_signature"
+            ) && let Some(name) = item
+                .child_by_field_name("name")
+                .or_else(|| item.child_by_field_name("property"))
                 && let Some(ty) = self.declared(item)
             {
                 self.fields.insert(self.text(name), ty);
@@ -545,6 +568,17 @@ impl<'a> Visitor<'a> {
         let kind = node.kind();
         let field = |k| node.child_by_field_name(k);
         let mut saved = None;
+        if self.js {
+            if matches!(kind, "function_expression" | "function_declaration") {
+                saved = Some((
+                    self.owner.take(),
+                    self.parent.take(),
+                    std::mem::take(&mut self.fields),
+                ));
+                self.owner = self.assignment_owner(node);
+            }
+            self.javascript(node)?;
+        }
         match kind {
             "program" | "statement_block" => self.hoist(node),
             "import_statement" => return Ok(()),
@@ -643,7 +677,13 @@ impl<'a> Visitor<'a> {
             }
             "arrow_function" => {
                 if let Some(p) = field("parameter") {
-                    self.bindings.push((self.text(p), None));
+                    let name = self.text(p);
+                    let ty = if self.js {
+                        self.js_param(node, name)
+                    } else {
+                        None
+                    };
+                    self.bindings.push((name, ty));
                 }
             }
             _ => {}
@@ -659,7 +699,12 @@ impl<'a> Visitor<'a> {
         ) && let Some(name) = field("name").or_else(|| field("pattern"))
             && name.kind() == "identifier"
         {
-            self.bindings.push((self.text(name), self.declared(node)));
+            let ty = if self.js {
+                self.js_variable(node, name)
+            } else {
+                self.declared(node)
+            };
+            self.bindings.push((self.text(name), ty));
         }
         if let Some((owner, parent, fields)) = saved {
             self.parent = parent;

@@ -196,7 +196,8 @@ impl Workspace {
         let mut stmt = db.prepare(&format!(
             "{LAYERS} SELECT f.path FROM layers CROSS JOIN files f
             WHERE f.snapshot=layers.id AND (f.path GLOB '*.ts' OR f.path GLOB '*.tsx'
-            OR f.path GLOB '*.mts' OR f.path GLOB '*.cts')
+            OR f.path GLOB '*.mts' OR f.path GLOB '*.cts'
+            OR f.path GLOB '*.js' OR f.path GLOB '*.jsx' OR f.path GLOB '*.mjs' OR f.path GLOB '*.cjs')
             AND (layers.id=?1 OR NOT EXISTS (SELECT 1 FROM invalidated i
             WHERE i.snapshot=?1 AND i.path=f.path))"
         ))?;

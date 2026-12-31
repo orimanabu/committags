@@ -80,10 +80,12 @@ pub(crate) fn ts_candidates(target: PathBuf, mut contains: impl FnMut(&Path) -> 
         Some("cjs") => &["cts", "d.cts"],
         _ => {
             let base = target.to_string_lossy();
-            return ["ts", "tsx", "d.ts", "mts", "cts"].iter().any(|ext| {
-                contains(Path::new(&format!("{base}.{ext}")))
-                    || contains(&target.join(format!("index.{ext}")))
-            });
+            return ["ts", "tsx", "d.ts", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+                .iter()
+                .any(|ext| {
+                    contains(Path::new(&format!("{base}.{ext}")))
+                        || contains(&target.join(format!("index.{ext}")))
+                });
         }
     };
     extensions
@@ -93,9 +95,11 @@ pub(crate) fn ts_candidates(target: PathBuf, mut contains: impl FnMut(&Path) -> 
 
 pub fn file_symbol(symbol: &str) -> Option<(&str, &str)> {
     symbol.split_once('#').filter(|(path, _)| {
-        [".ts", ".tsx", ".mts", ".cts", ".py", ".pyi"]
-            .iter()
-            .any(|ext| path.ends_with(ext))
+        [
+            ".js", ".mjs", ".jsx", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py", ".pyi",
+        ]
+        .iter()
+        .any(|ext| path.ends_with(ext))
     })
 }
 

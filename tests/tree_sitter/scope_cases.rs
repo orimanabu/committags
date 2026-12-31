@@ -2452,3 +2452,149 @@ fn dictionary_promotion_keeps_old_go_keys_and_rust_recipes_searchable() {
         assert_eq!(cli(&root, z, &["ref", "x.LongResultName.Run"]).0, hits);
     }
 }
+
+#[test]
+fn javascript_modules_inheritance_and_jsdoc() {
+    fixture(
+        &[
+            (
+                "lib.mjs",
+                "export class Point { move() {} }\nexport class Child extends Point {}\n",
+            ),
+            (
+                "index.js",
+                "export { Child as Sub, Point } from './lib.mjs';\n",
+            ),
+            (
+                "use.jsx",
+                r#"import { Sub, Point as P } from './index';
+new Sub().move();
+/** @param {P} arg */
+function apply(arg) { arg.move(); }
+/** @returns {P} */
+function make() { return new P(); }
+make().move();
+/** @type {P} */
+let local;
+local.move();
+function shadow(local){ local.move(); }
+const view = <Item/>;
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "index.js#Sub.move", "lib.mjs:1\n");
+            c.check(
+                "ref",
+                "lib.mjs#Point.move",
+                "use.jsx:2\nuse.jsx:4\nuse.jsx:7\nuse.jsx:10\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn javascript_commonjs_exports_and_prototype() {
+    fixture(
+        &[
+            (
+                "lib/utils.js",
+                "exports.normalize = function normalize() {};\n",
+            ),
+            (
+                "response.cjs",
+                "const res = Object.create(null);\nmodule.exports = res;\nres.send = function send() {};\nres.json = function(){ this.send(); };\n",
+            ),
+            (
+                "app.js",
+                r#"const {normalize: norm} = require('./lib/utils');
+norm();
+const utils = require('./lib/utils');
+utils.normalize();
+const response = require('./response.cjs');
+response.send();
+function Box() {}
+Box.prototype.open = function(){};
+new Box().open();
+function handler(req,res){res.send();}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "lib/utils.js#normalize", "app.js:2\napp.js:4\n");
+            c.check("def", "res.send", "response.cjs:3\n");
+            c.check("ref", "response.cjs#res.send", "app.js:6\nresponse.cjs:4\n");
+            c.check("ref", "Box.open", "app.js:9\n");
+        },
+    );
+}
+
+#[test]
+fn javascript_commonjs_barrel_and_jsdoc_chains() {
+    fixture(
+        &[
+            (
+                "lib/box.js",
+                r#"class Box {
+    /** @returns {this} */
+    ready(){ return this; }
+    open(){}
+}
+/** @return {Box} */
+const make = () => new Box();
+module.exports = { build: make, Box, reset(){} };
+"#,
+            ),
+            ("lib/index.js", "module.exports = require('./box');\n"),
+            (
+                "app.cjs",
+                r#"const {build,Box} = require('./lib');
+build().ready().open();
+const reset = require('./lib/box').reset;
+reset();
+/** @param {Box} box */
+const run = box => box.open();
+function ignored(require) {
+    const {reset} = require('./lib/box');
+    reset();
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "lib/box.js#Box.open", "app.cjs:2\napp.cjs:6\n");
+            c.check("ref", "lib/box.js#reset", "app.cjs:4\n");
+        },
+    );
+}
+
+#[test]
+fn javascript_mixed_modules_and_unknown_callback() {
+    fixture(
+        &[
+            ("response.js", "export class Response { send() {} }\n"),
+            ("other.js", "export class Response { send() {} }\n"),
+            (
+                "client.ts",
+                "import { Response } from './response.js';\nnew Response().send();\n",
+            ),
+            (
+                "handler.js",
+                r#"import { Response } from './response';
+/** @type {Response} */
+const reply = {};
+reply.send();
+app.get('/', (req,res) => res.send());
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "response.js#Response.send",
+                "client.ts:2\nhandler.js:4\n",
+            );
+            c.check("ref", "other.js#Response.send", "");
+        },
+    );
+}

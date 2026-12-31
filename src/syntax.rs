@@ -11,7 +11,6 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use tree_sitter_tags::{TagsConfiguration, TagsContext};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Language {
@@ -38,7 +37,6 @@ enum Extractor {
     Java(java::Extractor),
     TypeScript(typescript::Extractor),
     Python(python::Extractor),
-    Tags(TagsConfiguration),
 }
 
 impl Language {
@@ -58,33 +56,22 @@ impl Language {
     }
 
     fn compile(self) -> Result<Extractor> {
-        let js = tree_sitter_javascript::TAGS_QUERY;
-        let (language, queries): (_, &[&str]) = match self {
-            Self::C | Self::Cpp => {
-                return Ok(Extractor::CFamily(c_family::Extractor::new(
-                    self == Self::Cpp,
-                )?));
+        Ok(match self {
+            Self::C | Self::Cpp => Extractor::CFamily(c_family::Extractor::new(self == Self::Cpp)?),
+            Self::Python => Extractor::Python(python::Extractor::new()?),
+            Self::Go => Extractor::Go(go::Extractor::new()?),
+            Self::Java => Extractor::Java(java::Extractor::new()?),
+            Self::Rust => Extractor::Rust(rust::Extractor::new()?),
+            Self::Javascript | Self::Typescript | Self::Tsx => {
+                Extractor::TypeScript(typescript::Extractor::new(self)?)
             }
-            Self::Python => return Ok(Extractor::Python(python::Extractor::new()?)),
-            Self::Go => return Ok(Extractor::Go(go::Extractor::new()?)),
-            Self::Java => return Ok(Extractor::Java(java::Extractor::new()?)),
-            Self::Rust => return Ok(Extractor::Rust(rust::Extractor::new()?)),
-            Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
-            Self::Typescript | Self::Tsx => {
-                return Ok(Extractor::TypeScript(typescript::Extractor::new(
-                    self == Self::Tsx,
-                )?));
-            }
-        };
-        TagsConfiguration::new(language.into(), &queries.join("\n"), "")
-            .map(Extractor::Tags)
-            .with_context(|| format!("compiling {self:?} tag queries"))
+        })
     }
 }
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v24\n");
+    let mut key = String::from("tree-sitter-v25\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -100,7 +87,6 @@ pub fn config() -> String {
 pub struct Worker {
     pub links: Vec<crate::modules::Link>,
     compressed: bool,
-    context: TagsContext,
     configs: BTreeMap<Language, Extractor>,
     source: Vec<u8>,
 }
@@ -110,7 +96,6 @@ impl Worker {
         Self {
             compressed,
             links: Vec::new(),
-            context: TagsContext::new(),
             configs: BTreeMap::new(),
             source: Vec::new(),
         }
@@ -165,50 +150,30 @@ impl Worker {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
         };
-        let config = match extractor {
+        match extractor {
             Extractor::Python(parser) => {
-                return parser.collect(&self.source, blob.id, tags, &mut self.links);
+                parser.collect(&self.source, blob.id, tags, &mut self.links)
             }
             Extractor::TypeScript(parser) => {
-                return parser.collect(&self.source, blob.id, tags, &mut self.links);
+                parser.collect(&self.source, blob.id, tags, &mut self.links)
             }
-            Extractor::Go(parser) => {
-                return parser.collect(
-                    &self.source,
-                    blob.id,
-                    tags,
-                    &mut self.links,
-                    self.compressed,
-                );
-            }
-            Extractor::Rust(parser) => {
-                return parser.collect(
-                    &self.source,
-                    blob.id,
-                    tags,
-                    self.compressed,
-                    &mut self.links,
-                );
-            }
-            Extractor::Java(parser) => {
-                return parser.collect(&self.source, blob.id, tags, &mut self.links);
-            }
-            Extractor::CFamily(parser) => return parser.collect(&self.source, blob.id, tags),
-            Extractor::Tags(config) => config,
-        };
-        // Keep recoverable tags even if the syntax tree contains error nodes.
-        let (iter, _) = self.context.generate_tags(config, &self.source, None)?;
-        for tag in iter {
-            let tag = tag?;
-            let name = std::str::from_utf8(&self.source[tag.name_range])?;
-            if !name.is_empty() {
-                let line = u32::try_from(tag.span.start.row + 1)?;
-                tags.entry((name.to_owned(), tag.is_definition, blob.id))
-                    .or_default()
-                    .push(line);
-            }
+            Extractor::Go(parser) => parser.collect(
+                &self.source,
+                blob.id,
+                tags,
+                &mut self.links,
+                self.compressed,
+            ),
+            Extractor::Rust(parser) => parser.collect(
+                &self.source,
+                blob.id,
+                tags,
+                self.compressed,
+                &mut self.links,
+            ),
+            Extractor::Java(parser) => parser.collect(&self.source, blob.id, tags, &mut self.links),
+            Extractor::CFamily(parser) => parser.collect(&self.source, blob.id, tags),
         }
-        Ok(())
     }
 }
 

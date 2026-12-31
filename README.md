@@ -82,6 +82,16 @@ committags --rev HEAD~1 def 'vllm/entrypoints/llm.py#LLM.generate'
 
 `クラス名.メソッド名` で宣言と呼び出しを検索します。定義ファイルのリポジトリ相対パスを `#` の前に付けると同名の定義を区別できます。モジュール直下の関数も `pkg/core.py#helper` と指定できます。`Optional[T]`、`T | None`、文字列の型注釈、クラス属性と `__init__` の代入も参照先の推定に使います。コンテナの要素型や関数・メソッドの戻り値型を最大8段たどります。`Self`、`await`、`Generic[T]` や `class Box[T]` の型引数にも対応します。動的に決まる呼び出し先も広く探すには `committags ref generate` のように単純名を使います。[仕組み・制約・Django と vLLM での実測](docs/python-scopes.md)
 
+### JavaScript の修飾名検索（実験的）
+
+```sh
+committags def res.send
+committags ref 'lib/utils.js#normalizeType'
+committags ref Vector3.copy
+```
+
+JavaScript / JSX でも TypeScript と共通のスコープ解析を使います。ES Modules、CommonJS、クラス継承、prototype への代入、JSDoc による型の絞り込みに対応します。型が分からないコールバック引数などは `ref send` のように単純名で検索してください。索引キーを `tree-sitter-v25` に更新したため、既存の Tree-sitter 索引は初回に再構築されます。[対応範囲と Express・three.js の評価](docs/javascript-scopes.md)
+
 ### TypeScript の修飾名検索（実験的）
 
 ```sh
