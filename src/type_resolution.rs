@@ -1,17 +1,36 @@
-//! Shared operations on nested, positional type arguments.
+//! Shared chain encoding, type arguments and file-local return resolution.
+
+// Reserved ts_scopes keys keep deferred operations separate from ordinary
+// TypeScript and Python sites. Source paths remain relative to their own blob.
+pub(crate) const INTERNAL: char = '\x1b';
+pub(crate) const MAX_STEPS: usize = 8;
+
+pub(crate) fn chain_site(member: &str, root: &str, steps: &[impl AsRef<str>]) -> (String, String) {
+    let mut recipe = root.to_owned();
+    for step in steps {
+        recipe.push(';');
+        recipe.push_str(step.as_ref());
+    }
+    (format!("{INTERNAL}C{member}"), recipe)
+}
+
 // Type names contain type identifiers and nested argument lists.
 // Split only at top-level commas, so Map<K,V> occupies one argument slot.
 pub(crate) fn arguments(owner: &str) -> Vec<&str> {
     let Some((_, args)) = owner.strip_suffix('>').and_then(|s| s.split_once('<')) else {
         return vec![];
     };
+    split_arguments(args)
+}
+
+pub(crate) fn split_arguments(args: &str) -> Vec<&str> {
     let mut depth = 0usize;
     args.split(|c| match c {
-        '<' => {
+        '<' | '[' | '(' => {
             depth += 1;
             false
         }
-        '>' => {
+        '>' | ']' | ')' => {
             depth = depth.saturating_sub(1);
             false
         }
@@ -60,4 +79,126 @@ pub(crate) fn substitute(template: &str, args: &[&str], method_args: Option<&[&s
     }
     out.push_str(rest);
     out
+}
+
+// A file-local declaration pass lets Go and Rust resolve forward calls without
+// encoding a checkout path in a blob. Conflicting signatures stay unknown.
+#[derive(Default)]
+pub(crate) struct Returns(std::collections::HashMap<String, Option<String>>);
+
+impl Returns {
+    pub fn insert(&mut self, name: String, result: Option<String>) {
+        self.0
+            .entry(name)
+            .and_modify(|old| {
+                if *old != result {
+                    *old = None;
+                }
+            })
+            .or_insert(result);
+    }
+
+    pub fn resolve(&self, name: &str, owner: &str, params: &[String]) -> Option<String> {
+        let template = self.0.get(name)?.as_ref()?;
+        if template == "%this" {
+            return Some(owner.into());
+        }
+        let params: Vec<_> = params.iter().map(String::as_str).collect();
+        let ty = substitute(template, &arguments(owner), Some(&params));
+        (!ty.starts_with('?')).then_some(ty)
+    }
+
+    pub fn declares(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+}
+
+pub(crate) fn base(ty: &str) -> &str {
+    ty.split_once('<').map_or(ty, |(name, _)| name)
+}
+
+// Both grammars expose generic_type with type and type_arguments fields.
+// Language-specific path resolution is applied to each named type separately.
+pub(crate) fn named_type(
+    mut node: tree_sitter::Node,
+    slots: &[&str],
+    depth: usize,
+    resolve: &impl Fn(tree_sitter::Node) -> Option<String>,
+) -> Option<String> {
+    if depth >= MAX_STEPS {
+        return None;
+    }
+    while matches!(
+        node.kind(),
+        "reference_type" | "pointer_type" | "parenthesized_type" | "type_elem"
+    ) {
+        node = if let Some(inner) = node.child_by_field_name("type") {
+            inner
+        } else if node.named_child_count() == 1 {
+            node.named_child(0)?
+        } else {
+            return None;
+        };
+    }
+    if node.kind() != "generic_type" {
+        let name = resolve(node)?;
+        return Some(
+            slots
+                .iter()
+                .position(|s| *s == name)
+                .map_or(name, |i| format!("@{i}")),
+        );
+    }
+    let name = resolve(node.child_by_field_name("type")?)?;
+    let args = node.child_by_field_name("type_arguments")?;
+    let values = args
+        .named_children(&mut args.walk())
+        .filter(|n| !n.is_extra() && n.kind() != "lifetime")
+        .map(|n| named_type(n, slots, depth + 1, resolve).unwrap_or_else(|| "?".into()))
+        .collect::<Vec<_>>();
+    Some(format!("{name}<{}>", values.join(",")))
+}
+
+// Explicit function parameters have their own scope, separate from the receiver.
+pub(crate) fn result_type(
+    decl: tree_sitter::Node,
+    ty: tree_sitter::Node,
+    owner: &str,
+    resolve: impl Fn(tree_sitter::Node) -> Option<String>,
+) -> Option<String> {
+    let mut params = vec![];
+    if let Some(list) = decl.child_by_field_name("type_parameters") {
+        for param in list.named_children(&mut list.walk()) {
+            if matches!(
+                param.kind(),
+                "type_parameter" | "type_parameter_declaration"
+            ) {
+                for name in param.children_by_field_name("name", &mut param.walk()) {
+                    params.push(resolve(name)?);
+                }
+            }
+        }
+    }
+    named_type(ty, &arguments(owner), 0, &|n| {
+        let name = resolve(n)?;
+        Some(
+            params
+                .iter()
+                .position(|v| *v == name)
+                .map_or(name, |i| format!("^{i}")),
+        )
+    })
+}
+
+pub(crate) fn explicit_args(
+    call: tree_sitter::Node,
+    resolve: impl Fn(tree_sitter::Node) -> Option<String>,
+) -> Vec<String> {
+    let Some(list) = call.child_by_field_name("type_arguments") else {
+        return vec![];
+    };
+    list.named_children(&mut list.walk())
+        .filter(|n| !n.is_extra() && n.kind() != "lifetime")
+        .map(|n| named_type(n, &[], 0, &resolve).unwrap_or_else(|| "?".into()))
+        .collect()
 }

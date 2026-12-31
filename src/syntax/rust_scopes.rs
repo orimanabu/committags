@@ -1,4 +1,5 @@
 //! File-relative Rust names. Never bind a blob to a checkout path.
+use crate::type_resolution::{MAX_STEPS, Returns, base, explicit_args, named_type, result_type};
 use anyhow::Result;
 use std::{collections::HashMap, rc::Rc};
 use tree_sitter::{Node, Parser};
@@ -14,6 +15,7 @@ struct Scope<'a> {
 
 pub struct Analysis<'a> {
     source: &'a str,
+    returns: Returns,
     pub definitions: HashMap<String, Vec<usize>>,
     pub calls: Vec<(usize, Option<String>)>,
 }
@@ -31,11 +33,74 @@ impl<'a> Analysis<'a> {
         &self.source[node.byte_range()]
     }
 
-    fn ty(&self, mut node: Node, scope: &Scope) -> Option<String> {
-        while matches!(node.kind(), "reference_type" | "generic_type") {
-            node = node.child_by_field_name("type")?;
+    fn ty(&self, node: Node, scope: &Scope) -> Option<String> {
+        named_type(node, &[], 0, &|n| self.path(n, scope))
+    }
+
+    fn signature(&mut self, node: Node, scope: &Scope, owner: Option<&str>) -> Option<()> {
+        let name = self.text(node.child_by_field_name("name")?);
+        let key = join(owner.map(base).unwrap_or(&scope.module), name);
+
+        let ty = node.child_by_field_name("return_type").and_then(|ty| {
+            if node.named_children(&mut node.walk()).any(|n| {
+                n.kind() == "function_modifiers"
+                    && self.text(n).split_whitespace().any(|s| s == "async")
+            }) {
+                return None;
+            }
+            if owner.is_some() && self.text(ty).trim_start_matches('&') == "Self" {
+                return Some("%this".into());
+            }
+            result_type(node, ty, owner.unwrap_or_default(), |n| self.path(n, scope))
+        });
+        self.returns.insert(key, ty);
+        Some(())
+    }
+
+    fn signatures(&mut self, node: Node, scope: &Scope) {
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind() {
+                "function_item" => {
+                    self.signature(child, scope, None);
+                }
+                "impl_item" if child.child_by_field_name("trait").is_none() => {
+                    let Some(owner) = child
+                        .child_by_field_name("type")
+                        .and_then(|n| self.ty(n, scope))
+                    else {
+                        continue;
+                    };
+                    // A concrete argument in impl Box<Job> is not a parameter
+                    // that can be rebound to another type at a call site.
+                    if owner.contains('<') {
+                        let Some(params) = child.child_by_field_name("type_parameters") else {
+                            continue;
+                        };
+                        let names: Vec<_> = params
+                            .named_children(&mut params.walk())
+                            .filter(|p| p.kind() == "type_parameter")
+                            .filter_map(|p| self.path(p.child_by_field_name("name")?, scope))
+                            .collect();
+                        if crate::type_resolution::arguments(&owner)
+                            .iter()
+                            .any(|arg| !names.iter().any(|n| n == arg))
+                        {
+                            continue;
+                        }
+                    }
+                    let Some(body) = child.child_by_field_name("body") else {
+                        continue;
+                    };
+                    for method in body
+                        .named_children(&mut body.walk())
+                        .filter(|n| n.kind() == "function_item")
+                    {
+                        self.signature(method, scope, Some(&owner));
+                    }
+                }
+                _ => {}
+            }
         }
-        self.path(node, scope)
     }
 
     fn path(&self, node: Node, scope: &Scope) -> Option<String> {
@@ -86,7 +151,7 @@ impl<'a> Analysis<'a> {
         Some(prefix)
     }
 
-    fn target(&self, mut node: Node, scope: &Scope) -> Option<String> {
+    fn target(&self, mut node: Node, scope: &Scope, depth: usize) -> Option<String> {
         if node.kind() == "generic_function" {
             node = node.child_by_field_name("function")?;
         }
@@ -98,26 +163,45 @@ impl<'a> Analysis<'a> {
                 let owner = match receiver.kind() {
                     "self" => scope.owner.clone()?,
                     "identifier" => scope.bindings.get(self.text(receiver))?.clone()?,
-                    _ => self.infer(receiver, scope)?,
+                    _ => self.infer(receiver, scope, depth)?,
                 };
-                Some(join(&owner, self.text(node.child_by_field_name("field")?)))
+                Some(join(
+                    base(&owner),
+                    self.text(node.child_by_field_name("field")?),
+                ))
             }
             _ => None,
         }
     }
 
-    // Restrict inference to struct literals and conventional constructors.
-    fn infer(&self, value: Node, scope: &Scope) -> Option<String> {
+    fn infer(&self, value: Node, scope: &Scope, depth: usize) -> Option<String> {
         match value.kind() {
-            "struct_expression" => self.path(value.child_by_field_name("name")?, scope),
-            "call_expression" => {
-                let f = value.child_by_field_name("function")?;
-                if f.kind() != "scoped_identifier"
-                    || self.text(f.child_by_field_name("name")?) != "new"
-                {
-                    return None;
+            "struct_expression" => self.ty(value.child_by_field_name("name")?, scope),
+            "identifier" => scope.bindings.get(self.text(value))?.clone(),
+            "self" => scope.owner.clone(),
+            "call_expression" if depth < MAX_STEPS => {
+                let mut f = value.child_by_field_name("function")?;
+                let params = explicit_args(f, |n| self.path(n, scope));
+                if f.kind() == "generic_function" {
+                    f = f.child_by_field_name("function")?;
                 }
-                self.path(f.child_by_field_name("path")?, scope)
+                if f.kind() == "field_expression" {
+                    let owner = self.infer(f.child_by_field_name("value")?, scope, depth + 1)?;
+                    let key = join(base(&owner), self.text(f.child_by_field_name("field")?));
+                    return self.returns.resolve(&key, &owner, &params);
+                }
+                let key = self.target(f, scope, depth + 1)?;
+                let owner = f
+                    .child_by_field_name("path")
+                    .and_then(|p| self.ty(p, scope))
+                    .unwrap_or_default();
+                if self.returns.declares(&key) {
+                    self.returns.resolve(&key, &owner, &params)
+                } else if key.ends_with("::new") && !owner.is_empty() {
+                    Some(owner)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -236,7 +320,7 @@ impl<'a> Analysis<'a> {
                 &mut nested
             }
             "impl_item" => {
-                let owner = field("type").and_then(|t| self.ty(t, scope));
+                let owner = field("type").and_then(|t| self.path(t, scope));
                 nested = Scope {
                     module: scope.module.clone(),
                     owner,
@@ -292,7 +376,7 @@ impl<'a> Analysis<'a> {
             }
             "call_expression" => {
                 if let Some(mut f) = field("function") {
-                    let target = self.target(f, scope);
+                    let target = self.target(f, scope, 0);
                     if f.kind() == "generic_function" {
                         f = f.child_by_field_name("function").unwrap_or(f);
                     }
@@ -315,6 +399,12 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
+        if node.kind() == "source_file"
+            || (node.kind() == "declaration_list"
+                && node.parent().is_some_and(|p| p.kind() == "mod_item"))
+        {
+            self.signatures(node, scope);
+        }
         for child in node.named_children(&mut node.walk()) {
             if child.named_child_count() > 0 || node.kind() == "closure_parameters" {
                 self.walk(child, scope, depth + 1);
@@ -327,7 +417,7 @@ impl<'a> Analysis<'a> {
         {
             let ty = match field("type") {
                 Some(t) => self.ty(t, scope),
-                None => field("value").and_then(|v| self.infer(v, scope)),
+                None => field("value").and_then(|v| self.infer(v, scope, 0)),
             };
             Rc::make_mut(&mut scope.bindings).insert(self.text(pat), ty);
         }
@@ -337,6 +427,7 @@ impl<'a> Analysis<'a> {
         let mut result = Self {
             source,
             definitions: HashMap::new(),
+            returns: Returns::default(),
             calls: vec![],
         };
         result.walk(root, &mut Scope::default(), 0);

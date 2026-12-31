@@ -8,7 +8,7 @@
 - 修飾名の参照は呼び出しを対象とする。`self`、`cls`、`super()`、型注釈、クラスのインスタンス生成、変数や `self` の属性への代入を手掛かりにする。型が不明な値で上書きされた変数は、元の型との関連付けを解除する。
 - `import`、`from ... import`、別名、相対 import、パッケージの `__init__.py` を扱う。例えば vLLM の `from vllm import LLM` は、`vllm/__init__.py` の `TYPE_CHECKING` 内の宣言から `vllm/entrypoints/llm.py` に到達できる。条件分岐の実行可否は判定しない。
 - 継承関係と再公開は TypeScript と同じ検索処理を使う。派生クラスで同名メソッドを定義した場合はそのクラスで探索を止める。`super()` は判別できた最初の基底クラスを使う。
-- SQLite の既存の `ts_scopes` と `ts_edges` に blob ごとの情報を保存する。相対 import は検索対象のコミットのファイル配置から解決する。通常版と `--zstd` で、ファイル移動時の再解析が0件になること、GC 後の過去コミットでも参照先が正しいことをテストした。解析設定を tree-sitter-v12 に更新したため、旧版の索引は初回利用時に再構築される。
+- SQLite の既存の `ts_scopes` と `ts_edges` に blob ごとの情報を保存する。相対 import は検索対象のコミットのファイル配置から解決する。通常版と `--zstd` で、ファイル移動時の再解析が0件になること、GC 後の過去コミットでも参照先が正しいことをテストした。解析設定を tree-sitter-v20 に更新したため、旧版の索引は初回利用時に再構築される。
 
 ## Django と vLLM での実測（Phase A 前）
 
@@ -57,7 +57,7 @@
 
 Django では tests/model_fields/test_integerfield.py のクラス属性 `model = IntegerModel` と `instance = self.model(...)` を経由する呼び出しが増えた。vLLM では `self.model_update_group: PyNcclCommunicator | None` などの型注釈を利用できるようになった。表の5件について変更前の参照行はすべて残った。全候補の正解判定は行っていない。
 
-## Phase B での要素型と戻り値の追跡
+## 要素型と戻り値の追跡（v20）
 
 ```python
 async def submit(queue: list[Job], jobs: dict[str, Job]):
@@ -70,12 +70,12 @@ async def submit(queue: list[Job], jobs: dict[str, Job]):
 
 `fetch_job` が `async def fetch_job() -> Job` と宣言されていれば、`committags ref Job.run` で上記3行の呼び出しを探せる。
 
-- `list[T]`、`Sequence[T]`、`tuple[T, ...]` は添字と反復、`Iterable[T]`、`Iterator[T]`、`set[T]` は反復に対応する。`dict[K, V]` と `Mapping[K, V]` は添字と `.values()` の反復に V を使う。辞書自体を反復したキーには V を適用しない。要素型は解析中だけ保持する。
-- 関数・メソッドの明示的な戻り値型を1段たどる。`Self` は宣言クラスを指すものとして扱う。型注釈がないメソッドは、最後が `return self` で他に return や yield がない場合だけ同じ型を使う。
-- `async def` と `Awaitable[T]` は `await` したときに T を使う。同期呼び出しと区別するため、例えば `fetch_job()` と `await fetch_job()` を異なるキーで保存する。戻り値の関係には既存の `ts_edges` を利用する。通常版と `--zstd` で、宣言ファイルだけを変更したときの再解析が1件となり、過去コミットの検索結果も維持されることを確認した。
-- ネストしたコンテナ、コンテナを返す関数からの要素型の伝播、型引数の代入、派生型に応じた `Self` の置換は対象外。関数自体の再公開や継承によって呼び出し元の名前やパスが宣言と異なる場合も漏れ得る。
+- `list[T]`、`Sequence[T]`、`tuple[T, ...]` は添字と反復、`Iterable[T]`、`Iterator[T]`、`set[T]` は反復に対応する。`dict[K, V]` と `Mapping[K, V]` は添字と `.values()` の反復に V を使う。辞書自体を反復したキーには V を適用しない。関数から返されたコンテナでも要素型を使う。
+- 呼び出し、添字、反復、`await` を合計8段までたどる。同期メソッドの単純な `Self` は呼び出し側の型引数を保つ。型注釈がないメソッドは、最後が `return self` で他に return や yield がない場合だけ同じ型を使う。
+- `async def` と `Awaitable[T]` は `await` したときに T を使う。TypeScript と同じ `ts_scopes` の内部行に戻り値、親の型引数、呼び出し順を保存し、検索対象のコミットで照合する。通常版と `--zstd` で、宣言ファイルだけを変更したときの再解析が1件となり、過去コミットの検索結果も維持されることを確認した。
+- `Generic[T]` と `class Pair[A, B]` の単純な型引数を置換し、継承による引数順の変更にも対応する。ネストした標準コンテナや実引数からの型推論は対象外。関数自体の再公開や継承によって呼び出し元の名前やパスが宣言と異なる場合も漏れ得る。
 
-### Phase B 前後の比較
+### Phase B 前後の比較（v20 以前の測定）
 
 上記と同じコミットで再計測した。初回構築は各1回のため速度差は参考値。
 
@@ -97,5 +97,5 @@ async def submit(queue: list[Job], jobs: dict[str, Job]):
 ## 制約
 
 - 絶対 import の起点はリポジトリルートとする。任意の `sys.path` や `src` レイアウト、外部パッケージ、動的 import、`__all__` は解決しない。モジュール直下で import した名前は再公開の候補になる。
-- 大文字で始まる呼び出し先をコンストラクター候補として扱う。複数段の戻り値の連鎖、多重継承の厳密な探索順序、複雑な型注釈、実行時の属性追加や代入の分岐は解決できない。
+- 大文字で始まる呼び出し先をコンストラクター候補として扱う。8段を超える連鎖、多重継承の厳密な探索順序、複雑な型注釈、実行時の属性追加や代入の分岐は解決できない。
 - Django の `Model.objects.filter(...)` のようにマネージャーが介在する呼び出しは `QuerySet.filter` で漏れる。`ref filter` で広く探せる。派生型が多い `Model.save` の検索時間も改善の余地がある。

@@ -1,5 +1,5 @@
 //! Resolve TypeScript and Python imports at the paths in a single Git snapshot.
-mod ts_chains;
+mod chains;
 use crate::{Hits, lines, ts_workspace::Workspace};
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -296,9 +296,6 @@ impl Resolver<'_> {
             drop(rows);
             let mut next = Vec::new();
             for edge in self.edges(&name, true)? {
-                if edge.name.ends_with("()") && self.suffix.is_empty() {
-                    continue;
-                }
                 if (!edge.inherits || self.inherited())
                     && self
                         .imports
@@ -346,7 +343,7 @@ impl Resolver<'_> {
                 }
             }
         }
-        ts_chains::references(self, &seen, &mut hits)?;
+        chains::references(self, &seen, &mut hits)?;
         Ok(hits)
     }
 }

@@ -1,4 +1,5 @@
 //! Go names are relative to the declaring package or an explicit import path.
+use crate::type_resolution::{MAX_STEPS, Returns, base, explicit_args, named_type, result_type};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -64,6 +65,7 @@ impl Extractor {
             id,
             imports: HashMap::new(),
             bindings: Vec::new(),
+            returns: Returns::default(),
         };
         let package = root
             .named_children(&mut root.walk())
@@ -80,11 +82,22 @@ impl Extractor {
                 .into(),
             module: false,
         });
+        for child in root.named_children(&mut root.walk()) {
+            if child.kind() == "import_declaration" {
+                visitor.walk(child, 0)?;
+            }
+        }
+        for child in root.named_children(&mut root.walk()) {
+            if matches!(child.kind(), "function_declaration" | "method_declaration") {
+                visitor.signature(child);
+            }
+        }
         visitor.walk(root, 0)
     }
 }
 
 struct Visitor<'a, 't> {
+    returns: Returns,
     compressed: bool,
     source: &'a [u8],
     tags: &'t mut Tags,
@@ -138,10 +151,40 @@ impl<'a> Visitor<'a, '_> {
             .map(|(_, t)| t)
     }
     fn ty(&self, n: Node) -> Option<String> {
-        let mut n = unwrapped(n);
-        while n.kind() == "generic_type" {
-            n = unwrapped(n.child_by_field_name("type")?);
-        }
+        named_type(n, &[], 0, &|n| self.path(n))
+    }
+    fn signature(&mut self, n: Node) -> Option<()> {
+        let name = self.text(n.child_by_field_name("name")?);
+        let owner = match n.child_by_field_name("receiver") {
+            Some(r) => self.ty(r.named_child(0)?.child_by_field_name("type")?)?,
+            None => String::new(),
+        };
+        let key = if owner.is_empty() {
+            name.into()
+        } else {
+            format!("{}.{name}", base(&owner))
+        };
+        let result = n.child_by_field_name("result").and_then(|mut ty| {
+            if ty.kind() == "parameter_list" {
+                if ty.named_child_count() != 1 {
+                    return None;
+                }
+                let decl = ty.named_child(0)?;
+                if decl
+                    .children_by_field_name("name", &mut decl.walk())
+                    .count()
+                    > 1
+                {
+                    return None;
+                }
+                ty = decl.child_by_field_name("type")?;
+            }
+            result_type(n, ty, &owner, |t| self.path(t))
+        });
+        self.returns.insert(key, result);
+        Some(())
+    }
+    fn path(&self, n: Node) -> Option<String> {
         match n.kind() {
             "type_identifier" | "identifier" => Some(self.text(n).into()),
             "qualified_type" | "selector_expression" => {
@@ -160,7 +203,7 @@ impl<'a> Visitor<'a, '_> {
             _ => None,
         }
     }
-    fn infer(&self, n: Node) -> Option<String> {
+    fn infer(&self, n: Node, depth: usize) -> Option<String> {
         let mut n = unwrapped(n);
         if n.kind() == "unary_expression" && self.text(n.child_by_field_name("operator")?) == "&" {
             n = unwrapped(n.child_by_field_name("operand")?);
@@ -172,6 +215,30 @@ impl<'a> Visitor<'a, '_> {
                     && self.local("new").is_none() =>
             {
                 self.ty(n.child_by_field_name("arguments")?.named_child(0)?)
+            }
+            "call_expression" if depth < MAX_STEPS => {
+                let f = unwrapped(n.child_by_field_name("function")?);
+                match f.kind() {
+                    "identifier" if self.local(self.text(f)).is_none() => {
+                        self.returns
+                            .resolve(self.text(f), "", &explicit_args(n, |t| self.path(t)))
+                    }
+                    "index_expression" => {
+                        let name = f.child_by_field_name("operand")?;
+                        if name.kind() != "identifier" || self.local(self.text(name)).is_some() {
+                            return None;
+                        }
+                        let arg = self.ty(f.child_by_field_name("index")?)?;
+                        self.returns.resolve(self.text(name), "", &[arg])
+                    }
+                    "selector_expression" => {
+                        let owner = self.infer(f.child_by_field_name("operand")?, depth + 1)?;
+                        let method = self.text(f.child_by_field_name("field")?);
+                        self.returns
+                            .resolve(&format!("{}.{method}", base(&owner)), &owner, &[])
+                    }
+                    _ => None,
+                }
             }
             "identifier" => self.local(self.text(n))?.clone(),
             _ => None,
@@ -193,9 +260,9 @@ impl<'a> Visitor<'a, '_> {
                 }
             }
             "selector_expression" => self.ty(value)?,
-            _ => self.infer(value)?,
+            _ => self.infer(value, 0)?,
         };
-        Some(format!("{owner}.{method}"))
+        Some(format!("{}.{method}", base(&owner)))
     }
     fn bind(&mut self, n: Node) {
         let field = |k| n.child_by_field_name(k);
@@ -217,7 +284,7 @@ impl<'a> Visitor<'a, '_> {
                 let inferred = if field("type").is_some() {
                     ty.clone()
                 } else {
-                    value.and_then(|v| self.infer(v))
+                    value.and_then(|v| self.infer(v, 0))
                 };
                 (self.text(*name), inferred)
             })
@@ -270,7 +337,7 @@ impl<'a> Visitor<'a, '_> {
                         .and_then(|p| p.child_by_field_name("type"))
                         .and_then(|t| self.ty(t));
                     if let Some(owner) = owner {
-                        self.tag(name, true, Some(&format!("{owner}.{s}")))?;
+                        self.tag(name, true, Some(&format!("{}.{s}", base(&owner))))?;
                     } else if node.parent().is_some_and(|p| {
                         p.kind() == "source_file"
                             || (p.kind() == "type_declaration"
@@ -323,6 +390,9 @@ impl<'a> Visitor<'a, '_> {
             _ => {}
         }
         for child in node.named_children(&mut node.walk()) {
+            if child.kind() == "import_declaration" {
+                continue;
+            }
             if child.named_child_count() > 0 || child.kind() == "type_identifier" {
                 self.walk(child, depth + 1)?;
             }

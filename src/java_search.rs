@@ -2,13 +2,13 @@
 use crate::{
     Hits, Lookup, Search,
     scoped_search::{ACTIVE, LAYERS},
-    syntax::java::{erased, library_result},
+    syntax::java::library_result,
 };
 use anyhow::Result;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
-use crate::type_resolution::{arguments, instantiate};
+use crate::type_resolution::{arguments, base as erased, instantiate};
 
 enum Direction {
     Parents,

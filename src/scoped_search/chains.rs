@@ -1,10 +1,9 @@
-//! Follow annotated TypeScript results in the active snapshot. Only caller
+//! Follow annotated TypeScript and Python results in the active snapshot. Only caller
 //! sites ending in the requested member need to be evaluated.
 use super::{Edge, Item, Resolver};
 use crate::{
     Hits, lines,
-    syntax::typescript::INTERNAL,
-    type_resolution::{arguments, instantiate, substitute},
+    type_resolution::{INTERNAL, arguments, base, instantiate, substitute},
 };
 use anyhow::Result;
 use rusqlite::params;
@@ -12,10 +11,6 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
-
-fn base(ty: &str) -> &str {
-    ty.split('<').next().unwrap()
-}
 
 // Local names in a signature belong to the file declaring that signature.
 // Replace each named type with a query-local ID before substituting arguments
@@ -182,7 +177,11 @@ impl Chains {
     fn step(&mut self, r: &mut Resolver, ty: &str, op: &str) -> Result<Vec<String>> {
         let args = arguments(ty);
         let index = match (base(ty), base(op)) {
-            ("%Promise", "%await") | ("%Array", "%index" | "at" | "pop" | "shift") => Some(0),
+            ("%Mapping", "%values")
+            | ("%Sequence" | "%Mapping", "%index")
+            | ("%Sequence" | "%Iterable", "%element")
+            | ("%Promise", "%await")
+            | ("%Array", "%index" | "at" | "pop" | "shift") => Some(0),
             ("%Map", "get") => Some(1),
             ("%Array" | "%Set" | "%Iterator", "%element") => Some(0),
             ("%Map", "values" | "keys") => {
@@ -238,7 +237,7 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
         let file = Path::new(&caller);
         let mut recipe = row.get_ref(1)?.as_str()?.split(';');
         let mut types = vec![chains.names.bind(file, recipe.next().unwrap())];
-        for op in recipe.take(crate::syntax::typescript::MAX_STEPS) {
+        for op in recipe.take(crate::type_resolution::MAX_STEPS) {
             let op = if let Some((name, args)) = op.split_once('<') {
                 format!("{name}<{}", chains.names.bind(file, args))
             } else {

@@ -1,6 +1,9 @@
 //! Inspect file-local Rust call targets without modifying the tag index.
 #[path = "../src/syntax/rust_scopes.rs"]
 mod rust_scopes;
+#[allow(dead_code)]
+#[path = "../src/type_resolution.rs"]
+mod type_resolution;
 use anyhow::{Context, Result};
 use rust_scopes::{Analysis, parser};
 use tree_sitter::Parser;

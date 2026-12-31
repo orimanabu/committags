@@ -1,4 +1,5 @@
 //! Java declarations and syntactic receiver types, independent of the checkout.
+use crate::type_resolution::{MAX_STEPS, base as erased};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -93,13 +94,6 @@ fn join(prefix: &str, name: &str) -> String {
 
 fn short(path: &str) -> &str {
     path.rsplit('.').next().unwrap()
-}
-
-// '#' cannot occur in a Java identifier. Only the receiver and method names
-// are persisted, never argument expressions or a checkout-specific result.
-const MAX_STEPS: usize = 8;
-pub(crate) fn erased(ty: &str) -> &str {
-    ty.split('<').next().unwrap()
 }
 
 fn container(ty: &str) -> Option<&str> {

@@ -1,4 +1,5 @@
 //! Collect Python names and deferred module links without importing project code.
+use crate::type_resolution::{INTERNAL, MAX_STEPS, chain_site, split_arguments};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -47,7 +48,7 @@ impl Extractor {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Form<'a> {
     Direct,
     Sequence,
@@ -56,21 +57,13 @@ enum Form<'a> {
     Awaitable,
     // Keep the producer in the caller blob. Only a matching declaration in
     // the selected revision can turn its result into a concrete type.
-    Call { method: &'a str, awaited: bool },
-}
-
-fn result_key(owner: &str, method: &str, awaited: bool) -> String {
-    let prefix = if awaited { "await " } else { "" };
-    if method.is_empty() {
-        format!("{prefix}{owner}()")
-    } else {
-        format!("{prefix}{owner}.{method}()")
-    }
+    Call(Vec<&'a str>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct Target<'a> {
     form: Form<'a>,
+    args: String,
     source: String,
     name: &'a str,
 }
@@ -78,9 +71,27 @@ impl<'a> Target<'a> {
     fn local(name: &'a str) -> Self {
         Self {
             form: Form::Direct,
+            args: String::new(),
             source: String::new(),
             name,
         }
+    }
+    fn ty(&self) -> String {
+        if self.args.starts_with('@') {
+            self.args.clone()
+        } else if self.source.is_empty() {
+            format!("{}{}", self.name, self.args)
+        } else {
+            format!("{}|{}{}", self.name, self.source, self.args)
+        }
+    }
+    fn step(mut self, op: &'a str) -> Option<Self> {
+        match &mut self.form {
+            Form::Direct => self.form = Form::Call(vec![op]),
+            Form::Call(steps) if steps.len() < MAX_STEPS => steps.push(op),
+            _ => return None,
+        }
+        Some(self)
     }
     fn module(&self) -> String {
         if self.name.is_empty() {
@@ -95,6 +106,7 @@ impl<'a> Target<'a> {
 }
 
 struct Class<'a> {
+    params: Vec<&'a str>,
     name: &'a str,
     base: Option<Target<'a>>,
     fields: HashMap<&'a str, Target<'a>>,
@@ -162,6 +174,7 @@ impl<'a> Visitor<'a, '_> {
                 "*",
                 &Target {
                     form: Form::Direct,
+                    args: String::new(),
                     source: source.into(),
                     name: "*",
                 },
@@ -176,6 +189,7 @@ impl<'a> Visitor<'a, '_> {
                     alias.unwrap_or(name),
                     Target {
                         form: Form::Direct,
+                        args: String::new(),
                         source: source.into(),
                         name,
                     },
@@ -186,6 +200,7 @@ impl<'a> Visitor<'a, '_> {
                     alias.unwrap_or(root),
                     Target {
                         form: Form::Direct,
+                        args: String::new(),
                         source: if alias.is_some() { name } else { root }.into(),
                         name: "",
                     },
@@ -232,6 +247,16 @@ impl<'a> Visitor<'a, '_> {
         if matches!(text, "Self" | "typing.Self" | "typing_extensions.Self") {
             return Some(Target::local(self.class.as_ref()?.name));
         }
+        if let Some(i) = self
+            .class
+            .as_ref()
+            .and_then(|c| c.params.iter().position(|p| *p == text))
+        {
+            let mut slot = Target::local(text);
+            slot.args = format!("@{i}");
+            return Some(slot);
+        }
+        let mut type_args = String::new();
         let mut name = text;
         if let Some((head, args)) = text.strip_suffix(']').and_then(|t| t.split_once('[')) {
             name = head.trim();
@@ -278,7 +303,17 @@ impl<'a> Visitor<'a, '_> {
                     item.form = form;
                     return Some(item);
                 }
-                _ => {}
+                _ => {
+                    let values = split_arguments(args)
+                        .into_iter()
+                        .map(|arg| {
+                            self.annotation(arg, depth + 1)
+                                .filter(|t| t.form == Form::Direct)
+                                .map_or_else(|| "?".into(), |t| t.ty())
+                        })
+                        .collect::<Vec<_>>();
+                    type_args = format!("<{}>", values.join(","));
+                }
             }
         }
         let mut path = name.split('.');
@@ -293,9 +328,13 @@ impl<'a> Visitor<'a, '_> {
             }
             target = Target {
                 form: Form::Direct,
+                args: String::new(),
                 source: target.module(),
                 name: segment,
             };
+        }
+        if !type_args.is_empty() {
+            target.args = type_args;
         }
         Some(target)
     }
@@ -339,6 +378,9 @@ impl<'a> Visitor<'a, '_> {
                 iterable
             };
             let mut t = self.infer(expr, 0)?;
+            if matches!(t.form, Form::Call(_)) {
+                return t.step(if values { "%values" } else { "%element" });
+            }
             if !matches!(
                 (values, t.form),
                 (false, Form::Sequence | Form::Iterable) | (true, Form::Mapping)
@@ -397,13 +439,7 @@ impl<'a> Visitor<'a, '_> {
                 let mut t = self.infer(n.named_child(0)?, depth + 1)?;
                 t.form = match t.form {
                     Form::Awaitable => Form::Direct,
-                    Form::Call {
-                        method,
-                        awaited: false,
-                    } => Form::Call {
-                        method,
-                        awaited: true,
-                    },
+                    Form::Call(_) => return t.step("%await"),
                     _ => return None,
                 };
                 Some(t)
@@ -411,12 +447,17 @@ impl<'a> Visitor<'a, '_> {
             "subscript" => {
                 let mut t = self.infer(n.child_by_field_name("value")?, depth + 1)?;
                 match t.form {
+                    Form::Call(_) if n.child_by_field_name("subscript")?.kind() != "slice" => {
+                        return t.step("%index");
+                    }
                     Form::Sequence | Form::Mapping => {
                         if n.child_by_field_name("subscript")?.kind() != "slice" {
                             t.form = Form::Direct;
                         }
                     }
-                    Form::Direct if t.name.starts_with(char::is_uppercase) => {}
+                    Form::Direct if t.name.starts_with(char::is_uppercase) => {
+                        return self.annotation(self.text(n), depth + 1).or(Some(t));
+                    }
                     _ => return None,
                 }
                 Some(t)
@@ -434,6 +475,7 @@ impl<'a> Visitor<'a, '_> {
                 }
                 Some(Target {
                     form: Form::Direct,
+                    args: String::new(),
                     source: t.module(),
                     name,
                 })
@@ -443,12 +485,12 @@ impl<'a> Visitor<'a, '_> {
                 if self.text(f) == "super" {
                     return self.class.as_ref()?.base.clone();
                 }
-                let (mut t, method) = self.callee(f, depth + 1)?;
-                if !method.is_empty() || !t.name.starts_with(char::is_uppercase) {
-                    t.form = Form::Call {
-                        method,
-                        awaited: false,
-                    };
+                let (t, method) = self.callee(f, depth + 1)?;
+                if !method.is_empty() {
+                    return t.step(method);
+                }
+                if !t.name.starts_with(char::is_uppercase) {
+                    return t.step("%call");
                 }
                 Some(t)
             }
@@ -470,6 +512,9 @@ impl<'a> Visitor<'a, '_> {
                 return Some((field.clone(), ""));
             }
             let t = self.infer(object, depth + 1)?;
+            if matches!(t.form, Form::Call(_)) {
+                return Some((t, member));
+            }
             if t.form != Form::Direct {
                 return None;
             }
@@ -478,6 +523,7 @@ impl<'a> Visitor<'a, '_> {
                 return Some((
                     Target {
                         form: Form::Direct,
+                        args: String::new(),
                         source: t.module(),
                         name: member,
                     },
@@ -495,15 +541,10 @@ impl<'a> Visitor<'a, '_> {
             && let Some(t) = f
                 .child_by_field_name("object")
                 .and_then(|o| self.infer(o, 0))
-            && let Form::Call { method, awaited } = t.form
+            && let Form::Call(steps) = &t.form
         {
-            let producer = result_key(t.name, method, awaited);
-            self.site(
-                attr,
-                format!("{producer}.{}", self.text(attr)),
-                false,
-                t.source,
-            );
+            let (key, recipe) = chain_site(self.text(attr), &t.ty(), steps);
+            self.site(attr, key, false, recipe);
             return;
         }
         if let Some((t, member)) = self.callee(f, 0) {
@@ -533,19 +574,35 @@ impl<'a> Visitor<'a, '_> {
         let Some(t) = ty else {
             return;
         };
-        match t.form {
-            Form::Direct => {}
-            Form::Awaitable if !awaited => awaited = true,
-            _ => return,
-        }
         if t.name.is_empty() {
             return;
         }
-        let key = owner.map_or_else(
-            || result_key(name, "", awaited),
-            |class| result_key(class, name, awaited),
-        );
-        self.edge(&key, &t, false);
+        let mut ty = t.ty();
+        if owner.is_some()
+            && t.form == Form::Direct
+            && !awaited
+            && n.child_by_field_name("return_type").is_none_or(|r| {
+                matches!(
+                    self.text(r),
+                    "Self" | "typing.Self" | "typing_extensions.Self"
+                )
+            })
+        {
+            ty = "%this".into();
+        }
+        match t.form {
+            Form::Direct => {}
+            Form::Awaitable if !awaited => awaited = true,
+            Form::Sequence => ty = format!("%Sequence<{ty}>"),
+            Form::Mapping => ty = format!("%Mapping<{ty}>"),
+            Form::Iterable => ty = format!("%Iterable<{ty}>"),
+            _ => return,
+        }
+        if awaited {
+            ty = format!("%Promise<{ty}>");
+        }
+        let symbol = owner.map_or_else(|| name.to_owned(), |c| format!("{c}.{name}"));
+        self.site(n, format!("{INTERNAL}R{symbol}"), true, ty);
     }
 
     fn walk(&mut self, n: Node, depth: usize) {
@@ -575,26 +632,52 @@ impl<'a> Visitor<'a, '_> {
                 let name = self.text(id);
                 self.tag(id, true);
                 self.site(id, name.into(), true, String::new());
-                let mut base = None;
+                let generic = |text: &'a str| {
+                    let (head, _) = text.split_once('[')?;
+                    matches!(
+                        head,
+                        "Generic" | "typing.Generic" | "typing_extensions.Generic"
+                    )
+                    .then_some(&text[head.len()..])
+                };
+                let params = field("type_parameters")
+                    .map(|p| self.text(p))
+                    .or_else(|| {
+                        let bases = field("superclasses")?;
+                        bases
+                            .named_children(&mut bases.walk())
+                            .find_map(|n| generic(self.text(n)))
+                    })
+                    .and_then(|p| p.strip_prefix('[')?.strip_suffix(']'))
+                    .map(|args| split_arguments(args).into_iter().map(str::trim).collect())
+                    .unwrap_or_default();
+                // Resolve parent arguments in the child's type parameter scope.
+                let old = self.class.replace(Class {
+                    params,
+                    name,
+                    base: None,
+                    fields: HashMap::new(),
+                    level: self.functions,
+                });
                 if let Some(bases) = field("superclasses") {
                     for b in bases.named_children(&mut bases.walk()) {
+                        if generic(self.text(b)).is_some() {
+                            continue;
+                        }
                         if let Some(t) = self.infer(b, 0)
                             && t.form == Form::Direct
                             && !t.name.is_empty()
                         {
+                            if !t.args.is_empty() {
+                                self.site(id, format!("{INTERNAL}P{name}"), true, t.ty());
+                            }
                             self.edge(name, &t, true);
-                            base.get_or_insert(t);
+                            self.class.as_mut().unwrap().base.get_or_insert(t);
                         }
                     }
                     self.walk(bases, depth + 1);
                 }
                 self.bind(name, Some(Target::local(name)));
-                let old = self.class.replace(Class {
-                    name,
-                    base,
-                    fields: HashMap::new(),
-                    level: self.functions,
-                });
                 self.bindings.push(HashMap::new());
                 if let Some(body) = field("body") {
                     self.class_body(body, depth + 1);

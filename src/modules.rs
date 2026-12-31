@@ -81,7 +81,7 @@ impl Link {
                 interface,
             } => {
                 let child = java_type(db, &child)?;
-                let base = java_type(db, crate::syntax::java::erased(&parent))?;
+                let base = java_type(db, crate::type_resolution::base(&parent))?;
                 if parent.contains('<') {
                     db.prepare_cached("INSERT OR IGNORE INTO java_bindings VALUES(?,?,?,?)")?
                         .execute(params![child, base, blob, parent])?;

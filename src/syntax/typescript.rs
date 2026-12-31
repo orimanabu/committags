@@ -1,4 +1,5 @@
 //! Share one TypeScript syntax tree between the stock tag query and lexical analysis.
+use crate::type_resolution::{INTERNAL, MAX_STEPS, chain_site};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -95,11 +96,6 @@ impl Extractor {
     }
 }
 
-// Reserved ts_scopes keys keep deferred operations separate from ordinary
-// TypeScript and Python sites. Source paths remain relative to their own blob.
-pub(crate) const INTERNAL: char = '\x1b';
-pub(crate) const MAX_STEPS: usize = 8;
-
 #[derive(Clone)]
 struct Target<'a> {
     // Empty source means the current file. An empty name with no arguments
@@ -181,10 +177,7 @@ impl<'a> Visitor<'a> {
             if !member {
                 return Ok(());
             }
-            (
-                format!("{INTERNAL}C{}", self.text(n)),
-                format!("{};{}", target.ty(), target.steps.join(";")),
-            )
+            chain_site(self.text(n), &target.ty(), &target.steps)
         } else {
             if target.name.starts_with(['%', '@', '^', '?']) {
                 return Ok(());

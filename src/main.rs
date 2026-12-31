@@ -250,7 +250,7 @@ impl Search<'_> {
             return self.lookup(symbol, def, Lookup::Normal);
         }
         if symbol.contains([
-            syntax::typescript::INTERNAL,
+            type_resolution::INTERNAL,
             syntax::FILE_ITEM,
             syntax::SUFFIX,
             syntax::go::GO,

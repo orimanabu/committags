@@ -80,7 +80,7 @@ committags ref LLM.generate
 committags --rev HEAD~1 def 'vllm/entrypoints/llm.py#LLM.generate'
 ```
 
-`クラス名.メソッド名` で宣言と呼び出しを検索します。定義ファイルのリポジトリ相対パスを `#` の前に付けると同名の定義を区別できます。モジュール直下の関数も `pkg/core.py#helper` と指定できます。`Optional[T]`、`T | None`、文字列の型注釈、クラス属性と `__init__` の代入も参照先の推定に使います。コンテナの要素型や、関数・メソッドの戻り値型（`Self`、`await` を含む）を1段たどります。動的に決まる呼び出し先も広く探すには `committags ref generate` のように単純名を使います。[仕組み・制約・Django と vLLM での実測](docs/python-scopes.md)
+`クラス名.メソッド名` で宣言と呼び出しを検索します。定義ファイルのリポジトリ相対パスを `#` の前に付けると同名の定義を区別できます。モジュール直下の関数も `pkg/core.py#helper` と指定できます。`Optional[T]`、`T | None`、文字列の型注釈、クラス属性と `__init__` の代入も参照先の推定に使います。コンテナの要素型や関数・メソッドの戻り値型を最大8段たどります。`Self`、`await`、`Generic[T]` や `class Box[T]` の型引数にも対応します。動的に決まる呼び出し先も広く探すには `committags ref generate` のように単純名を使います。[仕組み・制約・Django と vLLM での実測](docs/python-scopes.md)
 
 ### TypeScript の修飾名検索（実験的）
 
@@ -103,7 +103,7 @@ committags ref k8s.io/kubernetes/pkg/kubelet.NewMainKubelet
 committags --rev HEAD~1 def k8s.io/api/core/v1.Pod.DeepCopyInto
 ```
 
-型名・パッケージ名・import パスをドットで連結します。`A.B` では型 A のメソッドとパッケージ A の関数・型を両方探します。同名パッケージを区別するには完全な import パスを使います。ポインタやジェネリックのレシーバーも `Job.Run` のように指定します。Go のツールチェーンや LSP は不要です。
+型名・パッケージ名・import パスをドットで連結します。`A.B` では型 A のメソッドとパッケージ A の関数・型を両方探します。同名パッケージを区別するには完全な import パスを使います。ポインタやジェネリックのレシーバーも `Job.Run` のように指定します。同一ファイルの関数・メソッドは単一の戻り値を最大8段たどり、レシーバーや関数の明示的な型引数を使います。Go のツールチェーンや LSP は不要です。
 
 `ref` は型注釈、構造体リテラル、`new(T)`、import 別名などから候補を絞ります。インターフェース経由の呼び出しには宣言されたインターフェース名を使ってください。呼び出し先の型が不明な場合は `ref Run` のような単純名で広く検索できます。[仕組み・制約・Kubernetes での実測](docs/go-scopes.md)
 
@@ -116,7 +116,7 @@ committags --rev HEAD~1 ref 'left::Job::run'
 committags def 'crate::arch::aarch64::vm::KvmVm::new'
 ```
 
-Tree-sitter は固有メソッドやインラインモジュールの関数を修飾名でも索引化します。呼び出し側では明示パス、`self`、`Self`、型注釈、単純な `use` と別名、構造体リテラルや `T::new()` から推定した型を使います。同じ修飾名の定義が対象 tree にある場合に参照候補を返します。
+Tree-sitter は固有メソッドやインラインモジュールの関数を修飾名でも索引化します。呼び出し側では明示パス、`self`、`Self`、型注釈、単純な `use` と別名、構造体リテラルや `T::new()` から推定した型を使います。同一ファイルの関数・固有メソッドは明示された戻り値を最大8段たどり、型引数や `Self` を置換します。`T::new()` にも宣言された戻り値があれば優先します。同じ修飾名の定義が対象 tree にある場合に参照候補を返します。
 
 定義をモジュールで限定するには `def 'crate::foo::Job::run'` を使います。対象リビジョンの各クレートルートから `mod foo;` をたどり、`foo.rs`、`foo/mod.rs`、明示的な `#[path = "..."]` を解決します。`Cargo.toml` はターゲットの検出用に索引化します。Cargo の実行は不要です。`crate::` を省略すると従来のファイル内の修飾名にも一致します。複数のクレートや cfg 分岐で同じ名前があれば全候補を返します。
 

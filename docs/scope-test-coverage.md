@@ -13,8 +13,8 @@ cargo test --locked --example rust_scopes
 
 - [既存の CLI テスト](../tests/tree_sitter.rs) は履歴、差分更新、GC、従来の単純名検索も検証する。[Rust の試作](../examples/rust_scopes.rs) では同一ファイル内での候補の一意性も検証する。
 - [追加の CLI テスト](../tests/tree_sitter/scope_cases.rs) は通常 SQLite と `--zstd` の両方で実行する。`check(op, symbol, expected)` は期待する出力との完全一致を調べる。空の期待値は、同名の別定義やスコープ外の参照を返していないかの検証にも使う。
-- `known_gaps` の付いた13テストに、21件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
-- 例えば `rust_known_gaps_receiver_inference_and_function_values` の `Job::new()` は実際には Other を返す。現在は15行目を Job に誤って含め、Other から落とす。両方の検索結果を検証するので片側だけの修正も検出できる。
+- `known_gaps` の付いた13テストに、20件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
+- 例えば `rust_known_gaps_receiver_inference_and_function_values` の `Job::new()` は Other を返す。v20 では15行目を Other に含め、Job から除外する。両方の検索結果を検証するので片側だけの修正も検出できる。
 - 出力が変わると、テストは理由、検索語、圧縮の有無、改善後の期待値を表示して失敗する。改善したら該当の `gap` を `check` に移す。一部だけ改善した場合は、直った行を確認して `current` を更新し、残る差と理由を保つ。既知の差がなくなったケースはテスト名から `known_gaps` を外す。
 
 ## Rust
@@ -30,7 +30,8 @@ cargo test --locked --example rust_scopes
 | パス | `generic_receivers_and_nested_imports`、`imports_resolve_calls_within_the_selected_crate_and_revision` | 型引数を持つレシーバー、入れ子の use、別名、同じ blob を持つ別クレート |
 | 同名候補 | `qualified_names_keep_ambiguous_suffixes_and_require_live_definitions`、`suffix_lookup_keeps_boundaries_and_merges_lines` | 末尾名の境界、複数定義、行の重複、定義削除 |
 | 起点と履歴 | `modules_follow_manifest_and_revision_without_checkout`、`parent_changes_and_cfg_paths_survive_gc`、`cargo_targets_respect_discovery_flags_and_explicit_paths` | lib、bin、example、bench、build、検出無効化、mod.rs、path、cfg の複数候補、GC |
-| 既知の差 | `known_gaps_receiver_inference_and_function_values` | new の戻り値、Deref、タプル分解、関数値 |
+| 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・固有メソッド、Self、入れ子の型引数、明示的な型引数、async の除外 |
+| 既知の差 | `known_gaps_receiver_inference_and_function_values` | new の戻り値を検証。未対応は Deref、タプル分解、関数値 |
 | 既知の差 | `known_gaps_globs_reexports_and_macro_expansion`、`known_gaps_cfg_attr_and_include` | ワイルドカード、再公開、マクロ、cfg_attr、include! |
 | 既知の差 | `known_gaps_trait_dispatch_and_cross_file_super` | trait 選択、別ファイルからの super |
 
@@ -44,7 +45,8 @@ cargo test --locked --example rust_scopes
 | 履歴 | `module_paths_follow_snapshots_and_interface_receivers` | 入れ子の go.mod、同じ blob、module 行だけの変更、GC と過去リビジョン |
 | パス | `vendor_copies_range_and_initializer_scope`、`no_manifest_relative_paths_and_ambiguous_short_names` | vendor、go.mod なし、パッケージ名と型名の衝突、変数コピー、複数の短い変数宣言 |
 | スコープ | `control_flow_shadows_and_restores_receivers` | if、range、関数リテラル、switch、組み込み new の遮蔽、単純名での検索 |
-| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、埋め込み、フィールド、関数の戻り値、メソッド値 |
+| 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・メソッド、ポインタ、名前付き戻り値、型引数、複数戻り値の除外 |
+| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、埋め込み、フィールド、メソッド値 |
 | 既知の差 | `known_gaps_import_names_and_build_constraints` | ドット import、末尾とパッケージ名の不一致、ビルドタグ |
 | 既知の差 | `known_gaps_workspace_replacement_and_range_elements` | go.work の replace、range の要素型 |
 
@@ -86,3 +88,7 @@ cargo test --locked --example rust_scopes
 `typed_interface_calls_stay_on_the_declared_interface` では Go・TypeScript・Java のインターフェース経由の呼び出しが宣言側に残り、具象型の検索に混入しないことを確認する。同じリポジトリで Go・TypeScript・Python・Java の `Job.Run` が合流し、パッケージや定義ファイル指定で分離できることも検証する。
 
 今回の対象は過去の実装と資料に登場した主要な構文の代表例。コンパイラとの全件照合、外部依存のバージョン選択、生成コード、すべてのビルド設定や構文の組み合わせ、再帰深度の上限、実リポジトリの性能値はこのテスト群では検証していない。
+
+## Python の戻り値と型引数
+
+`python_return_chains_across_modules` は別モジュールの宣言、await、添字、反復、8段の上限を検証する。`python_generic_returns_keep_argument_origins` は Generic、クラスの型パラメーター、同名型、親の型引数の並べ替えを扱う。宣言だけの変更と過去の検索は `python_return_types_self_and_await_follow_revision` で検証する。

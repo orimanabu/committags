@@ -146,13 +146,13 @@ fn use_job(w: Wrapper, pair: (Job, Job)) {
                 "lib.rs:15\nlib.rs:16\nlib.rs:18\nlib.rs:19\nlib.rs:21\n",
             );
             c.gap(
-                "new, Deref, tuple bindings and function values",
+                "Deref, tuple bindings and function values",
                 "ref",
                 "Job::run",
-                "lib.rs:15\nlib.rs:21\n",
+                "lib.rs:21\n",
                 "lib.rs:16\nlib.rs:18\nlib.rs:19\nlib.rs:21\n",
             );
-            c.gap("new returns Other", "ref", "Other::run", "", "lib.rs:15\n");
+            c.check("ref", "Other::run", "lib.rs:15\n");
         },
     );
 }
@@ -269,10 +269,10 @@ func use(j Job, a Alias, e Embedded, h Holder) {
         |c| {
             c.check("def", "jobs.Job.Run", "jobs.go:3\n");
             c.gap(
-                "type aliases, promoted methods, fields, return types and method values",
+                "type aliases, promoted methods, fields and method values",
                 "ref",
                 "jobs.Job.Run",
-                "jobs.go:9\n",
+                "jobs.go:9\njobs.go:13\n",
                 "jobs.go:9\njobs.go:10\njobs.go:11\njobs.go:12\njobs.go:13\njobs.go:14\n",
             );
         },
@@ -1911,6 +1911,186 @@ function use(j: Job, f: Other, map: Map<string, Job>) {
         )],
         |c| {
             c.check("ref", "Job.run", "test.ts:6\ntest.ts:10\n");
+        },
+    );
+}
+
+#[test]
+fn go_local_return_chains_and_type_arguments() {
+    fixture(
+        &[(
+            "jobs.go",
+            r#"package jobs
+type Job struct{}
+func (Job) Run() {}
+type Other struct{}
+func (Other) Run() {}
+func use(box Pair[Other, Job]) {
+    build().Next().Run()
+    b := box.Second()
+    b.Run()
+    box.First().Run()
+    nested().Second().First().Run()
+    multi().Run()
+    build := func() Other { return Other{} }
+    build().Run()
+}
+func build() *Job { return &Job{} }
+func (j *Job) Next() (result *Job) { return j }
+type Pair[A,B any] struct { a A; b B }
+func (p Pair[X,Y]) Second() Y { return p.b }
+func (p Pair[X,Y]) First() X { return p.a }
+func nested() Pair[Other,Pair[Job,Other]] { panic(0) }
+func multi() (Job,error) { panic(0) }
+func makeT[T any]() T { panic(0) }
+func explicit() {
+    makeT[Job]().Run()
+    makeT[Other]().Run()
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "jobs.Job.Run",
+                "jobs.go:7\njobs.go:9\njobs.go:11\njobs.go:25\n",
+            );
+            c.check("ref", "jobs.Other.Run", "jobs.go:10\njobs.go:26\n");
+            c.check("ref", "jobs.Pair.First", "jobs.go:10\njobs.go:11\n");
+        },
+    );
+}
+
+#[test]
+fn rust_local_return_chains_and_type_arguments() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job;
+impl Job { fn run(&self) {} }
+struct Other;
+impl Other { fn run(&self) {} }
+fn use_it(pair: Pair<Other, Job>) {
+    build().next().run();
+    let b = pair.second();
+    b.run();
+    pair.first().run();
+    nested().second().first().run();
+    let build = || Other;
+    build().run();
+    pending().run();
+}
+fn build() -> Job { Job }
+impl Job { fn next(&self) -> &Self { self } }
+struct Pair<A,B>(A,B);
+impl<X,Y> Pair<X,Y> {
+    fn first(&self) -> &X { &self.0 }
+    fn second(&self) -> &Y { &self.1 }
+}
+fn nested() -> Pair<Other,Pair<Job,Other>> { todo!() }
+async fn pending() -> Job { Job }
+fn make<T>() -> T { todo!() }
+fn explicit() {
+    make::<Job>().run();
+    make::<Other>().run();
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "Job::run",
+                "lib.rs:6\nlib.rs:8\nlib.rs:10\nlib.rs:26\n",
+            );
+            c.check("ref", "Other::run", "lib.rs:9\nlib.rs:27\n");
+            c.check("ref", "Pair::first", "lib.rs:9\nlib.rs:10\n");
+        },
+    );
+}
+
+#[test]
+fn python_return_chains_across_modules() {
+    fixture(
+        &[
+            (
+                "models.py",
+                r#"class Job:
+    def run(self): pass
+    def then(self) -> Self: return self
+class Builder:
+    def build(self) -> Job: ...
+    async def jobs(self) -> list[Job]: ...
+    def mapping(self) -> dict[str, Job]: ...
+"#,
+            ),
+            (
+                "factory.py",
+                "from models import Builder\ndef make() -> Builder: ...\n",
+            ),
+            (
+                "client.py",
+                r#"from factory import make as create
+async def use():
+    create().build().then().run()
+    (await create().jobs())[0].run()
+    create().mapping()["one"].run()
+    for j in await create().jobs():
+        j.run()
+    create().jobs()[0].run()
+    create().mapping().run()
+    create().build().then().then().then().then().then().then().run()
+    create().build().then().then().then().then().then().then().then().run()
+    for j in create().mapping().values():
+        j.run()
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "models.py#Job.run",
+                "client.py:3\nclient.py:4\nclient.py:5\nclient.py:7\nclient.py:10\nclient.py:13\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn python_generic_returns_keep_argument_origins() {
+    fixture(
+        &[
+            (
+                "boxes.py",
+                r#"from typing import Generic, Self, TypeVar
+T = TypeVar("T")
+class Box(Generic[T]):
+    def get(self) -> T: ...
+    def again(self) -> Self: return self
+class Pair[A, B]:
+    def second(self) -> B: ...
+class Job:
+    def run(self): ...
+class Jobs(Box[Job]): pass
+class Swapped[A,B](Pair[B,A]): pass
+"#,
+            ),
+            (
+                "use.py",
+                r#"from boxes import Box, Pair, Jobs, Swapped
+class Job:
+    def run(self): ...
+def use(pair: Pair[Job, Box[Job]], boxes: Jobs, raw: Box):
+    pair.second().again().get().run()
+    Box[Job]().get().run()
+    boxes.get().run()
+    raw.get().run()
+    Swapped[Job, Jobs]().second().run()
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "use.py#Job.run", "use.py:5\nuse.py:6\nuse.py:9\n");
+            c.check("ref", "boxes.py#Job.run", "use.py:7\n");
         },
     );
 }
