@@ -13,7 +13,7 @@ cargo test --locked --example rust_scopes
 
 - [既存の CLI テスト](../tests/tree_sitter.rs) は履歴、差分更新、GC、従来の単純名検索も検証する。[Rust の試作](../examples/rust_scopes.rs) では同一ファイル内での候補の一意性も検証する。
 - [追加の CLI テスト](../tests/tree_sitter/scope_cases.rs) は通常 SQLite と `--zstd` の両方で実行する。`check(op, symbol, expected)` は期待する出力との完全一致を調べる。空の期待値は、同名の別定義やスコープ外の参照を返していないかの検証にも使う。
-- `known_gaps` の付いた14テストに、23件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
+- `known_gaps` の付いた13テストに、21件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
 - 例えば `rust_known_gaps_receiver_inference_and_function_values` の `Job::new()` は実際には Other を返す。現在は15行目を Job に誤って含め、Other から落とす。両方の検索結果を検証するので片側だけの修正も検出できる。
 - 出力が変わると、テストは理由、検索語、圧縮の有無、改善後の期待値を表示して失敗する。改善したら該当の `gap` を `check` に移す。一部だけ改善した場合は、直った行を確認して `current` を更新し、残る差と理由を保つ。既知の差がなくなったケースはテスト名から `known_gaps` を外す。
 
@@ -60,8 +60,10 @@ cargo test --locked --example rust_scopes
 | 戻り値 | `explicit_returns_follow_the_declaring_revision` | 関数・メソッドの型、as、呼び出し元を変更せずに宣言だけ変更 |
 | パッケージと別名 | `package_exports_and_local_aliases`、`tsconfig_extends_and_ordered_paths` | exports のルート・サブパス・条件、パッケージをまたぐ継承と再公開、JSONC、extends、baseUrl、paths の優先順位 |
 | 設定の境界と履歴 | `workspace_duplicates_cycles_and_path_boundaries`、`workspace_resolution_follows_config_only_deltas` | 同名パッケージ、循環設定、パッケージ外への逸脱、設定だけの差分、過去リビジョンと GC |
-| 既知の差 | `known_gaps_inferred_generic_async_and_chained_returns` | 暗黙の戻り値、型引数、await、複数段、Union、関数値 |
-| 既知の差 | `known_gaps_reexported_return`、`known_gaps_inherited_results_and_anonymous_default` | 再公開・継承経由の戻り値、匿名 default クラス |
+| 既知の差 | `known_gaps_inferred_generic_async_and_chained_returns` | 暗黙の戻り値、実引数からの型推論、Union、関数値 |
+| 戻り値の連鎖 | `chains_await_and_collections`、`chain_boundaries_and_overrides` | await、コンテナ、8段の上限、同名型、オーバーライド |
+| 型引数 | `reexported_return`、`generic_origins_and_inherited_returns`、`deferred_generic_changes_follow_snapshots` | 再公開、継承、型引数の順序と宣言元、差分更新と GC |
+| 既知の差 | `known_gaps_inherited_results_and_anonymous_default` | 継承経由の戻り値を検証。匿名 default クラスが未解決 |
 | 既知の差 | `known_gaps_overload_selection_and_mixins`、`known_gaps_unexported_namespace_and_static_instance_collision` | オーバーロードの誤検出、Mixin、非公開 namespace。static とインスタンスの同名候補が混在する挙動も確認 |
 
 ## Java

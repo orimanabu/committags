@@ -11,6 +11,7 @@ mod scoped_search;
 mod snapshot;
 mod syntax;
 mod ts_workspace;
+mod type_resolution;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use parser::{Blob, output};
@@ -249,6 +250,7 @@ impl Search<'_> {
             return self.lookup(symbol, def, Lookup::Normal);
         }
         if symbol.contains([
+            syntax::typescript::INTERNAL,
             syntax::FILE_ITEM,
             syntax::SUFFIX,
             syntax::go::GO,

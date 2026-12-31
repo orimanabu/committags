@@ -4,7 +4,7 @@ pub(crate) mod java;
 mod python;
 mod rust;
 pub(crate) mod rust_scopes;
-mod typescript;
+pub(crate) mod typescript;
 use crate::parser::{Blob, BlobReader, Tags};
 use anyhow::{Context, Result};
 use std::{
@@ -84,7 +84,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v18\n");
+    let mut key = String::from("tree-sitter-v19\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);

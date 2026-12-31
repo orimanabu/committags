@@ -1,4 +1,5 @@
 //! Resolve TypeScript and Python imports at the paths in a single Git snapshot.
+mod ts_chains;
 use crate::{Hits, lines, ts_workspace::Workspace};
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -345,6 +346,7 @@ impl Resolver<'_> {
                 }
             }
         }
+        ts_chains::references(self, &seen, &mut hits)?;
         Ok(hits)
     }
 }

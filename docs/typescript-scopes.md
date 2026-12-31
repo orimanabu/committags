@@ -19,7 +19,7 @@
 
 リポジトリ外のパッケージ、Mixin や動的な継承、戻り値型の省略時の推論には未対応。複数の候補ファイルがある場合の優先順位もコンパイラとは異なる。修飾名でのメソッド参照は呼び出し式を対象とするため、関数値として渡した箇所などは漏れる。型名の衝突などによる誤検出もあり得る。
 
-解析設定を tree-sitter-v13 に更新したため、旧版からの初回利用時には索引を再構築する。`--zstd` でも追加の表は SQLite に保存し、行番号列をパックする。追加の表自体には zstd を適用しない。
+解析設定を tree-sitter-v19 に更新したため、旧版からの初回利用時には索引を再構築する。`--zstd` でも追加の表は SQLite に保存し、行番号列をパックする。追加の表自体には zstd を適用しない。
 
 ## パッケージ名とパス別名の解決
 
@@ -89,7 +89,39 @@ committags ref 'src/vs/base/common/observableInternal/reactions/autorun.ts#autor
 
 初回構築は11.69秒から11.42秒（各1回）、DB は73.51 MiB から76.20 MiB（約3.7%増）。初回構築の差は小さく、高速化の判断には反復測定が必要。派生型が多い場合に備え、ワイルドカードの転送元パスは検索ごとに一度だけ展開する。
 
-## 明示された戻り値型の利用
+## 明示された戻り値型の利用（初期実装の記録）
+
+```typescript
+class URI {
+    static file(path: string): URI { return new URI(); }
+    with() {}
+}
+
+URI.file("a").with();
+const uri = URI.file("b");
+uri.with();
+```
+
+`committags ref URI.with` で両方の呼び出しを検索できる。関数やメソッドの戻り値型を1段だけたどる。変数やクラスフィールドへの代入、直接の相対 import とその別名、`as` による型アサーション、`satisfies` の左辺も扱う。
+
+宣言側は `ts_edges` に `URI.file()` から `URI` への関係を保存する。呼び出し側は `ts_scopes` に `URI.file().with` と呼び出し元から見た import 元を保存する。型を検索時に結び付けるので、宣言ファイルだけを変更した場合に呼び出し元を再解析せず、変更前後で異なる型を検索できる。通常版と `--zstd` で差分更新と過去コミットの検索をテストした。
+
+### VS Code での追加計測
+
+上記と同じコミットで、追加実装の直前と直後を比較した。定義ファイルを指定した `ref` の行数と、変更後の CLI 実行時間（ウォームアップ後5回の中央値）を示す。
+
+| 対象 | 追加前 | 追加後 | 検索時間 |
+|---|---:|---:|---:|
+| Disposable._register | 0 | 19,214 | 104.50 ms |
+| Disposable.dispose | 0 | 1,191 | 52.25 ms |
+| autorun | 9 | 2,036 | 17.36 ms |
+| URI.parse | 14,369 | 14,369 | 24.01 ms |
+
+`Disposable._register` は2,921ファイルにヒットした。19,209行は Git 上で `this._register(` を含み、残り5行には `super._register(t)` などがある。`autorun` は observableInternal/index.ts と observable.ts 経由の呼び出しを含む824ファイルにヒットし、全行が `autorun(` を含んでいた。文字列の一致のみで参照先の正しさは保証できない。
+
+初回構築は11.69秒から11.42秒（各1回）、DB は73.51 MiB から76.20 MiB（約3.7%増）。初回構築の差は小さく、高速化の判断には反復測定が必要。派生型が多い場合に備え、ワイルドカードの転送元パスは検索ごとに一度だけ展開する。
+
+## 明示された戻り値型の利用（初期実装の記録）
 
 ```typescript
 class URI {
@@ -207,3 +239,47 @@ LangChain.js の同じ HEAD を変更せず、対応前と同じ方法で再計�
 相対パス以外の import 元と設定情報を保存するため、DB は通常版で約31%、圧縮版で約42%増えた。初回構築は2,442エントリー、解析した blob は2,326件。HEAD~1 に切り替えると package.json の変更が対象となり、再解析は1件。HEAD に戻ると両形式で再解析は0件だった。
 
 VS Code の同じ HEAD でも通常版を再測定した。初回構築は11.40秒、DB は85.54 MiB。定義ファイルを指定した `Disposable._register` は19,214行、`autorun` は2,036行、`URI.parse` は14,369行。設定情報の読み込みはパッケージ名による解決が必要になるまで遅らせたが、大規模な tree で設定とファイル一覧を読むコストは残る。例えば `URI.parse` の ref は76.13 ms だった。
+
+## メソッドチェーンと型引数（T1〜T4、v19）
+
+- 検索するメソッドの受け手を決めるために、呼び出し、添字、`await` などを合計8段まで追跡する。`this` を返す場合は呼び出し元の型を引き継ぐ。
+- `await` は Promise と PromiseLike の型引数を使う。配列の添字や `at`、Map の `get`、Set の反復なども要素型を使う。
+- `Box<Job>.get()` の宣言が `get(): T` なら、T に Job を代入する。関数とメソッドの明示的な型引数にも対応する。型引数の分割と置換処理は Java と共有する。
+- クラスやインターフェースの `extends` に沿って型引数を置き換える。親子での引数順の変更、再公開、呼び出し元と宣言元で異なる同名型を扱う。
+
+既存の `ts_scopes` に戻り値、親の型引数、呼び出しの各操作を内部行として保存する。検索時に末尾のメンバー名で候補を絞り、対象コミットの宣言と import を照合する。宣言だけの変更では呼び出し元の再解析は不要。v19 への移行時には索引の再構築が必要。
+
+戻り値の型注釈がない関数、実引数からの型引数の推論、Union 型、オーバーロードの選択には未対応。複数の戻り値候補があると誤検出し得る。
+
+## VS Code と LangChain.js での比較（T5）
+
+`209630e` と変更後を release ビルドで比較した。VS Code は `2b340e82846d`、LangChain.js は `07dcbf89cd19`。各条件で新規ローカルクローンを使い、初回 index の CLI 時間と直後の SQLite 本体サイズを1回測定した。
+
+| 対象 | 初回 秒（前 → 後） | MiB（前 → 後） |
+|---|---:|---:|
+| VS Code | 11.63 → 12.96 | 85.63 → 90.07 |
+| VS Code --zstd | 11.29 → 12.71 | 64.17 → 68.71 |
+| LangChain.js | 0.92 → 0.98 | 3.78 → 4.06 |
+| LangChain.js --zstd | 0.90 → 1.06 | 3.04 → 3.25 |
+
+変更後に HEAD~1 を索引化すると VS Code では3件、LangChain.js では1件を解析し、HEAD に戻すと両方とも0件だった。以下は通常版での CLI 起動と出力取得を含む測定。各検索を1回ウォームアップして3回の中央値を取った。URI は `src/vs/base/common/uri.ts#` を付けた。
+
+| ref | 候補行数（前 → 後） | ms（前 → 後） |
+|---|---:|---:|
+| ChatPromptTemplate.fromMessages | 226 → 226 | 22.76 → 19.39 |
+| PromptTemplate.fromTemplate | 161 → 161 | 18.14 → 19.48 |
+| RunnableSequence.from | 74 → 74 | 20.98 → 18.41 |
+| BaseChatModel.invoke | 334 → 362 | 35.83 → 51.83 |
+| ChatOpenAI.invoke | 130 → 130 | 23.01 → 43.73 |
+| Runnable.pipe | 223 → 265 | 114.21 → 102.16 |
+| PromptTemplate.format | 42 → 42 | 19.3 → 21.76 |
+| AIMessage.toDict | 1 → 1 | 42.67 → 30.7 |
+| Runnable.invoke | 157 → 533 | 30.57 → 37.44 |
+| URI.with | 994 → 1047 | 47.3 → 49.15 |
+| URI.toString | 14252 → 15247 | 70.49 → 101.11 |
+| URI.parse | 14369 → 14369 | 69.58 → 57.85 |
+| Emitter.fire | 2198 → 2228 | 40.84 → 93.51 |
+| DisposableStore.add | 17185 → 17191 | 63.89 → 104.74 |
+| CancellationTokenSource.dispose | 513 → 525 | 39.88 → 83.97 |
+
+15語の def と ref で既存の候補行の欠落はなく、変更後の通常版と --zstd の出力も一致した。VS Code の `src/vs/base/test/common/glob.test.ts` 1166行目の `URI.file(...).with(...).toString()` と LangChain.js の `examples/src/langchain-classic/models/chat/integration_googlevertexai-multimodal.ts` 27行目の `prompt.pipe(model).invoke(...)` が新たにヒットした。全候補の正誤は未判定。候補数がほぼ変わらない Emitter.fire などでも検索時間が約2倍になっており、検索時に照合するチェーンの絞り込みが今後の課題となる。

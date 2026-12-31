@@ -1,0 +1,276 @@
+//! Follow annotated TypeScript results in the active snapshot. Only caller
+//! sites ending in the requested member need to be evaluated.
+use super::{Edge, Item, Resolver};
+use crate::{
+    Hits, lines,
+    syntax::typescript::INTERNAL,
+    type_resolution::{arguments, instantiate, substitute},
+};
+use anyhow::Result;
+use rusqlite::params;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+fn base(ty: &str) -> &str {
+    ty.split('<').next().unwrap()
+}
+
+// Local names in a signature belong to the file declaring that signature.
+// Replace each named type with a query-local ID before substituting arguments
+// from other files. Builtins, unknowns and parameter slots have reserved names.
+#[derive(Default)]
+struct Names {
+    ids: HashMap<Item, usize>,
+    items: Vec<Item>,
+}
+
+impl Names {
+    fn bind(&mut self, file: &Path, ty: &str) -> String {
+        let mut result = String::new();
+        for part in ty.split_inclusive(['<', '>', ',']) {
+            let atom = part.trim_end_matches(['<', '>', ',']);
+            if atom.is_empty() || atom.starts_with(['%', '@', '^', '?']) {
+                result.push_str(atom);
+            } else {
+                let item = Item {
+                    file: file.to_owned(),
+                    name: atom.to_owned(),
+                };
+                let id = self.ids.entry(item.clone()).or_insert_with(|| {
+                    self.items.push(item);
+                    self.items.len() - 1
+                });
+                result.push_str(&id.to_string());
+            }
+            result.push_str(&part[atom.len()..]);
+        }
+        result
+    }
+
+    fn get(&self, ty: &str) -> Option<&Item> {
+        self.items.get(base(ty).parse::<usize>().ok()?)
+    }
+}
+
+fn parts(atom: &str) -> (&str, &str) {
+    atom.split_once('|').unwrap_or((atom, ""))
+}
+
+#[derive(Default)]
+struct Chains {
+    names: Names,
+    sites: HashMap<String, HashMap<PathBuf, Vec<String>>>,
+    edges: HashMap<String, Vec<Edge>>,
+    stars: HashMap<PathBuf, Vec<Edge>>,
+    steps: HashMap<(String, String), Vec<String>>,
+}
+
+impl Chains {
+    fn load(&mut self, r: &mut Resolver, key: &str) -> Result<()> {
+        if !self.sites.contains_key(key) {
+            let mut files = HashMap::<PathBuf, Vec<String>>::new();
+            let mut rows = r.sites.query(params![r.id, key, true])?;
+            while let Some(row) = rows.next()? {
+                files
+                    .entry(PathBuf::from(row.get::<_, String>(0)?))
+                    .or_default()
+                    .push(row.get(1)?);
+            }
+            self.sites.insert(key.into(), files);
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, r: &mut Resolver, receiver: &str, op: &str) -> Result<Vec<String>> {
+        let member = base(op);
+        let mut todo = vec![receiver.to_owned()];
+        let mut seen = HashSet::new();
+        let mut found = HashSet::new();
+        while let Some(ty) = todo.pop() {
+            if seen.len() >= 64 || found.len() > 64 {
+                return Ok(vec![]);
+            }
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            let Some(origin) = self.names.get(&ty).cloned() else {
+                continue;
+            };
+            let (name, source) = parts(&origin.name);
+            let mut files = vec![];
+            r.imports.resolves(&origin.file, source, |path| {
+                files.push(path.to_owned());
+                false
+            })?;
+            if files.is_empty() {
+                continue;
+            }
+            let symbol = if member == "%call" {
+                name.into()
+            } else {
+                format!("{name}.{member}")
+            };
+            let key = format!("{INTERNAL}R{symbol}");
+            self.load(r, &key)?;
+            for file in files {
+                if let Some(signatures) = self.sites[&key].get(&file) {
+                    for sig in signatures {
+                        if sig == "%this" {
+                            found.insert(receiver.to_owned());
+                            continue;
+                        }
+                        let template = self.names.bind(&file, sig);
+                        let value = substitute(&template, &arguments(&ty), Some(&arguments(op)));
+                        if value != "?" {
+                            found.insert(value);
+                        }
+                    }
+                    continue;
+                }
+                // Do not cross an overriding declaration without an annotation.
+                self.load(r, &symbol)?;
+                if self.sites[&symbol].contains_key(&file) {
+                    continue;
+                }
+                if !self.edges.contains_key(name) {
+                    self.edges.insert(name.into(), r.edges(name, false)?);
+                }
+                let parent_key = format!("{INTERNAL}P{name}");
+                self.load(r, &parent_key)?;
+                let mut explicit = false;
+                for edge in self.edges[name].iter().filter(|e| e.file == file) {
+                    explicit = true;
+                    let mut target = edge.target.clone();
+                    if !edge.source.is_empty() {
+                        target.push('|');
+                        target.push_str(&edge.source);
+                    }
+                    if edge.inherits {
+                        if member == "%call" {
+                            continue;
+                        }
+                        let template = self.sites[&parent_key]
+                            .get(&file)
+                            .and_then(|parents| parents.iter().find(|p| base(p) == target))
+                            .unwrap_or(&target);
+                        let bound = self.names.bind(&file, template);
+                        todo.push(instantiate(&bound, &arguments(&ty)));
+                    } else {
+                        todo.push(format!(
+                            "{}{}",
+                            self.names.bind(&file, &target),
+                            &ty[base(&ty).len()..]
+                        ));
+                    }
+                }
+                if !explicit
+                    && name != "default"
+                    && let Some(stars) = self.stars.get(&file)
+                {
+                    for edge in stars {
+                        let target = self.names.bind(&file, &format!("{name}|{}", edge.source));
+                        todo.push(format!("{target}{}", &ty[base(&ty).len()..]));
+                    }
+                }
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    fn step(&mut self, r: &mut Resolver, ty: &str, op: &str) -> Result<Vec<String>> {
+        let args = arguments(ty);
+        let index = match (base(ty), base(op)) {
+            ("%Promise", "%await") | ("%Array", "%index" | "at" | "pop" | "shift") => Some(0),
+            ("%Map", "get") => Some(1),
+            ("%Array" | "%Set" | "%Iterator", "%element") => Some(0),
+            ("%Map", "values" | "keys") => {
+                let idx = usize::from(op == "values");
+                return Ok(vec![format!(
+                    "%Iterator<{}>",
+                    args.get(idx).unwrap_or(&"?")
+                )]);
+            }
+            ("%Set", "values") | ("%Array", "values") => {
+                return Ok(vec![format!("%Iterator<{}>", args.first().unwrap_or(&"?"))]);
+            }
+            ("%Array", "slice" | "filter" | "reverse" | "sort") => return Ok(vec![ty.into()]),
+            _ => None,
+        };
+        if let Some(i) = index {
+            return Ok(args.get(i).map(|s| vec![s.to_string()]).unwrap_or_default());
+        }
+        if ty.starts_with('%') || matches!(op, "%index" | "%await" | "%element") {
+            return Ok(vec![]);
+        }
+        let key = (ty.to_owned(), op.to_owned());
+        if let Some(result) = self.steps.get(&key) {
+            return Ok(result.clone());
+        }
+        let result = self.call(r, ty, op)?;
+        self.steps.insert(key, result.clone());
+        Ok(result)
+    }
+}
+
+pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut Hits) -> Result<()> {
+    let Some(member) = r.suffix.strip_prefix('.') else {
+        return Ok(());
+    };
+    let mut stmt = r.db.prepare_cached(&format!(
+        "{} SELECT f.path,t.source,t.line FROM layers CROSS JOIN ts_scopes t CROSS JOIN files f
+        WHERE t.symbol=?2 AND t.def=0 {}",
+        super::LAYERS,
+        super::ACTIVE
+    ))?;
+    let mut rows = stmt.query(params![r.id, format!("{INTERNAL}C{member}")])?;
+    let mut chains = Chains::default();
+    for edge in &r.stars {
+        chains
+            .stars
+            .entry(edge.file.clone())
+            .or_default()
+            .push(edge.clone());
+    }
+    while let Some(row) = rows.next()? {
+        let caller: String = row.get(0)?;
+        let file = Path::new(&caller);
+        let mut recipe = row.get_ref(1)?.as_str()?.split(';');
+        let mut types = vec![chains.names.bind(file, recipe.next().unwrap())];
+        for op in recipe.take(crate::syntax::typescript::MAX_STEPS) {
+            let op = if let Some((name, args)) = op.split_once('<') {
+                format!("{name}<{}", chains.names.bind(file, args))
+            } else {
+                op.into()
+            };
+            let mut next = HashSet::new();
+            for ty in types {
+                next.extend(chains.step(r, &ty, &op)?);
+            }
+            if next.len() > 64 {
+                next.clear();
+            }
+            types = next.into_iter().collect();
+            if types.is_empty() {
+                break;
+            }
+        }
+        for ty in types {
+            let Some(origin) = chains.names.get(&ty) else {
+                continue;
+            };
+            let (name, source) = parts(&origin.name);
+            if r.imports.resolves(&origin.file, source, |path| {
+                targets.contains(&Item {
+                    file: path.to_owned(),
+                    name: name.to_owned(),
+                })
+            })? {
+                hits.push((caller, lines::unpack(row.get_ref(2)?)?));
+                break;
+            }
+        }
+    }
+    Ok(())
+}

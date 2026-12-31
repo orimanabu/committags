@@ -87,7 +87,7 @@ impl Extractor {
                 blob,
                 symbol,
                 def,
-                source: source.into(),
+                source,
                 lines,
             });
         }
@@ -95,13 +95,19 @@ impl Extractor {
     }
 }
 
-#[derive(Clone, Copy)]
+// Reserved ts_scopes keys keep deferred operations separate from ordinary
+// TypeScript and Python sites. Source paths remain relative to their own blob.
+pub(crate) const INTERNAL: char = '\x1b';
+pub(crate) const MAX_STEPS: usize = 8;
+
+#[derive(Clone)]
 struct Target<'a> {
-    // Empty source means the current file. Empty name means a namespace import.
+    // Empty source means the current file. An empty name with no arguments
+    // denotes a namespace import, while a slot contains only its argument.
     source: &'a str,
     name: &'a str,
-    // A deferred result of a function (empty string) or a named method.
-    call: Option<&'a str>,
+    args: String,
+    steps: Vec<String>,
 }
 
 impl<'a> Target<'a> {
@@ -109,11 +115,32 @@ impl<'a> Target<'a> {
         Self {
             source,
             name,
-            call: None,
+            args: String::new(),
+            steps: vec![],
         }
     }
 
-    fn qualified(self, member: &str) -> String {
+    // Encode local names or name|module followed by type arguments.
+    // Semicolons separate operations in the stored call chain.
+    fn ty(&self) -> String {
+        if self.source.is_empty() {
+            format!("{}{}", self.name, self.args)
+        } else if self.source.contains([';', '<', '>', ',', '|']) {
+            "?".into()
+        } else {
+            format!("{}|{}{}", self.name, self.source, self.args)
+        }
+    }
+
+    fn step(mut self, op: String) -> Option<Self> {
+        if self.steps.len() >= MAX_STEPS {
+            return None;
+        }
+        self.steps.push(op);
+        Some(self)
+    }
+
+    fn qualified(&self, member: &str) -> String {
         if self.name.is_empty() {
             member.to_owned()
         } else if member.is_empty() {
@@ -131,7 +158,7 @@ struct Visitor<'a> {
     parent: Option<Target<'a>>,
     edges: Vec<(String, Target<'a>, bool)>,
     fields: HashMap<&'a str, Target<'a>>,
-    sites: HashMap<(String, bool, &'a str), Vec<u32>>,
+    sites: HashMap<(String, bool, String), Vec<u32>>,
 }
 
 impl<'a> Visitor<'a> {
@@ -139,26 +166,51 @@ impl<'a> Visitor<'a> {
         std::str::from_utf8(&self.bytes[n.byte_range()]).unwrap_or("")
     }
     fn binding(&self, name: &str) -> Option<Target<'a>> {
-        self.bindings.iter().rev().find(|(s, _)| *s == name)?.1
+        self.bindings
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == name)?
+            .1
+            .clone()
     }
     fn record(&mut self, n: Node, target: Target<'a>, member: bool, def: bool) -> Result<()> {
-        let name = if let Some(call) = target.call {
+        if target.name.is_empty() && !target.args.is_empty() {
+            return Ok(());
+        }
+        let (name, source) = if !target.steps.is_empty() {
             if !member {
                 return Ok(());
             }
-            format!("{}().{}", target.qualified(call), self.text(n))
-        } else if member {
-            target.qualified(self.text(n))
+            (
+                format!("{INTERNAL}C{}", self.text(n)),
+                format!("{};{}", target.ty(), target.steps.join(";")),
+            )
         } else {
-            target.name.to_owned()
+            if target.name.starts_with(['%', '@', '^', '?']) {
+                return Ok(());
+            }
+            let key = if member {
+                target.qualified(self.text(n))
+            } else {
+                target.name.to_owned()
+            };
+            (key, target.source.to_owned())
         };
         if !name.is_empty() {
             self.sites
-                .entry((name, def, target.source))
+                .entry((name, def, source))
                 .or_default()
                 .push(u32::try_from(n.start_position().row + 1)?);
         }
         Ok(())
+    }
+
+    // Reuse the snapshot-aware site lookup for signatures and generic bases.
+    // These internal entries never appear as source locations in CLI output.
+    fn metadata(&mut self, key: String, ty: String) {
+        self.sites
+            .entry((format!("{INTERNAL}{key}"), true, ty))
+            .or_insert_with(|| vec![1]);
     }
 
     fn imports(&mut self, node: Node) {
@@ -231,7 +283,7 @@ impl<'a> Visitor<'a> {
                         .map(|source| Target::new(source, name))
                         .or_else(|| self.binding(name));
                     if let Some(t) = target
-                        && t.call.is_none()
+                        && t.steps.is_empty()
                         && (!t.source.is_empty() || alias != t.name)
                     {
                         self.edges.push((alias.to_owned(), t, false));
@@ -241,7 +293,7 @@ impl<'a> Visitor<'a> {
         }
     }
 
-    fn heritage(&mut self, node: Node, owner: Target<'a>) {
+    fn heritage(&mut self, node: Node, owner: &Target<'a>) {
         for clause in node.named_children(&mut node.walk()) {
             match clause.kind() {
                 "class_heritage" => self.heritage(clause, owner),
@@ -252,10 +304,16 @@ impl<'a> Visitor<'a> {
                         "type"
                     };
                     for base in clause.children_by_field_name(key, &mut clause.walk()) {
-                        if let Some(parent) = self.infer(base)
-                            && parent.call.is_none()
+                        if let Some(mut parent) = self.infer(base)
+                            && parent.steps.is_empty()
                         {
-                            self.parent = Some(parent);
+                            if let Some(args) = clause.child_by_field_name("type_arguments") {
+                                parent.args = self.type_args(args, 1);
+                            }
+                            if !parent.args.is_empty() {
+                                self.metadata(format!("P{}", owner.name), parent.ty());
+                            }
+                            self.parent = Some(parent.clone());
                             self.edges.push((owner.name.to_owned(), parent, true));
                         }
                     }
@@ -266,68 +324,157 @@ impl<'a> Visitor<'a> {
     }
 
     fn infer(&self, node: Node) -> Option<Target<'a>> {
-        self.expression(node, true)
+        self.expression(node, 0)
     }
 
-    fn expression(&self, mut node: Node, allow_call: bool) -> Option<Target<'a>> {
-        loop {
-            let field = |s| node.child_by_field_name(s);
-            node = match node.kind() {
-                "as_expression" => node.named_children(&mut node.walk()).last()?,
-                "satisfies_expression" => node.named_child(0)?,
-                "call_expression" if allow_call => {
-                    let f = field("function")?;
-                    let (receiver, method) = match f.kind() {
-                        "identifier" => (f, ""),
-                        "member_expression" => (
-                            f.child_by_field_name("object")?,
-                            self.text(f.child_by_field_name("property")?),
-                        ),
-                        _ => return None,
-                    };
-                    let mut target = self.expression(receiver, false)?;
-                    if target.call.is_some() {
+    fn type_args(&self, node: Node, depth: usize) -> String {
+        let args: Vec<_> = node
+            .named_children(&mut node.walk())
+            .filter(|n| !n.is_extra())
+            .map(|arg| {
+                self.expression(arg, depth + 1)
+                    .map_or_else(|| "?".to_owned(), |ty| ty.ty())
+            })
+            .collect();
+        format!("<{}>", args.join(","))
+    }
+
+    // Method and class parameters use separate indices. A method parameter
+    // shadows any class parameter of the same name.
+    fn slot(&self, node: Node) -> Option<String> {
+        let mut p = node.parent();
+        while let Some(n) = p {
+            let class = matches!(
+                n.kind(),
+                "class_declaration"
+                    | "abstract_class_declaration"
+                    | "interface_declaration"
+                    | "class"
+            );
+            if let Some(params) = n.child_by_field_name("type_parameters") {
+                for (idx, param) in params
+                    .named_children(&mut params.walk())
+                    .filter(|x| x.kind() == "type_parameter")
+                    .enumerate()
+                {
+                    if param
+                        .child_by_field_name("name")
+                        .is_some_and(|id| self.text(id) == self.text(node))
+                    {
+                        return Some(format!("{}{idx}", if class { '@' } else { '^' }));
+                    }
+                }
+            }
+            if class {
+                break;
+            }
+            p = n.parent();
+        }
+        None
+    }
+
+    fn expression(&self, node: Node, depth: usize) -> Option<Target<'a>> {
+        if depth > 16 {
+            return None;
+        }
+        let field = |k| node.child_by_field_name(k);
+        let infer = |n| self.expression(n, depth + 1);
+        let args = || {
+            field("type_arguments")
+                .map(|a| self.type_args(a, depth))
+                .unwrap_or_default()
+        };
+        match node.kind() {
+            "as_expression" => infer(node.named_children(&mut node.walk()).last()?),
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "type_annotation"
+            | "satisfies_expression" => infer(node.named_child(0)?),
+            "await_expression" => infer(node.named_child(0)?)?.step("%await".into()),
+            "subscript_expression" => infer(field("object")?)?.step("%index".into()),
+            "array_type" => {
+                let mut t = Target::new("", "%Array");
+                t.args = format!("<{}>", infer(node.named_child(0)?)?.ty());
+                Some(t)
+            }
+            "call_expression" => {
+                let f = field("function")?;
+                let (mut target, mut op) = match f.kind() {
+                    "identifier" => (infer(f)?, "%call"),
+                    "member_expression" => (
+                        infer(f.child_by_field_name("object")?)?,
+                        self.text(f.child_by_field_name("property")?),
+                    ),
+                    _ => return None,
+                };
+                if target.name.is_empty() {
+                    if !target.args.is_empty() {
                         return None;
                     }
-                    target.call = Some(method);
-                    return Some(target);
+                    target.name = op;
+                    op = "%call";
                 }
-                "this" | "this_type" => return self.owner,
-                "super" => return self.parent,
-                "identifier" | "type_identifier" => return self.binding(self.text(node)),
-                "parenthesized_expression" | "non_null_expression" | "type_annotation" => {
-                    node.named_child(0)?
-                }
-                "generic_type" => field("name")?,
-                "new_expression" => field("constructor")?,
-                "member_expression" | "nested_type_identifier" => {
-                    let object = field("object").or_else(|| field("module"))?;
-                    let name = self.text(field("property").or_else(|| field("name"))?);
-                    if object.kind() == "this" {
-                        return self.fields.get(name).copied();
-                    }
-                    let ns = self.binding(self.text(object))?;
-                    return ns.name.is_empty().then_some(Target::new(ns.source, name));
-                }
-                _ => return None,
+                target.step(format!("{op}{}", args()))
             }
+            "this" | "this_type" => self.owner.clone(),
+            "super" => self.parent.clone(),
+            "identifier" | "type_identifier" => {
+                let name = self.text(node);
+                if node.kind() == "type_identifier"
+                    && let Some(slot) = self.slot(node)
+                {
+                    let mut t = Target::new("", "");
+                    t.args = slot;
+                    return Some(t);
+                }
+                if let Some((_, target)) = self.bindings.iter().rev().find(|(s, _)| *s == name) {
+                    return target.clone();
+                }
+                let builtin = match name {
+                    "Array" | "ReadonlyArray" => "%Array",
+                    "Promise" | "PromiseLike" => "%Promise",
+                    "Map" | "ReadonlyMap" => "%Map",
+                    "Set" | "ReadonlySet" => "%Set",
+                    _ => return None,
+                };
+                Some(Target::new("", builtin))
+            }
+            "generic_type" | "new_expression" => {
+                let mut t = infer(field("name").or_else(|| field("constructor"))?)?;
+                t.args = args();
+                Some(t)
+            }
+            "member_expression" | "nested_type_identifier" => {
+                let object = field("object").or_else(|| field("module"))?;
+                let name = self.text(field("property").or_else(|| field("name"))?);
+                if object.kind() == "this" {
+                    return self.fields.get(name).cloned();
+                }
+                let ns = self.binding(self.text(object))?;
+                (ns.name.is_empty() && ns.args.is_empty()).then_some(Target::new(ns.source, name))
+            }
+            _ => None,
         }
     }
-    // Store the signature in the declaring blob. A caller may outlive a change
-    // to the return type, so resolve the result only in the selected snapshot.
-    fn signature(&mut self, node: Node, name: Node, owner: Option<Target<'a>>) {
-        if let Some(ty) = node
-            .child_by_field_name("return_type")
-            .and_then(|n| self.infer(n))
-            && ty.call.is_none()
-            && !ty.name.is_empty()
-        {
-            let key = owner.map_or_else(
-                || self.text(name).to_owned(),
-                |t| t.qualified(self.text(name)),
-            );
-            self.edges.push((format!("{key}()"), ty, false));
+
+    fn signature(&mut self, node: Node, name: Node, owner: Option<&Target<'a>>) {
+        let Some(ret) = node.child_by_field_name("return_type") else {
+            return;
+        };
+        let Some(ty) = self.infer(ret) else { return };
+        if !ty.steps.is_empty() {
+            return;
         }
+        let key = owner.map_or_else(
+            || self.text(name).to_owned(),
+            |t| t.qualified(self.text(name)),
+        );
+        let result = if ret.named_child(0).is_some_and(|n| n.kind() == "this_type") {
+            "%this".into()
+        } else {
+            ty.ty()
+        };
+        self.metadata(format!("R{key}"), result);
     }
 
     fn declared(&self, node: Node) -> Option<Target<'a>> {
@@ -416,13 +563,13 @@ impl<'a> Visitor<'a> {
             | "module"
             | "class" => {
                 saved = Some((
-                    self.owner,
+                    self.owner.take(),
                     self.parent.take(),
                     std::mem::take(&mut self.fields),
                 ));
                 self.owner = field("name").map(|n| Target::new("", self.text(n)));
-                if let (Some(owner), Some(name)) = (self.owner, field("name")) {
-                    self.heritage(node, owner);
+                if let (Some(owner), Some(name)) = (self.owner.clone(), field("name")) {
+                    self.heritage(node, &owner);
                     self.record(name, owner, false, true)?;
                 }
                 if let Some(body) = field("body") {
@@ -430,7 +577,7 @@ impl<'a> Visitor<'a> {
                 }
             }
             "method_definition" | "method_signature" | "abstract_method_signature" => {
-                if let (Some(owner), Some(name)) = (self.owner, field("name"))
+                if let (Some(owner), Some(name)) = (self.owner.clone(), field("name"))
                     && node
                         .parent()
                         .is_some_and(|p| matches!(p.kind(), "class_body" | "interface_body"))
@@ -439,7 +586,7 @@ impl<'a> Visitor<'a> {
                         "property_identifier" | "private_property_identifier"
                     )
                 {
-                    self.signature(node, name, Some(owner));
+                    self.signature(node, name, Some(&owner));
                     self.record(name, owner, true, true)?;
                 }
             }
@@ -455,9 +602,9 @@ impl<'a> Visitor<'a> {
                     } else if parent
                         .and_then(|p| p.parent())
                         .is_some_and(|p| matches!(p.kind(), "internal_module" | "module"))
-                        && let Some(owner) = self.owner
+                        && let Some(owner) = self.owner.clone()
                     {
-                        self.signature(node, name, Some(owner));
+                        self.signature(node, name, Some(&owner));
                         self.record(name, owner, true, true)?;
                     }
                 }
@@ -489,6 +636,16 @@ impl<'a> Visitor<'a> {
                     {
                         self.record(f, target, false, false)?;
                     }
+                }
+            }
+            "for_in_statement" => {
+                if let Some(left) = field("left").filter(|n| n.kind() == "identifier") {
+                    let target = field("operator")
+                        .filter(|op| op.kind() == "of")
+                        .and_then(|_| field("right"))
+                        .and_then(|value| self.infer(value))
+                        .and_then(|t| t.step("%element".into()));
+                    self.bindings.push((self.text(left), target));
                 }
             }
             "arrow_function" => {

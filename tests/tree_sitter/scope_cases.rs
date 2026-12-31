@@ -411,7 +411,7 @@ async function test(j: Job | undefined) {
                 "return inference, nullable union and method value",
                 "ref",
                 "Job.run",
-                "types.ts:10\n",
+                "types.ts:10\ntypes.ts:13\ntypes.ts:14\n",
                 concat!(
                     "types.ts:10\ntypes.ts:11\ntypes.ts:12\ntypes.ts:13\n",
                     "types.ts:14\ntypes.ts:15\ntypes.ts:16\n"
@@ -422,7 +422,7 @@ async function test(j: Job | undefined) {
 }
 
 #[test]
-fn typescript_known_gaps_reexported_return() {
+fn typescript_reexported_return() {
     fixture(
         &[
             (
@@ -447,11 +447,9 @@ direct().run();
         ],
         |c| {
             c.check("ref", "lib/job.ts#make", "client.ts:5\nclient.ts:6\n");
-            c.gap(
-                "result through a barrel",
+            c.check(
                 "ref",
                 "lib/job.ts#Job.run",
-                "client.ts:4\nclient.ts:6\n",
                 "client.ts:4\nclient.ts:5\nclient.ts:6\n",
             );
         },
@@ -914,13 +912,7 @@ new Service().start();
         ],
         |c| {
             c.check("ref", "factory.ts#Factory.create", "client.ts:2\n");
-            c.gap(
-                "inherited signature",
-                "ref",
-                "factory.ts#Job.run",
-                "",
-                "client.ts:2\n",
-            );
+            c.check("ref", "factory.ts#Job.run", "client.ts:2\n");
             c.gap(
                 "anonymous default class",
                 "def",
@@ -1747,6 +1739,178 @@ class Client {
         |c| {
             c.check("ref", "Product.start", "Builders.java:11\n");
             c.check("ref", "start", "Builders.java:11\nBuilders.java:12\n");
+        },
+    );
+}
+
+#[test]
+fn typescript_chains_await_and_collections() {
+    fixture(
+        &[(
+            "app.ts",
+            r#"class Job {
+    run() {}
+    ready(): this { return this; }
+}
+function load(): Promise<Job[]> { throw 0; }
+async function test(jobs: ReadonlyArray<Job>, table: Map<string, Job>, queue: Set<Job>) {
+    (await load())[0].ready().run();
+    const xs = await load();
+    xs.at(1)?.run();
+    jobs.slice(0)[0].run();
+    table.get("a")!.run();
+    for (const item of queue) item.run();
+    for (const job of table.values()) job.ready().run();
+    load().run();
+    jobs.run();
+}"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "Job.run",
+                "app.ts:7\napp.ts:9\napp.ts:10\napp.ts:11\napp.ts:12\napp.ts:13\n",
+            );
+            c.check("ref", "Job.ready", "app.ts:7\napp.ts:13\n");
+        },
+    );
+}
+
+#[test]
+fn typescript_generic_origins_and_inherited_returns() {
+    fixture(
+        &[
+            ("a.ts", "export class Job { run() {} }"),
+            ("b.ts", "export class Job { run() {} }"),
+            (
+                "base.ts",
+                r#"import { Job } from './b';
+export class Pair<X,Y> {
+    first(): X { throw 0; }
+    second(): Y { throw 0; }
+    swap(): Pair<Y,X> { throw 0; }
+    both(): Map<string,X[]> { throw 0; }
+    local(): Job { throw 0; }
+    generic<X>(): X { throw 0; }
+    fluent(): this {return this;}
+}
+export interface Source<T> { load(): Promise<T>; }
+export function make<T>(): Pair<T,Job> { throw 0; }"#,
+            ),
+            (
+                "barrel.ts",
+                "export { Pair as Base, make, Source } from './base';",
+            ),
+            (
+                "child.ts",
+                r#"import { Base, Source } from './barrel';
+import { Job } from './b';
+class Flip<L,R> extends Base<R,L> {}
+export class Child<U> extends Flip<Job,U> { done() {} }
+export interface Derived<U> extends Source<U[]> {}"#,
+            ),
+            (
+                "caller.ts",
+                r#"import { Child, Derived } from './child';
+import { Job as A } from './a';
+import { Job as B } from './b';
+import { make } from './barrel';
+async function use(a: Child<A>, b: Child<B>, d: Derived<A>) {
+    a.first().run();
+    b.first().run();
+    a.second().run();
+    a.swap().second().run();
+    a.both().get("k")![0].run();
+    a.local().run();
+    a.generic<B>().run();
+    a.generic().run();
+    a.fluent().done();
+    make<A>().first().run();
+    (await d.load())[0].run();
+    new Child<A>().first().run();
+}"#,
+            ),
+        ],
+        |c| {
+            c.check("ref","a.ts#Job.run","caller.ts:6\ncaller.ts:9\ncaller.ts:10\ncaller.ts:15\ncaller.ts:16\ncaller.ts:17\n");
+            c.check(
+                "ref",
+                "b.ts#Job.run",
+                "caller.ts:7\ncaller.ts:8\ncaller.ts:11\ncaller.ts:12\n",
+            );
+            c.check("ref", "child.ts#Child.done", "caller.ts:14\n");
+        },
+    );
+}
+
+#[test]
+fn typescript_deferred_generic_changes_follow_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(
+        root.join("types.ts"),
+        "export class A { run() {} }\nexport class B { run() {} }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("base.ts"),
+        "export interface Store<T> { items(): Promise<T[]>; }",
+    )
+    .unwrap();
+    fs::write(root.join("call.tsx"),"import { Jobs } from './child';\nasync function call(j: Jobs) { (await j.items())[0].run(); }").unwrap();
+    for i in 0..8 {
+        fs::write(root.join(format!("padding{i}.ts")), "export {};").unwrap();
+    }
+    for name in ["A", "B"] {
+        fs::write(root.join("child.ts"),format!("import {{ Store }} from './base'; import {{ {name} }} from './types'; export interface Jobs extends Store<{name}> {{}}")).unwrap();
+        commit(&root);
+    }
+    for z in [false, true] {
+        for (rev, active, other) in [
+            ("HEAD~1", "A", "B"),
+            ("HEAD", "B", "A"),
+            ("HEAD~1", "A", "B"),
+        ] {
+            let (_, log) = cli(&root, z, &["index", "--rev", rev]);
+            if rev == "HEAD" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                cli(&root, z, &["cache", "gc", "--keep", "1"]);
+            }
+            let query = |name| {
+                cli(
+                    &root,
+                    z,
+                    &["ref", &format!("types.ts#{name}.run"), "--rev", rev],
+                )
+                .0
+            };
+            assert_eq!(query(active), "call.tsx:2\n");
+            assert_eq!(query(other), "");
+        }
+    }
+}
+
+#[test]
+fn typescript_chain_boundaries_and_overrides() {
+    fixture(
+        &[(
+            "test.ts",
+            r#"class Job { run() {} next(): this { return this; } }
+class Factory { make(): Job { return new Job(); } }
+class Other extends Factory { make() { return new Job(); } }
+class Map<K,V> { get(k: K): Factory { return new Factory(); } }
+function use(j: Job, f: Other, map: Map<string, Job>) {
+    j.next().next().next().next().next().next().next().next().run();
+    j.next().next().next().next().next().next().next().next().next().run();
+    f.make().run();
+    map.get("x").run();
+    map.get("x").make().run();
+}"#,
+        )],
+        |c| {
+            c.check("ref", "Job.run", "test.ts:6\ntest.ts:10\n");
         },
     );
 }
