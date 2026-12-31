@@ -4,7 +4,7 @@
 
 GitHub の各ブランチ先端を確認し、A（`e4b2814`、Tree-sitter + SQLite）、B（`c194180`、native-pygments + GTAGS）、C（`ff60a2a`、native-pygments + SQLite）を比較した。過去の測定は下に残した。
 
-**履歴を頻繁に切り替える多言語開発には A を推奨する。** キャッシュ済みの tree を選んで検索する時間が最短で、101 世代の容量も C より小さい。初回または大きな差分の待ち時間を優先するなら C、既存の global を使って同じ tree を繰り返し検索するなら B が有利。A の評価には明示的に `--parser tree-sitter` を指定した。現行の既定パーサーは GNU Global。
+**履歴を頻繁に切り替える多言語開発には A を推奨する。** キャッシュ済みの tree を選んで検索する時間が最短で、101 世代の容量も C より小さい。初回または大きな差分の待ち時間を優先するなら C、既存の global を使って同じ tree を繰り返し検索するなら B が有利。A の評価には明示的に `--parser tree-sitter` を指定した。測定時の既定は GNU Global。統合後の CLI では既定が Tree-sitter に変わり、案 C は `--parser global-pygments` で利用できる。
 
 ### Linux 全体の構築と保存容量
 

@@ -1,6 +1,7 @@
-"""Compare native-pygments startup and history on two release builds."""
+"""Compare global-pygments startup and history on two release builds."""
 import argparse
 import hashlib
+from functools import lru_cache
 from pathlib import Path
 import statistics
 import subprocess
@@ -8,9 +9,17 @@ import tempfile
 import time
 
 
+@lru_cache(None)
+def parser_name(binary):
+    # Older builds only accept the original option name.
+    help_text = subprocess.check_output([binary, "--help"])
+    return "global-pygments" if b"global-pygments" in help_text else "native-pygments"
+
+
 def timed(repo, binary, *args):
+    mode = parser_name(binary)
     start = time.perf_counter()
-    result = subprocess.run([binary, "--parser", "native-pygments", *args],
+    result = subprocess.run([binary, "--parser", mode, *args],
                             cwd=repo, capture_output=True, check=True)
     return result, time.perf_counter() - start
 

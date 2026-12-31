@@ -1,10 +1,10 @@
 # committags
 
-Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。既定では C/C++ が対象です。未コミットの編集は検索対象に含まれません。
+Git にコミットされたソースの定義と参照をシンボル名の完全一致で検索する Rust 製 CLI。既定では Tree-sitter で多言語のソースを解析します。未コミットの編集は検索対象に含まれません。
 
 ## 使い方
 
-ビルドには Rust（edition 2024 対応）と C コンパイラ、実行には Git が必要です。SQLite と Tree-sitter はビルド時に組み込まれます。既定の C/C++ 検索には GNU Global の `gtags` と `global` も必要です。
+ビルドには Rust（edition 2024 対応）と C コンパイラ、実行には Git が必要です。SQLite と Tree-sitter はビルド時に組み込まれます。GNU Global 系のモードには GNU Global の `gtags` と `global` も必要です。
 
 このディレクトリで `cargo install --path . --locked` を実行し、検索対象の Git リポジトリ内で使用します。
 
@@ -21,11 +21,11 @@ committags def schedule --rev v6.12
 
 | 指定 | 対象 | Git 以外の実行時依存 |
 |---|---|---|
-| 省略または `--parser global` | C/C++ | GNU Global |
-| `--parser native-pygments` | C/C++、Go、Rust、JS、TS | GNU Global、Pygments プラグイン、Python、Pygments、Universal Ctags |
-| `--parser tree-sitter` | 上記に加えて JSX、TSX など | なし |
+| 省略または `--parser tree-sitter` | C/C++、Go、Rust、JS、TS、JSX、TSX | なし |
+| `--parser global` | C/C++ | GNU Global |
+| `--parser global-pygments` | C/C++、Go、Rust、JS、TS | GNU Global、Pygments プラグイン、Python、Pygments、Universal Ctags |
 
-パーサーはコマンドごとに指定します。同じコミットでもパーサーごとに索引が分かれ、切り替えて戻ると以前の索引を再利用します。全モードで `--zstd` を利用できます。
+パーサーはコマンドごとに指定します。従来の `--parser default` は互換性のため引き続き `global` を選択します。同じコミットでもパーサーごとに索引が分かれ、切り替えて戻ると以前の索引を再利用します。全モードで `--zstd` を利用できます。
 
 ## Tree-sitter による多言語検索
 
@@ -50,26 +50,26 @@ committags --parser tree-sitter --zstd def parse_batch
 
 Git blob をメモリ上で直接解析します。ワーカーごとにパーサーとコンパイル済みクエリを再利用します。C/C++ は [独自クエリ](queries/) と宣言の構造を使って定義と参照を分類します。他言語は文法付属のタグクエリを基に、Rust の修飾付き呼び出しや定数、JSX/TSX のコンポーネント参照なども抽出します。
 
-- 同じ SQLite DB 内でパーサーごとに索引を分けます。Tree-sitter 関連のロック済みパッケージ情報と追加クエリの内容を解析設定に含めます。省略時の `--parser global` は従来の索引を再利用します。`--zstd` の DB は通常版と別です。
+- 同じ SQLite DB 内でパーサーごとに索引を分けます。Tree-sitter 関連のロック済みパッケージ情報と追加クエリの内容を解析設定に含めます。以前の既定パーサーの索引を再利用するには `--parser global` を指定します。`--zstd` の DB は通常版と別です。
 - C/C++ では関数本体を持つ定義とプロトタイプを区別し、関数ポインタ、値として渡す識別子、列挙定数、複数行のマクロ本体も検索します。マクロ本体では ASCII の識別子を対象に、仮引数、通常の文字列、文字定数、コメントを除外します。マクロの展開や条件付きコンパイルの評価は行いません。
 - 引数や局所変数と同じ名前の参照は C/C++ の構文上の範囲で抑制します。型・言語をまたぐ同名シンボルの厳密な区別はできません。Rust の定数参照は大文字の名前を引数や式で使う場合などに対応します。検索例と計測値は [案 A の改善結果](docs/parser-comparison.md#案-a-の改善結果) を参照してください。
 - 旧版の Tree-sitter 索引は解析設定が異なるため、更新後の初回検索時に再構築します。古い索引は GC まで保持されます。
 - 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
 
-## GNU Global の native-pygments による多言語検索
+## GNU Global による多言語検索（global-pygments）
 
-`--parser native-pygments` を指定すると C/C++ に加えて Go（.go）、Rust（.rs）、JavaScript（.js）、TypeScript（.ts）を検索できます。JSX と TSX は対象外です。通常版と `--zstd` の両方で使えます。
+`--parser global-pygments` を指定すると C/C++ に加えて Go（.go）、Rust（.rs）、JavaScript（.js）、TypeScript（.ts）を検索できます。JSX と TSX は対象外です。通常版と `--zstd` の両方で使えます。
 
 ```sh
-committags --parser native-pygments index
-committags --parser native-pygments def parse_batch
-committags --parser native-pygments ref parse_batch --rev HEAD~1
-committags --parser native-pygments --zstd def parse_batch
+committags --parser global-pygments index
+committags --parser global-pygments def parse_batch
+committags --parser global-pygments ref parse_batch --rev HEAD~1
+committags --parser global-pygments --zstd def parse_batch
 ```
 
 GNU Global の native-pygments 設定、Pygments プラグイン、Universal Ctags、Python と Pygments が必要です。組み込みパーサーが C/C++ を扱い、追加言語では Universal Ctags が定義、Pygments が参照候補を抽出します。名前の一致で検索するため、別の型、スコープ、言語の同名シンボルも混在します。元のパスに依存する言語判定には対応していません。
 
-- インデックス作成と検索の両方で同じ `--parser` を指定してください。省略時は従来の C/C++ 専用キャッシュを使用し、追加の依存は不要です。
+- インデックス作成と検索の両方で同じ `--parser` を指定してください。旧名 `--parser native-pygments` も互換用に受け付けます。
 - 永続化先は従来の SQLite です。GTAGS 一式は解析中の一時ファイルです。解析設定が異なると C/C++ も別々に保存します。`cache stats` と `cache gc` は選択した DB 内の全パーサー設定が対象です。
 - GNU Global の設定・版、Universal Ctags と Pygments の版、プラグインと補助スクリプトの内容をキャッシュキーに含めます。Universal Ctags の個人設定など外部ツールの設定変更をすべて検出するわけではありません。
 - 起動時は GNU Global の版と有効な設定を毎回確認します。追加ツールの版とハッシュは各 SQLite DB の `pygments_probe` に 1 件保存します。実行ファイル、プラグイン、Python のパッケージや検索パスなどの変更を検出すると再確認します。以前の案 C の索引もそのまま再利用できます。
@@ -80,7 +80,7 @@ GNU Global の native-pygments 設定、Pygments プラグイン、Universal Cta
 
 - SQLite DB を Git common directory の `committags/metadata.sqlite3` に保存し、worktree 間で共有します。
 - 同一 tree と解析設定の索引を再利用します。異なる tree 間でもblob ID・拡張子・解析設定が一致するタグを共有します。
-- 既定モードでは未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
+- GNU Global 系のモードでは未解析の blob を一時ファイルに展開し、GNU Global に一括で渡します。参照は対象 tree に同名の定義がある場合のみ表示します。型やスコープによる区別は行いません。
 - UTF-8 のパスとタグを想定しています。容量管理と GC は未実装です。
 
 ## 完全索引と差分索引

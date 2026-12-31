@@ -1,4 +1,4 @@
-"""Compare Tree-sitter and native-pygments path/line sets in isolated clones."""
+"""Compare Tree-sitter and global-pygments path/line sets in isolated clones."""
 
 import argparse
 from pathlib import Path
@@ -6,6 +6,8 @@ import statistics
 import subprocess
 import tempfile
 import time
+
+from native import parser_name
 
 
 def measure(repo, binary, parser, symbols):
@@ -46,7 +48,7 @@ def compare(source, tree_sitter, native, symbols, examples):
     print("HEAD", revision.decode(), flush=True)
     results = []
     with tempfile.TemporaryDirectory(dir=target) as tmp:
-        for mode, binary in [("tree-sitter", tree_sitter), ("native-pygments", native)]:
+        for mode, binary in [("tree-sitter", tree_sitter), (parser_name(native.resolve()), native)]:
             repo = Path(tmp) / mode
             subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout",
                             source.resolve(), repo], check=True)
@@ -55,11 +57,11 @@ def compare(source, tree_sitter, native, symbols, examples):
             results.append(measure(repo, binary.resolve(), mode, symbols))
 
     left, right = results
-    print("symbol action tree-sitter native-pygments common")
+    print("symbol action tree-sitter global-pygments common")
     for key, a in left.items():
         b = right[key]
         print(*key, len(a), len(b), len(a & b))
-        for label, diff in [("tree-sitter only", a - b), ("native-pygments only", b - a)]:
+        for label, diff in [("tree-sitter only", a - b), ("global-pygments only", b - a)]:
             for row in sorted(diff)[:examples]:
                 print(" ", label, row.decode())
 

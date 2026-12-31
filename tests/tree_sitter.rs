@@ -163,16 +163,22 @@ fn global_and_tree_sitter_keep_separate_snapshots() {
     fs::write(root.join("fixture.rs"), "fn recover() {}\nfn broken(\n").unwrap();
     fs::write(root.join("fixture.c"), "int example(void) {return 0;}\n").unwrap();
     commit(root);
-    let default = || {
+    let global = || {
         run(Command::new(env!("CARGO_BIN_EXE_committags"))
             .current_dir(root)
-            .args(["def", "recover"]))
+            .args(["--parser", "global", "def", "recover"]))
     };
-    assert!(default().0.is_empty());
+    assert!(global().0.is_empty());
     let (result, log) = cli(root, false, &["def", "recover"]);
     assert_eq!(result, "fixture.rs:1\n");
     assert!(log.contains("parsed=2"));
-    let (result, log) = default();
+    let (hits, log) = run(Command::new(env!("CARGO_BIN_EXE_committags"))
+        .current_dir(root)
+        .env("PATH", tmp.path().join("tools"))
+        .args(["def", "recover"]));
+    assert_eq!(hits, result);
+    assert!(log.contains("cached=true parsed=0"));
+    let (result, log) = global();
     assert!(result.is_empty());
     assert!(log.contains("cached=true parsed=0"));
 }
@@ -312,7 +318,7 @@ exec git "$@"
     cmd.current_dir(root)
         .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
         .env("PATH", tmp.path())
-        .args(["--parser", "tree-sitter", "-j", "1", "index"]);
+        .args(["-j", "1", "index"]);
     let failed = cmd.env("BATCH_STATUS", "1").output().unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("git cat-file failed"));

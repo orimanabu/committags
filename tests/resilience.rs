@@ -156,7 +156,7 @@ fn killed_writer_leaves_existing_index_and_allows_retry() {
     };
     let dir = fixture();
     let root = dir.path();
-    cli(root, &["index"]);
+    cli(root, &["--parser", "global", "index"]);
     commit(root, "next.c", "int next(void){return base();}\n");
     // Stop inside parsing, after the transaction has inserted snapshot and file rows.
     let tools = tempfile::tempdir().unwrap();
@@ -185,7 +185,7 @@ exit 1
     .unwrap();
     let mut child = Command::new(BIN)
         .current_dir(root)
-        .arg("index")
+        .args(["--parser", "global", "index"])
         .env("PATH", path)
         .env("ORIGINAL_PATH", original)
         .env("MARKER", &marker)
@@ -201,14 +201,17 @@ exit 1
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
     fs::remove_file(marker).unwrap();
-    let previous = cli(root, &["def", "base", "--rev", "HEAD~1"]);
+    let previous = cli(
+        root,
+        &["--parser", "global", "def", "base", "--rev", "HEAD~1"],
+    );
     assert_eq!(previous.stdout, b"base.c:1\n");
     assert!(String::from_utf8_lossy(&previous.stderr).contains("cached=true parsed=0"));
     assert!(
         String::from_utf8_lossy(&cli(root, &["cache", "stats"]).stdout)
             .contains("full=1 delta=0 blobs=2 ")
     );
-    let retry = cli(root, &["ref", "base"]);
+    let retry = cli(root, &["--parser", "global", "ref", "base"]);
     assert_eq!(retry.stdout, b"next.c:1\n");
     assert!(String::from_utf8_lossy(&retry.stderr).contains("cached=false parsed=1"));
     check_db(root);

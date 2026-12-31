@@ -16,7 +16,7 @@ struct Cli {
     #[arg(long, global = true, default_value = "HEAD")]
     rev: String,
     /// Choose the tag extractor
-    #[arg(long, global = true, value_enum, default_value_t = parser::Mode::Global)]
+    #[arg(long, global = true, value_enum, default_value_t = parser::Mode::TreeSitter)]
     parser: parser::Mode,
     /// Use the separate experimental zstd cache
     #[arg(long, global = true)]
@@ -177,7 +177,7 @@ fn main() -> Result<()> {
     let workers = |limit| cli.jobs.map(usize::from).unwrap_or(available.min(limit));
     let jobs = workers(4);
     let parse_jobs = match cli.parser {
-        parser::Mode::Global | parser::Mode::NativePygments => jobs,
+        parser::Mode::Global | parser::Mode::GlobalPygments => jobs,
         parser::Mode::TreeSitter => workers(6),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

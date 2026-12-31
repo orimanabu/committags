@@ -22,7 +22,8 @@ pub fn output(cmd: &mut Command) -> Result<String> {
 pub enum Mode {
     #[value(alias = "default")]
     Global,
-    NativePygments,
+    #[value(alias = "native-pygments")]
+    GlobalPygments,
     TreeSitter,
 }
 
@@ -43,7 +44,7 @@ fn tool(name: &str, mode: Mode) -> Command {
     ] {
         c.env_remove(key);
     }
-    if mode == Mode::NativePygments {
+    if mode == Mode::GlobalPygments {
         c.env("GTAGSLABEL", "native-pygments")
             .env_remove("GTAGSPYGMENTSOPTS");
     }
@@ -77,7 +78,7 @@ pub fn config(mode: Mode) -> Result<String> {
         }
         Ok(())
     })?;
-    if mode == Mode::NativePygments {
+    if mode == Mode::GlobalPygments {
         key.push_str("\nnative-pygments-v1\n");
     }
     Ok(key)
@@ -87,7 +88,7 @@ pub fn config(mode: Mode) -> Result<String> {
 // Only reuse the plugin suffix for the exact same configuration and inputs.
 pub fn complete_config(db: &Connection, mode: Mode, key: &mut String) -> Result<()> {
     use rusqlite::OptionalExtension;
-    if mode != Mode::NativePygments {
+    if mode != Mode::GlobalPygments {
         return Ok(());
     }
     let cached = db
@@ -112,7 +113,7 @@ pub fn complete_config(db: &Connection, mode: Mode, key: &mut String) -> Result<
     let dir = tempfile::tempdir()?;
     let mut suffix = String::new();
     let paths = plugin_config(&mut suffix, dir.path()).context(
-        "native-pygments requires GNU Global's Pygments plugin, Universal Ctags and Python Pygments"
+        "global-pygments requires GNU Global's Pygments plugin, Universal Ctags and Python Pygments"
     )?;
     if let Some(stamp) = probe_stamp(&paths) {
         db.execute(
@@ -128,7 +129,7 @@ pub fn complete_config(db: &Connection, mode: Mode, key: &mut String) -> Result<
 fn plugin_config(key: &mut String, dir: &std::path::Path) -> Result<String> {
     let setting = |name: &str| -> Result<String> {
         Ok(output(
-            tool("gtags", Mode::NativePygments)
+            tool("gtags", Mode::GlobalPygments)
                 .current_dir(dir)
                 .arg(format!("--config={name}")),
         )?
@@ -265,7 +266,7 @@ impl Mode {
         matches!(
             ext,
             "c" | "c++" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H"
-        ) || (self == Self::NativePygments
+        ) || (self == Self::GlobalPygments
             && PLUGIN_LANGUAGES.iter().any(|(suffix, _)| *suffix == ext))
     }
 }
@@ -467,7 +468,7 @@ fn parse_batch(
         .collect();
     let probes: Vec<_> = PLUGIN_LANGUAGES
         .iter()
-        .filter(|(ext, _)| mode == Mode::NativePygments && blobs.iter().any(|b| b.ext == *ext))
+        .filter(|(ext, _)| mode == Mode::GlobalPygments && blobs.iter().any(|b| b.ext == *ext))
         .map(|(ext, source)| (format!("probe.{ext}"), source))
         .collect();
     for name in filenames.iter().chain(probes.iter().map(|(name, _)| name)) {
@@ -523,7 +524,7 @@ fn parse_batch(
         for (name, _) in &probes {
             ensure!(
                 verified.contains(name.as_str()),
-                "native-pygments failed {kind} check for {name}, check the language map, Universal Ctags and Pygments"
+                "global-pygments failed {kind} check for {name}, check the language map, Universal Ctags and Pygments"
             );
         }
     }

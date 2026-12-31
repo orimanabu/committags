@@ -37,7 +37,7 @@ fn exercise(compressed: bool) {
         run(root, env!("CARGO_BIN_EXE_committags"), &opts)
     };
     let cli = |args: &[&str]| {
-        let mut opts = vec!["--parser", "native-pygments"];
+        let mut opts = vec!["--parser", "global-pygments"];
         opts.extend_from_slice(args);
         invoke(&opts)
     };
@@ -59,10 +59,10 @@ fn exercise(compressed: bool) {
         fs::write(root.join(name), source).unwrap();
     }
     commit();
-    let default = || invoke(&["def", "Alpha"]);
-    assert!(default().0.is_empty());
+    let global = || invoke(&["--parser", "global", "def", "Alpha"]);
+    assert!(global().0.is_empty());
     assert!(cli(&["index"]).1.contains("parsed=7"));
-    let tree = || invoke(&["--parser", "tree-sitter", "def", "Alpha"]);
+    let tree = || invoke(&["def", "Alpha"]);
     let (hits, log) = tree();
     assert_eq!(hits, "lib.go:2\n");
     assert!(log.contains("cached=false parsed=7"), "{log}");
@@ -71,7 +71,11 @@ fn exercise(compressed: bool) {
         assert_eq!(hits, "main.c:1\n");
         assert!(log.contains("cached=true parsed=0"), "{log}");
     }
-    assert!(tree().1.contains("cached=true parsed=0"));
+    for mode in ["tree-sitter", "native-pygments"] {
+        let (hits, log) = invoke(&["--parser", mode, "def", "Alpha"]);
+        assert_eq!(hits, "lib.go:2\n");
+        assert!(log.contains("cached=true parsed=0"), "{log}");
+    }
     for (name, def, reference) in [
         ("Alpha", "lib.go:2", "use.go:2"),
         ("bravo", "main.rs:1", "main.rs:2"),
@@ -85,7 +89,7 @@ fn exercise(compressed: bool) {
         assert_eq!(cli(&["ref", name]).0.trim(), reference);
     }
     assert!(cli(&["def", "Probe"]).0.is_empty());
-    assert!(default().0.is_empty());
+    assert!(global().0.is_empty());
     fs::write(root.join("lib.go"), "package demo\nfunc Other() {}\n").unwrap();
     commit();
     let (result, log) = cli(&["ref", "Alpha"]);
@@ -141,7 +145,7 @@ PATH="$ORIGINAL_PATH" exec global "$@"
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let bin = env!("CARGO_BIN_EXE_committags");
-    let args = ["--parser", "native-pygments", "def", "example"];
+    let args = ["--parser", "global-pygments", "def", "example"];
     let result = Command::new(bin)
         .current_dir(root)
         .args(args)
@@ -190,7 +194,7 @@ fn probe_is_reused_and_refreshes_when_import_paths_change() {
         let result = Command::new(env!("CARGO_BIN_EXE_committags"))
             .current_dir(root)
             .env("PYTHONPATH", &imports)
-            .args(["--parser", "native-pygments", "index"])
+            .args(["--parser", "global-pygments", "index"])
             .output()
             .unwrap();
         let log = String::from_utf8(result.stderr).unwrap();
