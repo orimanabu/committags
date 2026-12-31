@@ -13,7 +13,7 @@ cargo test --locked --example rust_scopes
 
 - [既存の CLI テスト](../tests/tree_sitter.rs) は履歴、差分更新、GC、従来の単純名検索も検証する。[Rust の試作](../examples/rust_scopes.rs) では同一ファイル内での候補の一意性も検証する。
 - [追加の CLI テスト](../tests/tree_sitter/scope_cases.rs) は通常 SQLite と `--zstd` の両方で実行する。`check(op, symbol, expected)` は期待する出力との完全一致を調べる。空の期待値は、同名の別定義やスコープ外の参照を返していないかの検証にも使う。
-- `known_gaps` の付いた13テストに、22件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
+- `known_gaps` の付いた14テストに、23件の `gap(reason, op, symbol, current, desired)` がある。`current` は現在の実測出力、`desired` はその制約を解消した場合に期待する出力。通常の CI で **現在の挙動の再現** を検証する。テスト成功時も未解決の差は残っている。将来の機能候補も含み、すべてを現行仕様のバグとみなすものではない。
 - 例えば `rust_known_gaps_receiver_inference_and_function_values` の `Job::new()` は実際には Other を返す。現在は15行目を Job に誤って含め、Other から落とす。両方の検索結果を検証するので片側だけの修正も検出できる。
 - 出力が変わると、テストは理由、検索語、圧縮の有無、改善後の期待値を表示して失敗する。改善したら該当の `gap` を `check` に移す。一部だけ改善した場合は、直った行を確認して `current` を更新し、残る差と理由を保つ。既知の差がなくなったケースはテスト名から `known_gaps` を外す。
 
@@ -75,6 +75,8 @@ cargo test --locked --example rust_scopes
 | 戻り値 | `constructor_references_and_factories`、`static_import_record_and_sibling_boundaries` | 匿名クラス、コンストラクタ参照、静的ファクトリ、record、兄弟クラスとの分離 |
 | 宣言だけの変更 | `return_types_and_inheritance_follow_declaration_only_changes` | 呼び出し側を再解析せず継承と戻り値の変更に追従、var、差分更新、GC |
 | メソッドチェーン | `builders_and_bounded_chains`、`jdk_containers_and_returned_generics` | Builder、8 段と 9 段、var、Map.Entry、List、Optional、Iterator、入れ子の型引数、同名の独自クラスとワイルドカードの除外 |
+| ジェネリクス | `generic_returns_and_known_gaps_method_scope` | 複数引数、record、入れ子、raw 型とワイルドカード、メソッド型変数による隠蔽と推論の制約 |
+| 継承時の型引数 | `generic_inheritance_remaps_slots_and_stops_at_overrides`、`generic_self_typed_builder_and_recursive_parent` | 型引数の順序変更、インターフェース経由、super、オーバーライド、自己参照する型境界、循環の打ち切り |
 | 既知の差 | `known_gaps_ambiguous_overloads` | 同名メソッドの戻り値が異なるときの推論抑制 |
 
 ## 言語をまたぐ境界と未検証範囲

@@ -1408,13 +1408,15 @@ class Caller {
         x.run();
         c.run();
         f.all().get(0).run();
+        f.inherited().run();
     }
 }"#,
     )
     .unwrap();
     fs::write(
         root.join("Types.java"),
-        "package demo; class A { void run() {} } class B { void run() {} }",
+        "package demo; class A { void run() {} } class B { void run() {} }
+         class Parent<T> { T inherited() { return null; } }",
     )
     .unwrap();
     // Keep the one-file change small enough to exercise delta invalidation.
@@ -1430,7 +1432,7 @@ class Caller {
             root.join("Factory.java"),
             format!(
                 "package demo;
-                class Base {{
+                class Base extends Parent<{ty}> {{
                     {ty} make() {{ return null; }}
                     java.util.List<{ty}> all() {{ return null; }}
                 }}
@@ -1455,7 +1457,7 @@ class Caller {
             let query = |ty| cli(&root, z, &["ref", &format!("demo.{ty}.run"), "--rev", rev]).0;
             assert_eq!(
                 query(active),
-                "Caller.java:4\nCaller.java:6\nCaller.java:7\nCaller.java:8\n"
+                "Caller.java:4\nCaller.java:6\nCaller.java:7\nCaller.java:8\nCaller.java:9\n"
             );
             assert_eq!(query(other), "");
         }
@@ -1626,6 +1628,125 @@ class Factory {
                 "Item.work",
                 "Client.java:11\nClient.java:13\nClient.java:16\nClient.java:17\n",
             );
+        },
+    );
+}
+
+#[test]
+fn java_generic_returns_and_known_gaps_method_scope() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package api;
+import java.util.List;
+import java.util.Map;
+class A { void run() {} }
+class B { void run() {} }
+record Pair<K,V>(K key, V value) {}
+class Box<T> {
+    T get() {return null;}
+    List<T> many() {return null;}
+    Pair<T, B> pair() {return null;}
+    <T> T shadow(T arg) {return arg;}
+    <X> T unshadowed(X arg) {return null;}
+}
+class Caller {
+    void test(Box<A> a, Box<B> b, Box<?> unknown, Box raw, Pair<Map<A,B>, Box<B>> nested) {
+        a.get().run();
+        b.get().run();
+        a.many().get(0).run();
+        a.pair().key().run();
+        a.pair().value().run();
+        nested.value().get().run();
+        nested.key().get(null).run();
+        unknown.get().run();
+        raw.get().run();
+        a.shadow(new B()).run();
+        a.unshadowed(new B()).run();
+    }
+}"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "api.A.run",
+                "Types.java:16\nTypes.java:18\nTypes.java:19\nTypes.java:26\n",
+            );
+            c.gap(
+                "method type parameters shadow class parameters and need argument inference",
+                "ref",
+                "B.run",
+                "Types.java:17\nTypes.java:20\nTypes.java:21\nTypes.java:22\n",
+                "Types.java:17\nTypes.java:20\nTypes.java:21\nTypes.java:22\nTypes.java:25\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn java_generic_inheritance_remaps_slots_and_stops_at_overrides() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package api;
+class A { void run() {} }
+class B extends A { void run() {} }
+interface Source<T> { T read(); }
+interface More<U> extends Source<java.util.List<U>> {}
+abstract class Parent<X,Y> implements More<Y> { X first() { return null; } }
+abstract class Flip<L,R> extends Parent<R,L> {}
+abstract class Child extends Flip<A,B> {}
+class Base<T> { T get() {return null;} }
+class Concrete extends Base<A> {
+    B get() {return null;}
+    void call() { super.get().run(); }
+}
+class Items extends java.util.ArrayList<A> {}
+class Caller {
+    void f(Child c, Concrete d, Items items) {
+        c.first().run();
+        c.read().get(0).run();
+        d.get().run();
+        items.get(0).run();
+    }
+}"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "A.run",
+                "Types.java:12\nTypes.java:18\nTypes.java:20\n",
+            );
+            c.check("ref", "B.run", "Types.java:17\nTypes.java:19\n");
+            c.check("def", "Child.read", "Types.java:4\n");
+            c.check("ref", "Source.read", "Types.java:18\n");
+        },
+    );
+}
+
+#[test]
+fn java_generic_self_typed_builder_and_recursive_parent() {
+    fixture(
+        &[(
+            "Builders.java",
+            r#"package example;
+class Product { void start() {} }
+abstract class Base<C, B extends Base<C,B>> {
+    abstract B configure();
+    abstract C build();
+}
+abstract class Builder extends Base<Product, Builder> {}
+class Cycle<T> extends Cycle<Cycle<T>> {}
+class Client {
+    void test(Builder b, Cycle<Product> c) {
+        b.configure().configure().build().start();
+        c.unresolved().start();
+    }
+}"#,
+        )],
+        |c| {
+            c.check("ref", "Product.start", "Builders.java:11\n");
+            c.check("ref", "start", "Builders.java:11\nBuilders.java:12\n");
         },
     );
 }

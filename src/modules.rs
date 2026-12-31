@@ -79,14 +79,16 @@ impl Link {
                 child,
                 parent,
                 interface,
-            } => db
-                .prepare_cached("INSERT OR IGNORE INTO java_parents VALUES(?,?,?,?)")?
-                .execute(params![
-                    java_type(db, &child)?,
-                    java_type(db, &parent)?,
-                    blob,
-                    interface
-                ])?,
+            } => {
+                let child = java_type(db, &child)?;
+                let base = java_type(db, crate::syntax::java::erased(&parent))?;
+                if parent.contains('<') {
+                    db.prepare_cached("INSERT OR IGNORE INTO java_bindings VALUES(?,?,?,?)")?
+                        .execute(params![child, base, blob, parent])?;
+                }
+                db.prepare_cached("INSERT OR IGNORE INTO java_parents VALUES(?,?,?,?)")?
+                    .execute(params![child, base, blob, interface])?
+            }
             Link::JavaReturn {
                 blob,
                 owner,

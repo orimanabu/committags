@@ -93,3 +93,8 @@ CREATE TABLE IF NOT EXISTS java_chains (
     member TEXT, owner INTEGER, factory TEXT, blob INTEGER, line INTEGER,
     PRIMARY KEY(member,owner,factory,blob)
 ) WITHOUT ROWID;
+-- Preserve generic signatures separately from the erased hierarchy index.
+CREATE TABLE IF NOT EXISTS java_bindings (
+    child INTEGER, parent INTEGER, blob INTEGER, signature TEXT,
+    PRIMARY KEY(child,parent,blob)
+) WITHOUT ROWID;

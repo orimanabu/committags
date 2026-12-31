@@ -69,7 +69,7 @@ committags def org.apache.kafka.clients.producer.KafkaProducer.send
 committags ref KafkaProducer.KafkaProducer
 ```
 
-型名、メソッド、フィールド、enum 定数、record コンポーネントを検索できます。明示的なコンストラクタは `型名.型名` で指定します。呼び出し先は宣言型、明示的な import、static import、直接の new 式などから推定します。継承先からの呼び出しや、明示された戻り値を最大 8 段たどるメソッドチェーンにも対応します。`Map.Entry.getKey()`、`List.get()`、`Optional.get()` などは宣言の型引数を使います。オーバーロードはまとめて返します。ラムダ引数などで型を推定できない場合は単純名でも検索してください。[Kafka での測定と制約](docs/java-scopes.md)も参照してください。
+型名、メソッド、フィールド、enum 定数、record コンポーネントを検索できます。明示的なコンストラクタは `型名.型名` で指定します。呼び出し先は宣言型、明示的な import、static import、直接の new 式などから推定します。継承先からの呼び出しや、明示された戻り値を最大 8 段たどるメソッドチェーンにも対応します。`Map.Entry.getKey()`、`List.get()`、`Optional.get()` などは宣言の型引数を使います。独自のクラス、インターフェース、record でも、宣言時の型引数を継承先からたどって戻り値の型を解決します。オーバーロードはまとめて返します。ラムダ引数などで型を推定できない場合は単純名でも検索してください。[Kafka での測定と制約](docs/java-scopes.md)も参照してください。
 
 ### Python の修飾名検索（実験的）
 

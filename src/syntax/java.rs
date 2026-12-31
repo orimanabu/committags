@@ -31,6 +31,7 @@ impl Extractor {
             links,
             chains: HashMap::new(),
             results: HashMap::new(),
+            parameters: Vec::new(),
             superclass: String::new(),
             package: "",
             imports: HashMap::new(),
@@ -72,6 +73,7 @@ struct File<'a> {
     links: &'a mut Vec<Link>,
     chains: HashMap<(String, String, &'a str), Vec<u32>>,
     results: HashMap<(String, &'a str), Option<String>>,
+    parameters: Vec<(&'a str, Option<usize>)>,
     superclass: String,
     package: &'a str,
     imports: HashMap<&'a str, &'a str>,
@@ -203,8 +205,11 @@ impl<'a> File<'a> {
         if raw == "var" || node.kind() == "array_type" || raw.ends_with("[]") {
             return String::new();
         }
+        if let Some((_, slot)) = self.parameters.iter().rev().find(|(name, _)| *name == raw) {
+            return slot.map_or_else(|| "?".into(), |i| format!("@{i}"));
+        }
         let base = self.qualify(raw);
-        if node.kind() != "generic_type" || depth >= MAX_STEPS || container(&base).is_none() {
+        if node.kind() != "generic_type" || depth >= MAX_STEPS {
             return base;
         }
         let Some(args) = node
@@ -223,12 +228,12 @@ impl<'a> File<'a> {
                 _ => "?".to_string(),
             })
             .collect();
-        let expected = if matches!(container(&base), Some("Entry" | "Map")) {
-            2
-        } else {
-            1
+        let valid = match container(&base) {
+            Some("Entry" | "Map") => types.len() == 2,
+            Some(_) => types.len() == 1,
+            None => !types.is_empty(),
         };
-        if types.len() != expected {
+        if !valid {
             return base;
         }
         format!("{base}<{}>", types.join(","))
@@ -341,6 +346,27 @@ impl<'a> File<'a> {
         }
     }
 
+    // Class slots are positional so a renamed type variable keeps its meaning.
+    // Method parameters shadow class parameters but require call-site inference.
+    fn bind_parameters(&mut self, node: Node, class: bool) {
+        let Some(params) = node.child_by_field_name("type_parameters") else {
+            return;
+        };
+        for (index, param) in params
+            .named_children(&mut params.walk())
+            .filter(|n| n.kind() == "type_parameter")
+            .enumerate()
+        {
+            if let Some(id) = param
+                .named_children(&mut param.walk())
+                .find(|n| n.kind() == "type_identifier")
+            {
+                self.parameters
+                    .push((self.text(id), class.then_some(index)));
+            }
+        }
+    }
+
     fn parents(&mut self, node: Node) {
         for clause in node.named_children(&mut node.walk()) {
             let interface = match clause.kind() {
@@ -361,7 +387,7 @@ impl<'a> File<'a> {
                 .named_children(&mut list.walk())
                 .filter(|n| !n.is_extra())
             {
-                let parent = erased(&self.ty(ty)).to_owned();
+                let parent = self.ty(ty);
                 if parent.is_empty() {
                     continue;
                 }
@@ -385,6 +411,7 @@ impl<'a> File<'a> {
         let field = |s| n.child_by_field_name(s);
         let name = field("name");
         let saved = self.locals.len();
+        let parameter_count = self.parameters.len();
         let mut restore = None;
         match n.kind() {
             "package_declaration" | "import_declaration" => {
@@ -435,7 +462,9 @@ impl<'a> File<'a> {
                     std::mem::replace(&mut self.owner, path),
                     std::mem::take(&mut self.fields),
                     std::mem::take(&mut self.superclass),
+                    std::mem::take(&mut self.parameters),
                 ));
+                self.bind_parameters(n, true);
                 self.parents(n);
                 if let Some(body) = field("body") {
                     self.collect_fields(body);
@@ -451,11 +480,13 @@ impl<'a> File<'a> {
                     std::mem::take(&mut self.owner),
                     std::mem::take(&mut self.fields),
                     std::mem::take(&mut self.superclass),
+                    std::mem::take(&mut self.parameters),
                 ));
             }
             "method_declaration" | "annotation_type_element_declaration" | "enum_constant" => {
                 if let Some(name) = name {
                     if n.kind() == "method_declaration" {
+                        self.bind_parameters(n, false);
                         let result = field("type")
                             .filter(|t| {
                                 matches!(
@@ -471,6 +502,7 @@ impl<'a> File<'a> {
                 }
             }
             "constructor_declaration" | "compact_constructor_declaration" => {
+                self.bind_parameters(n, false);
                 if let Some(name) = name {
                     self.constructor(name, &self.owner.clone(), true);
                 }
@@ -588,11 +620,13 @@ impl<'a> File<'a> {
         for child in n.named_children(&mut n.walk()) {
             self.walk(child, depth + 1);
         }
-        if let Some((owner, fields, superclass)) = restore {
+        if let Some((owner, fields, superclass, parameters)) = restore {
+            self.parameters = parameters;
             self.superclass = superclass;
             self.owner = owner;
             self.fields = fields;
         }
+        self.parameters.truncate(parameter_count);
         if matches!(
             n.kind(),
             "block"

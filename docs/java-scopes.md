@@ -1,6 +1,6 @@
 # Java の修飾名検索と Apache Kafka での評価
 
-既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v17 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
+既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v18 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
 
 ## 検索の使い分け
 
@@ -29,7 +29,7 @@ committags ref TopicPartition.topic
 - Phase A では extends と implements を記録する。定義検索は同名の宣言が見つかるまで親をたどり、クラス側を優先する。参照検索は指定した型とその子孫から、同じ宣言に解決される呼び出しを集める。子クラス指定で兄弟クラスの参照は拾わない。オーバーライドは名前単位で判定し、super の明示呼び出しは親を起点とする。循環は訪問済み集合で防ぎ、上方向の探索は 64 階層に制限する。
 - Phase B ではメソッドの戻り値宣言と record コンポーネントの型を使う。`obj.make().run()`、`Factory.create().run()`、`var x = obj.make(); x.run();` のように戻り値を 1 段たどる。同名メソッドで戻り値が一致しない場合は推論を控える。
 - 型名は整数 ID で共有し、同じ blob 内の同じ呼び出しについて行番号の差分をまとめて保存する。継承関係、戻り値、呼び出しを別々に保存し、検索時に選択中のスナップショットにある情報だけを組み合わせる。宣言だけを変更する回帰テストでは parsed=1 の差分更新と GC 後のコミット往復を検証した。
-- アクセス修飾子、引数の型や個数、型引数の置換、ワイルドカード import、ラムダ引数の暗黙型、生成コードは厳密に解決しない。例えば子が別の引数を取る同名メソッドを持つと、親のオーバーロードを隠す場合がある。曖昧なオーバーロードは [CLI テスト](../tests/tree_sitter/scope_cases.rs) に現状と期待値を記録した。
+- アクセス修飾子、引数の型や個数、ワイルドカード import、ラムダ引数の暗黙型、生成コードは厳密に解決しない。例えば子が別の引数を取る同名メソッドを持つと、親のオーバーロードを隠す場合がある。曖昧なオーバーロードは [CLI テスト](../tests/tree_sitter/scope_cases.rs) に現状と期待値を記録した。
 
 ## メソッドチェーンと標準ライブラリ（v17）
 
@@ -44,7 +44,14 @@ committags ref TopicPartition.topic
 | `Collection<T>`、`Set<T>`、`Iterator<T>` | iterator または next |
 | `Optional<T>` | get、orElse、orElseGet、orElseThrow |
 
-ArrayList、LinkedList、HashMap、LinkedHashMap、SortedMap、TreeMap、ConcurrentMap、ConcurrentHashMap も対象。独自クラスの同名メソッドには標準ライブラリの規則を適用しない。`List<?>` の要素型、ダイヤモンド演算子だけからの型推論、独自クラスの型パラメーター置換、Stream のラムダ引数推論は対象外。
+ArrayList、LinkedList、HashMap、LinkedHashMap、SortedMap、TreeMap、ConcurrentMap、ConcurrentHashMap も対象。独自クラスの同名メソッドには標準ライブラリの規則を適用しない。`List<?>` の要素型、ダイヤモンド演算子だけからの型推論、Stream のラムダ引数推論は対象外。
+
+## 独自のジェネリック型と継承（v18）
+
+- C3 はクラス、インターフェース、record の型変数を宣言順で記録する。`Pair<K,V>` に対する `Pair<A,B>.value()` の戻り値は B になる。戻り値が `List<V>` なら `List<B>` に置き換え、引き続き get の結果を解決できる。検索中のキャッシュも型引数を含めた受け手の型で区別する。
+- C4 は extends と implements の型引数を blob ごとに保存する。`Flip<L,R> extends Parent<R,L>` の場合、`Flip<A,B>` の親は `Parent<B,A>` になる。継承関係をたどるたびに置き換えるため、途中で型変数名や順番が変わってもよい。オーバーライドがある場合はその戻り値を優先する。既存の継承索引には型引数を除いた名前を維持し、追加の型情報は java_bindings に保存する。
+- 親の型引数だけが変わっても検索時に対象コミットの情報を使う。差分更新で宣言ファイルだけを再解析するケースと GC 後の検索を CLI テストで確認した。
+- 型引数を省略した raw 型やワイルドカードから具体型は推定しない。メソッド自身が宣言する型変数はクラスの同名の型変数を隠す。呼び出しの実引数からメソッドの型変数を推論する機能、型境界の検証、非 static 内部クラスからの外側の型変数の参照には未対応。再帰的な宣言の探索は深さと訪問数、展開サイズで制限する。
 
 ## Kafka での初期測定（v15、8974358）
 
@@ -125,3 +132,24 @@ v16 と同じコミット・測定手順で、検索語に `Builder.build` と `
 
 - `.topicPartition().topic()` は 33/37 → 34/37、`.topicPartition().partition()` は 73/77 → 76/77。新たに検出した 4 件は FetchResponse.java、ShareFetchResponse.java、ShareAcknowledgeResponse.java の `Map.Entry<TopicIdPartition, ...>` で、getKey の戻り値を経由する。残り 4 件は暗黙のラムダ引数を経由する。
 - `git grep -nE 'new MetadataDelta\.Builder\(\)\.setImage\(.*\)\.build\(' HEAD -- '*.java'` に一致する 11 行すべてを完全修飾名の検索で確認した。短い `Builder.build` は定義が 190 行あり、同名の候補が多いときには完全修飾名で絞ると検索時間も短縮できた。
+
+## Kafka での再測定（v18）
+
+v17 と同じ Kafka コミットと測定手順で、18 語に下表の先頭 3 語と `ConsumerGroupHeartbeatResponseData.memberEpoch` を追加した。22 語の def / ref 全 44 検索で通常版と --zstd の出力が一致した。v17 との比較で既存の行はすべて残った。
+
+| 保存方式 | 初回構築 | 初回 DB | v17 からの増加 | 親への更新 | HEAD の再利用 |
+|---|---:|---:|---:|---:|---:|
+| 既定 | 4.48 秒 | 81.99 MiB | 0.76 MiB | 165 ms | 16.2 ms |
+| --zstd | 3.49 秒 | 26.03 MiB | 0.74 MiB | 160 ms | 12.7 ms |
+
+| 参照検索 | v17 行数 | v18 行数 | 既定 ms | --zstd ms |
+|---|---:|---:|---:|---:|
+| `StreamsGroupHeartbeatResult.data` | 17 | 241 | 12.5 | 15.3 |
+| `ClientResponse.responseBody` | 58 | 60 | 13.7 | 15.7 |
+| `Windowed.window` | 73 | 98 | 9.5 | 15.2 |
+| `Builder.build` | 3503 | 3524 | 31.8 | 97.7 |
+
+- `CoordinatorResult<T,U>.response()` が T を返すことを利用し、`.response().data(` のある 224 行すべてを新たに StreamsGroupHeartbeatResult.data の候補として検出した。文字列との照合であり、コンパイラで型を確認した件数ではない。
+- `RequestFuture<ClientResponse>` の value 経由で TopicMetadataFetcher.java の 108 行と BrokerApiVersionsCommand.java の 228 行が追加された。
+- ExampleConnectIntegrationTest.java の 91 行では、EmbeddedConnectCluster.Builder の親 `EmbeddedConnectBuilder<C,B>` が numBrokers、workerProps、brokerProps で B を返す。B に子の Builder 型を当てはめることで、末尾の build までたどれた。
+- ConsumerGroupHeartbeatResponseData の Java 定義は対象コミットに含まれず、memberEpoch の定義・参照はともに 0 行だった。前回の TopicPartition の照合で残った暗黙のラムダ引数 4 件は今回も対象外。

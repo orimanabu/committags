@@ -8,8 +8,59 @@ use anyhow::Result;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
+// Type names contain fully qualified Java identifiers and nested argument lists.
+// Split only at top-level commas, so Map<K,V> occupies one argument slot.
+fn arguments(owner: &str) -> Vec<&str> {
+    let Some((_, args)) = owner.strip_suffix('>').and_then(|s| s.split_once('<')) else {
+        return vec![];
+    };
+    let mut depth = 0usize;
+    args.split(|c| match c {
+        '<' => {
+            depth += 1;
+            false
+        }
+        '>' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        ',' => depth == 0,
+        _ => false,
+    })
+    .collect()
+}
+
+// A substitution is simultaneous: a slot inside an actual argument belongs to
+// its caller, never to the declaration being instantiated here.
+fn instantiate(template: &str, args: &[&str]) -> String {
+    if !template.contains('@') {
+        return template.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some((prefix, tail)) = rest.split_once('@') {
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let arg = tail[..digits]
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| args.get(i))
+            .copied()
+            .unwrap_or("?");
+        // Bound expansion for recursive declarations such as A<T> extends A<Pair<T,T>>.
+        if out.len() + prefix.len() + arg.len() > 16384 {
+            return "?".into();
+        }
+        out.push_str(prefix);
+        out.push_str(arg);
+        rest = &tail[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 enum Direction {
     Parents,
+    Signatures,
     Children,
     ShortChild,
     ShortParent,
@@ -23,15 +74,23 @@ struct Resolver<'a> {
 
 impl Resolver<'_> {
     fn edges(&self, direction: Direction, value: &str) -> Result<Vec<(String, String, bool)>> {
+        let (parent, bindings) = if matches!(direction, Direction::Signatures) {
+            (
+                "COALESCE(b.signature,p.name)",
+                "LEFT JOIN java_bindings b ON b.child=t.child AND b.parent=t.parent AND b.blob=t.blob",
+            )
+        } else {
+            ("p.name", "")
+        };
         let (side, key) = match direction {
             Direction::ShortChild => ("child", "simple"),
             Direction::ShortParent => ("parent", "simple"),
-            Direction::Parents => ("child", "name"),
+            Direction::Parents | Direction::Signatures => ("child", "name"),
             Direction::Children => ("parent", "name"),
         };
         let mut stmt = self.search.db.prepare_cached(&format!(
-            "{LAYERS} SELECT c.name,p.name,t.interface FROM layers CROSS JOIN java_parents t CROSS JOIN files f
-             CROSS JOIN java_types c CROSS JOIN java_types p
+            "{LAYERS} SELECT c.name,{parent},t.interface FROM layers CROSS JOIN java_parents t CROSS JOIN files f
+             CROSS JOIN java_types c CROSS JOIN java_types p {bindings}
              WHERE t.{side} IN (SELECT id FROM java_types WHERE {key}=?2)
                AND c.id=t.child AND p.id=t.parent {ACTIVE} ORDER BY t.interface"
         ))?;
@@ -50,21 +109,28 @@ impl Resolver<'_> {
         seen: &mut HashSet<String>,
         depth: usize,
     ) -> Result<HashSet<String>> {
-        if depth >= 64 || !seen.insert(owner.into()) {
+        if depth >= 64 || seen.len() >= 256 || !seen.insert(owner.into()) {
             return Ok(HashSet::new());
         }
+        if let Some(result) = library_result(owner, method) {
+            return Ok(HashSet::from([result]));
+        }
+        let args = arguments(owner);
         let mut stmt = self.search.db.prepare_cached(&format!(
             "{LAYERS} SELECT COALESCE(r.name,'') FROM layers CROSS JOIN java_returns t CROSS JOIN files f
              LEFT JOIN java_types r ON r.id=t.result
              WHERE t.owner=(SELECT id FROM java_types WHERE name=?2) AND t.method=?3 {ACTIVE}"
         ))?;
         let mut results = stmt
-            .query_map(params![self.search.id, owner, method], |r| r.get(0))?
+            .query_map(params![self.search.id, erased(owner), method], |r| {
+                Ok(instantiate(r.get_ref(0)?.as_str()?, &args))
+            })?
             .collect::<rusqlite::Result<HashSet<String>>>()?;
         drop(stmt);
         if results.is_empty() {
-            for (_, parent, interface) in self.edges(Direction::Parents, owner)? {
-                results.extend(self.returns(&parent, method, seen, depth + 1)?);
+            for (_, parent, interface) in self.edges(Direction::Signatures, erased(owner))? {
+                let bound = instantiate(&parent, &args);
+                results.extend(self.returns(&bound, method, seen, depth + 1)?);
                 if !interface && !results.is_empty() {
                     break;
                 }
@@ -85,13 +151,17 @@ impl Resolver<'_> {
                 current = result;
                 continue;
             }
-            let key = (erased(&current).to_owned(), method.to_owned());
+            // Cache by the complete receiver: Box<A> and Box<B> can occur on one line.
+            let key = (current.clone(), method.to_owned());
             let step = match cache.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let results = self.returns(&e.key().0, method, &mut HashSet::new(), 0)?;
                     let result = if results.len() == 1 {
-                        results.into_iter().next().filter(|t| !t.is_empty())
+                        results
+                            .into_iter()
+                            .next()
+                            .filter(|t| !t.is_empty() && t != "?" && !t.starts_with('@'))
                     } else {
                         None
                     };
