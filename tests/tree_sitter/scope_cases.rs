@@ -1116,3 +1116,57 @@ new E().run();
         },
     );
 }
+
+#[test]
+fn rust_macro_arguments_resolve_explicit_calls() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"mod api {
+    pub struct Symbol;
+    impl Symbol {
+        pub fn intern() {}
+        fn test() { assert_eq!(Self::intern(), ()); }
+    }
+}
+use crate::api::Symbol as Alias;
+fn f() {
+    vec![Alias::intern(), Alias::intern()];
+    outer!(inner!(crate::api::Symbol::
+        intern()));
+    log!("Alias::intern()", /* Alias::intern() */ Alias::intern);
+    stringify!(Alias::intern());
+    outer!(stringify!(Alias::intern()));
+    outer!(Alias::intern!());
+}
+macro_rules! m { () => { Alias::intern() } }
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "api::Symbol::intern",
+                "lib.rs:5\nlib.rs:10\nlib.rs:12\n",
+            );
+            c.check("ref", "Symbol::intern", "lib.rs:5\nlib.rs:10\nlib.rs:12\n");
+        },
+    );
+}
+
+#[test]
+fn rust_two_part_queries_keep_external_modules_and_macro_imports() {
+    fixture(
+        &[
+            (
+                "lib.rs",
+                "mod Api;\nuse crate::Api as A;\nfn f() { assert!(A::ready()); }\n",
+            ),
+            ("Api.rs", "pub fn ready() -> bool { true }\n"),
+        ],
+        |c| {
+            c.check("def", "Api::ready", "Api.rs:1\n");
+            c.check("ref", "Api::ready", "lib.rs:3\n");
+            c.check("ref", "crate::Api::ready", "lib.rs:3\n");
+        },
+    );
+}

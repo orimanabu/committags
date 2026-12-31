@@ -26,6 +26,7 @@ cargo test --locked --example rust_scopes
 | 単純名 | `constant_values_and_c_enum_references`、`type_paths_and_function_values` | 定数、型注釈、ジェネリック、関数値、マクロ引数、文字列の除外 |
 | 試作 | `modules_receivers_and_forward_references`、`shadowing_starts_after_initialization_and_ends_at_block_exit`、`ambiguous_and_unknown_targets_stay_unresolved` | 前方参照、束縛開始・終了、重複定義や未知の型を一意とみなさないこと |
 | 字句スコープ | `qualified_calls_follow_scope_and_revision`、`lexical_paths_forward_calls_and_trait_boundaries` | self、Self、super、クロージャ、構造体リテラル、関連定数、trait 実装と固有メソッドの区別 |
+| マクロ引数 | `macro_arguments_resolve_explicit_calls`、`two_part_queries_keep_external_modules_and_macro_imports` | 入れ子、別名、Self、外部モジュール、文字列・コメント・stringify!・マクロ定義の除外 |
 | パス | `generic_receivers_and_nested_imports`、`imports_resolve_calls_within_the_selected_crate_and_revision` | 型引数を持つレシーバー、入れ子の use、別名、同じ blob を持つ別クレート |
 | 同名候補 | `qualified_names_keep_ambiguous_suffixes_and_require_live_definitions`、`suffix_lookup_keeps_boundaries_and_merges_lines` | 末尾名の境界、複数定義、行の重複、定義削除 |
 | 起点と履歴 | `modules_follow_manifest_and_revision_without_checkout`、`parent_changes_and_cfg_paths_survive_gc`、`cargo_targets_respect_discovery_flags_and_explicit_paths` | lib、bin、example、bench、build、検出無効化、mod.rs、path、cfg の複数候補、GC |

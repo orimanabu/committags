@@ -51,6 +51,15 @@ impl<'a> Analysis<'a> {
                 _ => break,
             }
         }
+        self.resolve_path(current, parts.into_iter().rev(), scope)
+    }
+
+    fn resolve_path(
+        &self,
+        current: Node,
+        parts: impl Iterator<Item = &'a str>,
+        scope: &Scope,
+    ) -> Option<String> {
         let first = self.text(current);
         let mut prefix = match first {
             "Self" => scope.owner.clone()?,
@@ -68,7 +77,7 @@ impl<'a> Analysis<'a> {
                 .unwrap_or_else(|| join(&scope.module, first)),
             _ => return None,
         };
-        for part in parts.into_iter().rev() {
+        for part in parts {
             if !prefix.is_empty() {
                 prefix.push_str("::");
             }
@@ -156,9 +165,63 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    // Macro arguments are token trees, not expression nodes. Only accept
+    // explicit paths followed by a parenthesized group, without expanding macros.
+    fn macro_calls(&mut self, tree: Node, scope: &Scope, depth: usize) {
+        if depth >= 128 {
+            return;
+        }
+        let tokens: Vec<_> = tree
+            .children(&mut tree.walk())
+            .filter(|n| !n.is_extra())
+            .collect();
+        for (i, group) in tokens.iter().enumerate() {
+            if group.kind() != "token_tree" {
+                continue;
+            }
+            if i >= 2 && tokens[i - 1].kind() == "!" && self.text(tokens[i - 2]) == "stringify" {
+                continue;
+            }
+            if i >= 3
+                && group.child(0).is_some_and(|n| n.kind() == "(")
+                && tokens[i - 1].kind() == "identifier"
+                && tokens[i - 2].kind() == "::"
+            {
+                let mut first = i - 3;
+                while first >= 2
+                    && tokens[first - 1].kind() == "::"
+                    && tokens[first].kind() == "identifier"
+                {
+                    first -= 2;
+                }
+                if first == 0 || tokens[first - 1].kind() != "::" {
+                    let parts = tokens[first + 2..i]
+                        .iter()
+                        .step_by(2)
+                        .map(|n| self.text(*n));
+                    if let Some(target) = self.resolve_path(tokens[first], parts, scope) {
+                        self.calls
+                            .push((tokens[i - 1].start_position().row + 1, Some(target)));
+                    }
+                }
+            }
+            self.macro_calls(*group, scope, depth + 1);
+        }
+    }
+
     fn walk(&mut self, node: Node, scope: &mut Scope<'a>, depth: usize) {
         // Bound recursion on pathological input. Simple tags use the full tree.
-        if depth >= 128 || matches!(node.kind(), "token_tree" | "macro_definition") {
+        if depth >= 128 || node.kind() == "macro_definition" {
+            return;
+        }
+        if node.kind() == "token_tree" {
+            if let Some(parent) = node.parent().filter(|p| p.kind() == "macro_invocation")
+                && !parent
+                    .child_by_field_name("macro")
+                    .is_some_and(|name| self.text(name).rsplit("::").next() == Some("stringify"))
+            {
+                self.macro_calls(node, scope, depth);
+            }
             return;
         }
         let field = |key| node.child_by_field_name(key);

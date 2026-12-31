@@ -352,6 +352,19 @@ pub fn resolve(
     mut definitions: impl FnMut(&str) -> Result<crate::Hits>,
     references: bool,
 ) -> Result<(crate::Hits, HashSet<PathBuf>)> {
+    // A two-part unrooted key can only cross a file boundary through
+    // a module named by its first part. Stale links merely force a full lookup.
+    if !rooted
+        && let Some((module, item)) = key.split_once("::")
+        && !item.contains("::")
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rust_links WHERE name=?1)",
+            [module],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok((Vec::new(), HashSet::new()));
+    }
     let graph = Graph::load(db, id)?;
     let mut hits = Vec::new();
     let mut roots = HashSet::new();
