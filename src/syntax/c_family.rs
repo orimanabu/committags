@@ -28,13 +28,6 @@ impl Extractor {
     }
 
     pub(super) fn collect(&mut self, source: &[u8], id: i64, tags: &mut Tags) -> Result<()> {
-        let tree = self
-            .parser
-            .parse(source, None)
-            .context("C/C++ parse cancelled")?;
-        let mut captures = self.cursor.captures(&self.query, tree.root_node(), source);
-        let mut declarations = HashSet::new();
-        let mut locals: HashMap<&[u8], usize> = HashMap::new();
         let mut insert = |bytes: &[u8], def: bool, row: usize| -> Result<()> {
             if !bytes.is_empty() {
                 let name = std::str::from_utf8(bytes)?;
@@ -44,6 +37,21 @@ impl Extractor {
             }
             Ok(())
         };
+        if source.len() >= 64 * 1024
+            && let Some(macros) = numeric_macros(source)
+        {
+            for (name, def, row) in macros {
+                insert(name, def, row)?;
+            }
+            return Ok(());
+        }
+        let tree = self
+            .parser
+            .parse(source, None)
+            .context("C/C++ parse cancelled")?;
+        let mut captures = self.cursor.captures(&self.query, tree.root_node(), source);
+        let mut declarations = HashSet::new();
+        let mut locals: HashMap<&[u8], usize> = HashMap::new();
         let mut macro_end = 0;
         while let Some((m, i)) = captures.next() {
             let cap = m.captures()[*i];
@@ -190,4 +198,138 @@ fn macro_tags(
         s = &s[n..];
     }
     Ok(())
+}
+
+// Recognize only complete lists of numeric object macros, optionally wrapped
+// in one include guard. Validate the whole file before emitting any tags.
+fn numeric_macros(source: &[u8]) -> Option<Vec<(&[u8], bool, usize)>> {
+    let mut tags = Vec::new();
+    let mut guard = None;
+    let mut closed = false;
+    let mut comment = false;
+    for (row, line) in source.split(|&b| b == b'\n').enumerate() {
+        if line.contains(&b'\\') {
+            return None;
+        }
+        let line = line.trim_ascii();
+        if comment {
+            if let Some(end) = line.windows(2).position(|w| w == b"*/") {
+                if end + 2 != line.len() {
+                    return None;
+                }
+                comment = false;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with(b"//") {
+            continue;
+        }
+        if line == b"/*" && tags.is_empty() {
+            comment = true;
+            continue;
+        }
+        if closed {
+            return None;
+        }
+        if line == b"#endif" && guard.is_some() && tags.len() >= 2 {
+            closed = true;
+            continue;
+        }
+        let mut parts = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|s| !s.is_empty());
+        let directive = parts.next()?;
+        let name = parts.next()?;
+        if name[0].is_ascii_digit() || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return None;
+        }
+        match directive {
+            b"#ifndef" if tags.is_empty() => {
+                guard = Some(name);
+                tags.push((name, false, row));
+            }
+            b"#define" => {
+                if guard.is_some() && tags.len() == 1 {
+                    if guard != Some(name) {
+                        return None;
+                    }
+                } else {
+                    let value = parts.next()?;
+                    if !value[0].is_ascii_digit() || !value.iter().all(u8::is_ascii_alphanumeric) {
+                        return None;
+                    }
+                }
+                tags.push((name, true, row));
+            }
+            _ => return None,
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    (!comment && guard.is_some() == closed && !tags.is_empty()).then_some(tags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_headers_match_tree_sitter() -> Result<()> {
+        for cpp in [false, true] {
+            let mut extractor = Extractor::new(cpp)?;
+            for source in [
+                "#define FIRST 1\n#define SECOND 0xffUL\n",
+                "/*\nLicense\n*/\n#ifndef REG_H\n#define REG_H\n// addresses\n#define REG_0 0x0L\n#endif\n",
+                "#define NUMBER 123",
+            ] {
+                let source = source.as_bytes();
+                let mut expected = Tags::new();
+                extractor.collect(source, 1, &mut expected)?;
+                let mut actual = Tags::new();
+                for (name, def, row) in numeric_macros(source).unwrap() {
+                    actual
+                        .entry((std::str::from_utf8(name)?.to_owned(), def, 1))
+                        .or_default()
+                        .push(row as u32 + 1);
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_headers_keep_line_numbers_and_fall_back_without_partial_tags() -> Result<()> {
+        let mut extractor = Extractor::new(false)?;
+        let mut source = "// padding\n".repeat(7000);
+        source.push_str("#define FIRST 0x10UL\n");
+        let mut tags = Tags::new();
+        extractor.collect(source.as_bytes(), 1, &mut tags)?;
+        assert_eq!(tags[&("FIRST".into(), true, 1)], [7001]);
+
+        source.push_str("#define SECOND FIRST\n");
+        extractor.collect(source.as_bytes(), 2, &mut tags)?;
+        assert_eq!(tags[&("FIRST".into(), true, 2)], [7001]);
+        assert_eq!(tags[&("FIRST".into(), false, 2)], [7002]);
+        assert_eq!(tags[&("SECOND".into(), true, 2)], [7002]);
+        Ok(())
+    }
+
+    #[test]
+    fn complex_headers_fall_back() {
+        for suffix in [
+            "#define ALIAS FIRST\n",
+            "#define CALL(x) x\n",
+            "#define FLAG 1 /* comment */\n",
+            "int variable;\n",
+            "#if FLAG\n#define VALUE 1\n#endif\n",
+            "// continued\\\n#define HIDDEN 1\n",
+            "#define MULTI 1\\\n+2\n",
+            "#ifndef NAME\n",
+        ] {
+            assert!(numeric_macros(format!("#define FIRST 1\n{suffix}").as_bytes()).is_none());
+        }
+    }
 }

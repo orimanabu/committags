@@ -319,8 +319,16 @@ impl BlobReader {
         mut consume: impl FnMut(&Blob, &mut dyn Read) -> Result<()>,
     ) -> Result<()> {
         let Self { input, reader } = self;
+        // Keep one request ahead while parsing the current blob. The next
+        // request is small enough to fit even if Git is blocked on stdout.
+        let mut requests = blobs.iter();
+        if let Some(first) = requests.next() {
+            writeln!(input, "{}", first.oid)?;
+        }
         for b in blobs {
-            writeln!(input, "{}", b.oid)?;
+            if let Some(next) = requests.next() {
+                writeln!(input, "{}", next.oid)?;
+            }
             let mut header = String::new();
             reader.read_line(&mut header)?;
             let size: u64 = header
