@@ -18,7 +18,7 @@ fn supported(path: &str, parser: &Config) -> bool {
     if parser.mode == crate::parser::Mode::TreeSitter
         && Path::new(path)
             .file_name()
-            .is_some_and(|n| n == "Cargo.toml")
+            .is_some_and(|n| n == "Cargo.toml" || n == "go.mod")
     {
         return true;
     }

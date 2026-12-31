@@ -1,4 +1,5 @@
 mod c_family;
+pub(crate) mod go;
 mod rust;
 pub(crate) mod rust_scopes;
 use crate::parser::{Blob, BlobReader, Tags};
@@ -28,6 +29,7 @@ const JSX: &str = include_str!("../queries/jsx.scm");
 enum Extractor {
     CFamily(c_family::Extractor),
     Rust(rust::Extractor),
+    Go(go::Extractor),
     Tags(TagsConfiguration),
 }
 
@@ -54,7 +56,7 @@ impl Language {
                     self == Self::Cpp,
                 )?));
             }
-            Self::Go => (tree_sitter_go::LANGUAGE, &[tree_sitter_go::TAGS_QUERY]),
+            Self::Go => return Ok(Extractor::Go(go::Extractor::new()?)),
             Self::Rust => return Ok(Extractor::Rust(rust::Extractor::new()?)),
             Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
             Self::Typescript => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT, &[ts, js]),
@@ -68,7 +70,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v5\n");
+    let mut key = String::from("tree-sitter-v6\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -123,6 +125,10 @@ impl Worker {
     }
 
     fn collect(&mut self, blob: &Blob, tags: &mut Tags) -> Result<()> {
+        if blob.ext == "mod" {
+            go::manifest(&self.source, blob.id, &mut self.links);
+            return Ok(());
+        }
         if blob.ext == "toml" {
             crate::modules::manifest(&self.source, blob.id, &mut self.links);
             return Ok(());
@@ -133,6 +139,15 @@ impl Worker {
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
         };
         let config = match extractor {
+            Extractor::Go(parser) => {
+                return parser.collect(
+                    &self.source,
+                    blob.id,
+                    tags,
+                    &mut self.links,
+                    self.compressed,
+                );
+            }
             Extractor::Rust(parser) => {
                 return parser.collect(
                     &self.source,

@@ -726,3 +726,152 @@ fn f() {
         );
     }
 }
+
+#[test]
+fn go_packages_receivers_and_shadowing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    for dir in ["left", "right", "client"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module example.org/demo\n").unwrap();
+    let types = r#"package jobs
+type Job[T any] struct{}
+func (j *Job[T]) Run() {}
+func (j *Job[T]) Again() { j.Run() }
+type Other struct{}
+func (Other) Run() {}
+func Start() {}
+"#;
+    for dir in ["left", "right"] {
+        fs::write(root.join(dir).join("jobs.go"), types).unwrap();
+    }
+    fs::write(
+        root.join("left/local.go"),
+        r#"package jobs
+func work(j, k *Job[int]) {
+    j.Run()
+    { j := Other{}; j.Run() }
+    { j := unknown(); j.Run() }
+    j.Run()
+    k.Run()
+    var o Other
+    o.Run()
+    Start()
+    Start := func() {}
+    Start()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("client/main.go"),
+        r#"package client
+import (
+    l "example.org/demo/left"
+    r "example.org/demo/right"
+)
+func use(a *l.Job[int]) {
+    a.Run()
+    b := &r.Job[int]{}
+    b.Run()
+    l.Start()
+    { l := unknown(); l.Start() }
+    c := new(l.Other)
+    c.Run()
+}
+"#,
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |op: &str, key: &str| cli(root, z, &[op, key]).0;
+        assert_eq!(
+            query("def", "Run"),
+            "left/jobs.go:3\nleft/jobs.go:6\nright/jobs.go:3\nright/jobs.go:6\n"
+        );
+        assert_eq!(query("def", "Job.Run"), "left/jobs.go:3\nright/jobs.go:3\n");
+        assert_eq!(query("def", "jobs.Job.Run"), query("def", "Job.Run"));
+        assert_eq!(
+            query("def", "example.org/demo/left.Job.Run"),
+            "left/jobs.go:3\n"
+        );
+        assert_eq!(
+            query("ref", "example.org/demo/left.Job.Run"),
+            "client/main.go:7\nleft/jobs.go:4\nleft/local.go:3\nleft/local.go:6\nleft/local.go:7\n"
+        );
+        assert_eq!(
+            query("ref", "example.org/demo/right.Job.Run"),
+            "client/main.go:9\nright/jobs.go:4\n"
+        );
+        assert_eq!(
+            query("ref", "jobs.Other.Run"),
+            "client/main.go:13\nleft/local.go:4\nleft/local.go:9\n"
+        );
+        assert_eq!(
+            query("ref", "jobs.Start"),
+            "client/main.go:10\nleft/local.go:10\n"
+        );
+    }
+}
+
+#[test]
+fn go_module_paths_follow_snapshots_and_interface_receivers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    for dir in ["api", "cmd", "nested/api"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module demo.org/main\n").unwrap();
+    fs::write(root.join("nested/go.mod"), "module demo.org/nested\n").unwrap();
+    let api = "package api\ntype Runner interface { Run() }\nfunc Start() {}\n";
+    for dir in ["api", "nested/api"] {
+        fs::write(root.join(dir).join("api.go"), api).unwrap();
+    }
+    for i in 0..12 {
+        fs::write(root.join(format!("api/z{i}.go")), "package api\n").unwrap();
+    }
+    fs::write(
+        root.join("cmd/main.go"),
+        r#"package main
+import "demo.org/main/api"
+func invoke(r api.Runner) {
+    r.Run()
+    api.Start()
+}
+"#,
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |op: &str, s: &str| cli(root, z, &[op, s]).0;
+        assert_eq!(
+            query("def", "demo.org/main/api.Runner.Run"),
+            "api/api.go:2\n"
+        );
+        assert_eq!(query("ref", "api.Runner.Run"), "cmd/main.go:4\n");
+        assert_eq!(query("ref", "demo.org/main/api.Runner"), "cmd/main.go:3\n");
+        assert_eq!(query("ref", "demo.org/main/api.Start"), "cmd/main.go:5\n");
+        assert!(query("ref", "demo.org/nested/api.Start").is_empty());
+    }
+    fs::write(root.join("go.mod"), "module demo.org/changed\n").unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (result, log) = cli(root, z, &["def", "demo.org/changed/api.Start"]);
+        assert!(log.contains("parsed=1 kind=delta"), "{log}");
+        assert_eq!(result, "api/api.go:3\n");
+        assert!(cli(root, z, &["ref", "api.Start"]).0.is_empty());
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(
+                root,
+                z,
+                &["--rev", "HEAD~1", "ref", "demo.org/main/api.Start"]
+            )
+            .0,
+            "cmd/main.go:5\n"
+        );
+    }
+}

@@ -1,20 +1,33 @@
-//! Resolve Rust module paths against the requested snapshot, never the worktree.
+//! Persist language metadata and resolve Rust module paths from committed files.
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
-pub struct Link {
-    blob: i64,
-    name: String,
-    path: String,
+pub enum Link {
+    Go {
+        blob: i64,
+        name: String,
+        module: bool,
+    },
+    Rust {
+        blob: i64,
+        name: String,
+        path: String,
+    },
 }
 
 impl Link {
     pub fn store(self, db: &Connection) -> Result<()> {
-        db.prepare_cached("INSERT OR IGNORE INTO rust_links VALUES(?,?,?)")?
-            .execute(params![self.blob, self.name, self.path])?;
+        match self {
+            Link::Rust { blob, name, path } => db
+                .prepare_cached("INSERT OR IGNORE INTO rust_links VALUES(?,?,?)")?
+                .execute(params![blob, name, path])?,
+            Link::Go { blob, name, module } => db
+                .prepare_cached("INSERT INTO go_names VALUES(?,?,?)")?
+                .execute(params![blob, name, module])?,
+        };
         Ok(())
     }
 }
@@ -31,7 +44,7 @@ pub fn manifest(source: &[u8], blob: i64, links: &mut Vec<Link>) {
         return;
     };
     let mut add = |kind: &str, path: &str| {
-        links.push(Link {
+        links.push(Link::Rust {
             blob,
             name: kind.into(),
             path: path.into(),
@@ -114,7 +127,7 @@ pub fn declarations(root: Node, source: &str, blob: i64, links: &mut Vec<Link>) 
                         if let Some(inner) = node.child_by_field_name("body") {
                             todo.push((inner, format!("{name}::")));
                         } else {
-                            links.push(Link {
+                            links.push(Link::Rust {
                                 blob,
                                 name,
                                 path: path.into(),

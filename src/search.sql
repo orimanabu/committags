@@ -12,14 +12,14 @@ postings AS MATERIALIZED (
     WHERE t.bucket = r.id AND t.symbol = ?2 AND t.def >= ?3
 ),
 hits AS MATERIALIZED (
-    SELECT f.path, t.line, t.def
+    SELECT f.path, t.line, t.def, t.blob
     FROM layers l CROSS JOIN postings t CROSS JOIN files f
     WHERE f.snapshot = l.id AND f.blob = t.blob
       AND (l.id = ?1 OR NOT EXISTS (
           SELECT 1 FROM invalidated i WHERE i.snapshot = ?1 AND i.path = f.path
       ))
 )
-SELECT path, line FROM hits
+SELECT path, line, blob FROM hits
 -- Imported calls can have a different file-relative definition key verified by the caller.
 WHERE def = ?3 AND (?3 OR ?4 OR EXISTS (SELECT 1 FROM hits WHERE def = 1))
 ORDER BY path, line

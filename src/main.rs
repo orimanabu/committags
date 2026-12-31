@@ -1,6 +1,7 @@
 mod blocks;
 mod cache;
 mod ctags;
+mod go_search;
 mod lexer;
 mod lines;
 mod modules;
@@ -244,11 +245,18 @@ impl Search<'_> {
         if !self.tree_sitter {
             return self.lookup(symbol, def, Lookup::Normal);
         }
-        if symbol.contains([syntax::FILE_ITEM, syntax::SUFFIX]) {
+        if symbol.contains([
+            syntax::FILE_ITEM,
+            syntax::SUFFIX,
+            syntax::go::GO,
+            syntax::go::INTERFACE,
+        ]) {
             return Ok(Vec::new());
         }
         let rooted = symbol.starts_with("crate::");
-        let mut hits = if rooted {
+        let mut hits = if symbol.contains('.') && !symbol.contains("::") {
+            go_search::search(self, symbol, def)?
+        } else if rooted {
             Vec::new()
         } else {
             self.lookup(symbol, def, Lookup::Normal)?
@@ -305,6 +313,16 @@ impl Search<'_> {
         Ok(())
     }
 
+    fn range(&self, lower: String, upper: String, def: bool) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO matches
+             SELECT t.blob,t.line,t.def FROM tag_ranges r CROSS JOIN ranged_tags t
+             WHERE t.bucket=r.id AND t.symbol>=? AND t.symbol<? AND t.def>=?",
+            params![lower, upper, def],
+        )?;
+        Ok(())
+    }
+
     fn lookup(&self, name: &str, def: bool, mode: Lookup) -> Result<Hits> {
         self.db.execute("DELETE FROM matches", [])?;
         let mut key = name.to_owned();
@@ -316,6 +334,15 @@ impl Search<'_> {
                         key = file_item;
                     } else {
                         self.extra(&file_item, true)?;
+                        if !self.compressed {
+                            let separator = syntax::go::GO;
+                            let after = char::from_u32(separator as u32 + 1).unwrap();
+                            self.range(
+                                format!("{name}{separator}"),
+                                format!("{name}{after}"),
+                                def,
+                            )?;
+                        }
                     }
                 }
                 n => {
@@ -327,10 +354,7 @@ impl Search<'_> {
                             self.extra(&format!("{}{name}", syntax::SUFFIX), def)?;
                         } else {
                             // Range over the complete separator, not an identifier prefix.
-                            self.db.execute("INSERT INTO matches
-                                SELECT t.blob,t.line,t.def FROM tag_ranges r CROSS JOIN ranged_tags t
-                                WHERE t.bucket=r.id AND t.symbol>=? AND t.symbol<? AND t.def>=?",
-                                params![format!("{key}::"), format!("{key}:;"),def])?;
+                            self.range(format!("{key}::"), format!("{key}:;"), def)?;
                         }
                     }
                 }
