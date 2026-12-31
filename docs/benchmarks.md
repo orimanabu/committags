@@ -602,3 +602,18 @@ HEAD の検索結果を .rs のパスと行番号に限定した。各セルは�
 - キャッシュ済みの全検索で Tree-sitter の中央値が最小だった。検索結果の件数と出力コストも異なる。履歴追加では Firecracker の 97 件で Tree-sitter が 3.88 秒、ctags-hybrid が 4.47 秒。kernel と octox では ctags-hybrid が速く、初回構築の順位だけでは履歴追加の速さは判断できない。
 - 型参照の取りこぼしを 3 件とも確認した。kernel の `src/context/arch/aarch64.rs:291`（&mut Context）、Firecracker の `src/cpu-template-helper/src/fingerprint/dump.rs:27`（`Arc<Mutex<Vmm>>`）、octox の `src/kernel/proc.rs:31`（`OnceLock<Arc<Proc>>`）は global-pygments と ctags-hybrid で取得でき、Tree-sitter では漏れた。Tree-sitter は各型の impl を参照として返した。
 - 同名の型やメソッドを区別していない。特に kernel の Context はアーキテクチャ別の構造体も含む。件数を正解率として扱うことはできない。Rust の型参照を重視する場合は現状 ctags-hybrid が有力。Tree-sitter の改善効果は型注釈とジェネリック引数の例を回帰テストに加えて検証したい。
+
+## Rust の型とパスの参照抽出改善（2026-12-31）
+
+上記 4 件の同じ HEAD 全体で Tree-sitter の Rust クエリ変更前（`6b25de5`）と変更後を比較。release、通常 SQLite で各 5 回、新規の共有 clone を使い、実行順は毎回反転した。各セルは変更前 → 変更後。初回構築は中央値、DB は 1 回目のサイズ、参照件数は CLI の出力行数。
+
+| プロジェクト | 型 | 型の参照 | new の参照 | 初回構築 ms | DB KiB |
+|---|---|---:|---:|---:|---:|
+| Redox cookbook | CookRecipe | 1 → 94 | 217 → 233 | 284.06 → 259.25 | 136 → 168 |
+| Redox kernel | Context | 5 → 86 | 1,333 → 1,374 | 307.33 → 336.79 | 352 → 484 |
+| Firecracker | Vmm | 1 → 83 | 2,836 → 3,105 | 538.75 → 571.93 | 888 → 1,288 |
+| octox | Proc | 1 → 9 | 189 → 338 | 207.57 → 232.58 | 140 → 176 |
+
+前節で指摘した 4 件の型注釈、CookRecipe::from_path の型名、HashSet::new の関数値を取得できた。kernel では `src/context/arch/aarch64.rs:367` のようなネストした `offset_of!` の型名も抽出した。8 検索すべてで変更前のパス・行番号を維持し、4 型の定義件数は変わらなかった。DB は約 24〜45% 増加した。
+
+`impl` の型は引き続き参照に含む。マクロ展開や型解決は行わない。追加された全件の正誤は未判定で、異なるパーサー間の件数差を精度差として扱うことはできない。

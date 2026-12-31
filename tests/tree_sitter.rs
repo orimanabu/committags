@@ -329,3 +329,68 @@ exec git "$@"
         "batch\nbatch\n"
     );
 }
+
+#[test]
+fn rust_type_paths_and_function_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("types.rs"),
+        r#"mod types {
+    pub struct Recipe;
+    impl Recipe {
+        pub fn make() -> Self { Self }
+    }
+}
+use types::{Recipe};
+type Alias = Vec<Recipe>;
+struct Holder { value: Option<Box<Recipe>> }
+enum Event { Ready(Recipe) }
+fn update(value: &mut Recipe) -> types::Recipe {
+    let copy: Recipe = Recipe::make();
+    let factory = types::Recipe::make;
+    register(Recipe::make);
+    let _ = "Recipe::make";
+    // Recipe::make();
+    factory()
+}
+fn unrelated<Recipe>() {}
+fn build() {
+    let _ = types::Recipe;
+    let _ = Recipe {};
+    let _ = Recipe::<u8>::make();
+    let _ = None::<types::Recipe>;
+    let _ = None::<Recipe<u8>>;
+    wrap!(Recipe::make());
+    let _ = offset_of!(Recipe, value);
+    wrap!(offset_of!(Recipe, value));
+    wrap!(Recipe, value);
+    wrap!("Recipe::make");
+}
+"#,
+    )
+    .unwrap();
+    commit(root);
+    for compressed in [false, true] {
+        let expect = |op: &str, name: &str, lines: &[usize]| {
+            let expected: String = lines.iter().map(|n| format!("types.rs:{n}\n")).collect();
+            assert_eq!(
+                cli(root, compressed, &[op, name]).0,
+                expected,
+                "{op} {name}"
+            );
+        };
+        expect("def", "Recipe", &[2]);
+        expect(
+            "ref",
+            "Recipe",
+            &[
+                3, 7, 8, 9, 10, 11, 12, 13, 14, 21, 22, 23, 24, 25, 26, 27, 28,
+            ],
+        );
+        expect("def", "make", &[4]);
+        expect("ref", "make", &[12, 13, 14, 23, 26]);
+    }
+}
