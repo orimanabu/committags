@@ -1,5 +1,6 @@
 mod c_family;
 pub(crate) mod go;
+mod java;
 mod python;
 mod rust;
 pub(crate) mod rust_scopes;
@@ -17,6 +18,7 @@ pub enum Language {
     C,
     Cpp,
     Go,
+    Java,
     Rust,
     Javascript,
     Typescript,
@@ -33,6 +35,7 @@ enum Extractor {
     CFamily(c_family::Extractor),
     Rust(rust::Extractor),
     Go(go::Extractor),
+    Java(java::Extractor),
     TypeScript(typescript::Extractor),
     Python(python::Extractor),
     Tags(TagsConfiguration),
@@ -44,6 +47,7 @@ impl Language {
             "c" | "h" => Self::C,
             "c++" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "C" | "H" => Self::Cpp,
             "go" => Self::Go,
+            "java" => Self::Java,
             "rs" => Self::Rust,
             "js" | "jsx" | "mjs" | "cjs" => Self::Javascript,
             "ts" | "mts" | "cts" => Self::Typescript,
@@ -63,6 +67,7 @@ impl Language {
             }
             Self::Python => return Ok(Extractor::Python(python::Extractor::new()?)),
             Self::Go => return Ok(Extractor::Go(go::Extractor::new()?)),
+            Self::Java => return Ok(Extractor::Java(java::Extractor::new()?)),
             Self::Rust => return Ok(Extractor::Rust(rust::Extractor::new()?)),
             Self::Javascript => (tree_sitter_javascript::LANGUAGE, &[js, JSX]),
             Self::Typescript | Self::Tsx => {
@@ -79,7 +84,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v14\n");
+    let mut key = String::from("tree-sitter-v15\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -176,6 +181,7 @@ impl Worker {
                     &mut self.links,
                 );
             }
+            Extractor::Java(parser) => return parser.collect(&self.source, blob.id, tags),
             Extractor::CFamily(parser) => return parser.collect(&self.source, blob.id, tags),
             Extractor::Tags(config) => config,
         };

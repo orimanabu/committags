@@ -21,7 +21,7 @@ committags def schedule --rev v6.12
 
 | 指定 | 対象 | Git 以外の実行時依存 |
 |---|---|---|
-| 省略または `--parser tree-sitter` | C/C++、Go、Rust、JS、TS、JSX、TSX、Python | なし |
+| 省略または `--parser tree-sitter` | C/C++、Go、Rust、Java、JS、TS、JSX、TSX、Python | なし |
 | `--parser ctags` | Universal Ctags の対応拡張子（定義のみ） | Universal Ctags |
 | `--parser ctags-hybrid` | Universal Ctags の定義と一部言語の参照候補 | Universal Ctags |
 | `--parser global` | C/C++ | GNU Global |
@@ -46,18 +46,30 @@ committags --parser tree-sitter --zstd def parse_batch
 | C++ | .cpp、.cc、.cxx、.c++、.hpp、.hh、.hxx、.C、.H |
 | Go | .go |
 | Rust | .rs |
+| Java | .java |
 | JavaScript / JSX | .js、.jsx、.mjs、.cjs |
 | TypeScript | .ts、.mts、.cts |
 | TSX | .tsx |
 | Python | .py、.pyi |
 
-Git blob をメモリ上で直接解析します。ワーカーごとにパーサーとコンパイル済みクエリを再利用します。C/C++ は [独自クエリ](queries/) と宣言の構造を使って定義と参照を分類します。Go と Python は構文木を走査してスコープと型を記録します。他言語は文法付属のタグクエリを基に、Rust の型注釈、ジェネリック引数、use、修飾付き関数値（`HashSet::new`）、定数、JSX/TSX のコンポーネント参照なども抽出します。
+Git blob をメモリ上で直接解析します。ワーカーごとにパーサーとコンパイル済みクエリを再利用します。C/C++ は [独自クエリ](queries/) と宣言の構造を使って定義と参照を分類します。Go、Java、Python は構文木を走査してスコープと型を記録します。他言語は文法付属のタグクエリを基に、Rust の型注釈、ジェネリック引数、use、修飾付き関数値（`HashSet::new`）、定数、JSX/TSX のコンポーネント参照なども抽出します。
 
 - 同じ SQLite DB 内でパーサーごとに索引を分けます。Tree-sitter 関連のロック済みパッケージ情報と追加クエリの内容を解析設定に含めます。以前の既定パーサーの索引を再利用するには `--parser global` を指定します。`--zstd` の DB は通常版と別です。
 - C/C++ では関数本体を持つ定義とプロトタイプを区別し、関数ポインタ、値として渡す識別子、列挙定数、複数行のマクロ本体も検索します。マクロ本体では ASCII の識別子を対象に、仮引数、通常の文字列、文字定数、コメントを除外します。マクロの展開や条件付きコンパイルの評価は行いません。
 - 引数や局所変数と同じ名前の参照は C/C++ の構文上の範囲で抑制します。型・言語をまたぐ同名シンボルの厳密な区別はできません。Rust の `impl` に現れる型名は参照として扱います。マクロ引数内では `::` を含むパスや `offset_of!` の型名を構文から抽出します。マクロ展開は行いません。Rust の定数参照は大文字の名前を引数や式で使う場合などに対応します。検索例と計測値は [案 A の改善結果](docs/parser-comparison.md#案-a-の改善結果) を参照してください。
 - 旧版の Tree-sitter 索引は解析設定が異なるため、更新後の初回検索時に再構築します。古い索引は GC まで保持されます。
 - 構文エラーがあっても抽出できたタグは保持します。NUL を含むファイルはスキップします。ビルド済みバイナリでは外部の文法ファイルやクエリファイルは不要です。
+
+### Java の修飾名検索（実験的）
+
+```sh
+committags def KafkaProducer
+committags ref KafkaProducer.send
+committags def org.apache.kafka.clients.producer.KafkaProducer.send
+committags ref KafkaProducer.KafkaProducer
+```
+
+型名、メソッド、フィールド、enum 定数、record コンポーネントを検索できます。明示的なコンストラクタは `型名.型名` で指定します。呼び出し先は宣言型、明示的な import、static import、直接の new 式などから推定します。オーバーロードはまとめて返します。継承や戻り値の型推論で漏れる場合は単純名でも検索してください。[Kafka での測定と制約](docs/java-scopes.md)も参照してください。
 
 ### Python の修飾名検索（実験的）
 

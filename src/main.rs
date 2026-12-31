@@ -260,6 +260,8 @@ impl Search<'_> {
             scoped_search::search(self.db, self.id, symbol, def)?
         } else if symbol.contains('.') && !symbol.contains("::") {
             let mut hits = go_search::search(self, symbol, def)?;
+            // Java stores dotted names directly in the shared tag index.
+            hits.extend(self.lookup(symbol, def, Lookup::Normal)?);
             hits.extend(scoped_search::search(self.db, self.id, symbol, def)?);
             hits
         } else if rooted {
@@ -334,6 +336,7 @@ impl Search<'_> {
         let mut key = name.to_owned();
         if self.tree_sitter {
             match name.matches("::").count() {
+                0 if name.contains('.') => {}
                 0 => {
                     let file_item = format!("{}{name}", syntax::FILE_ITEM);
                     if mode == Lookup::FileDefinition {

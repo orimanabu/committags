@@ -523,6 +523,19 @@ function execute(r: Runner, j: Job) {
 "#,
             ),
             (
+                "runner.java",
+                r#"package jobs;
+interface Runner { void Run(); }
+class Job implements Runner {
+    public void Run() {}
+    void execute(Runner r, Job j) {
+        r.Run();
+        j.Run();
+    }
+}
+"#,
+            ),
+            (
                 "runner.py",
                 "class Job:\n    def Run(self): pass\nJob().Run()\n",
             ),
@@ -533,8 +546,18 @@ function execute(r: Runner, j: Job) {
             c.check("ref", "task.Job.Run", "runner.go:7\n");
             c.check("ref", "runner.ts#Runner.Run", "runner.ts:4\n");
             c.check("ref", "runner.ts#Job.Run", "runner.ts:5\n");
-            c.check("ref", "Job.Run", "runner.go:7\nrunner.py:3\nrunner.ts:5\n");
-            c.check("def", "Job.Run", "runner.go:4\nrunner.py:2\nrunner.ts:2\n");
+            c.check("ref", "jobs.Runner.Run", "runner.java:6\n");
+            c.check("ref", "jobs.Job.Run", "runner.java:7\n");
+            c.check(
+                "ref",
+                "Job.Run",
+                "runner.go:7\nrunner.java:7\nrunner.py:3\nrunner.ts:5\n",
+            );
+            c.check(
+                "def",
+                "Job.Run",
+                "runner.go:4\nrunner.java:4\nrunner.py:2\nrunner.ts:2\n",
+            );
         },
     );
 }
@@ -1167,6 +1190,174 @@ fn rust_two_part_queries_keep_external_modules_and_macro_imports() {
             c.check("def", "Api::ready", "Api.rs:1\n");
             c.check("ref", "Api::ready", "lib.rs:3\n");
             c.check("ref", "crate::Api::ready", "lib.rs:3\n");
+        },
+    );
+}
+
+#[test]
+fn java_package_imports_receivers_and_shadowing() {
+    fixture(
+        &[
+            (
+                "a/Producer.java",
+                r#"package a;
+public class Producer<T> {
+    public Producer() {}
+    public void send(T value) {}
+    public void send(T value, int count) {}
+    public static int hash(int x) { return x; }
+}"#,
+            ),
+            (
+                "b/Producer.java",
+                "package b; public interface Producer { void send(String s); }",
+            ),
+            (
+                "Client.java",
+                r#"package c;
+import a.Producer;
+import static a.Producer.hash;
+class Client {
+    void run(b.Producer other) {
+        p.send("one");
+        { b.Producer p = other; p.send("two"); }
+        this.p.send("three");
+        var local = new Producer<String>();
+        local.send("four");
+        java.util.function.Consumer<String> f = local::send;
+        new Producer<String>().send("five");
+        int h = hash(Producer.hash(1));
+        // p.send("ignored");
+        String x = "p.send(null)";
+    }
+    Producer<String> p;
+    void unknown() { factory().send("six"); }
+}"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "def",
+                "a.Producer.send",
+                "a/Producer.java:4\na/Producer.java:5\n",
+            );
+            c.check("def", "a.Producer", "a/Producer.java:2\n");
+            c.check(
+                "ref",
+                "a.Producer.send",
+                "Client.java:6\nClient.java:8\nClient.java:10\nClient.java:11\nClient.java:12\n",
+            );
+            c.check("ref", "b.Producer.send", "Client.java:7\n");
+            c.check("ref","Producer.send","Client.java:6\nClient.java:7\nClient.java:8\nClient.java:10\nClient.java:11\nClient.java:12\n");
+            c.check("ref","send","Client.java:6\nClient.java:7\nClient.java:8\nClient.java:10\nClient.java:11\nClient.java:12\nClient.java:18\n");
+            c.check("ref", "a.Producer.hash", "Client.java:13\n");
+            c.check("def", "Producer.Producer", "a/Producer.java:3\n");
+            c.check(
+                "ref",
+                "Producer.Producer",
+                "Client.java:9\nClient.java:12\n",
+            );
+            c.check("ref", "b.Producer", "Client.java:5\nClient.java:7\n");
+        },
+    );
+}
+
+#[test]
+fn java_records_nested_types_constants_and_annotations() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package demo;
+@interface Flag { String value(); }
+@Flag("ok") record Item(int id) {}
+enum State { OPEN, CLOSED }
+class Box {
+    static class Inner { static void run() {} }
+    static final int LIMIT = 5;
+    void test(Item it) {
+        Box.Inner.run();
+        int x = it.id() + LIMIT;
+        State state = State.OPEN;
+    }
+}"#,
+        )],
+        |c| {
+            c.check("def", "demo.Item.id", "Types.java:3\n");
+            c.check("ref", "Item.id", "Types.java:10\n");
+            c.check("def", "Box.Inner", "Types.java:6\n");
+            c.check("ref", "demo.Box.Inner.run", "Types.java:9\n");
+            c.check("ref", "Box.LIMIT", "Types.java:10\n");
+            c.check("ref", "State.OPEN", "Types.java:11\n");
+            c.check("ref", "demo.Flag", "Types.java:3\n");
+            c.check("def", "Flag.value", "Types.java:2\n");
+        },
+    );
+}
+
+#[test]
+fn java_import_changes_follow_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    for pkg in ["a", "b"] {
+        fs::write(
+            root.join(format!("{pkg}.java")),
+            format!("package {pkg}; class Job {{ static void run() {{}} }}"),
+        )
+        .unwrap();
+    }
+    for pkg in ["a", "b"] {
+        fs::write(
+            root.join("Caller.java"),
+            format!("import {pkg}.Job; class Caller {{ void test() {{ Job.run(); }} }}"),
+        )
+        .unwrap();
+        commit(&root);
+    }
+    for z in [false, true] {
+        for (rev, active, other) in [
+            ("HEAD~1", "a", "b"),
+            ("HEAD", "b", "a"),
+            ("HEAD~1", "a", "b"),
+        ] {
+            let query = |pkg| cli(&root, z, &["ref", &format!("{pkg}.Job.run"), "--rev", rev]).0;
+            assert_eq!(query(active), "Caller.java:1\n");
+            assert_eq!(query(other), "");
+        }
+    }
+}
+
+#[test]
+fn java_constructor_references_and_known_gaps() {
+    fixture(
+        &[(
+            "Job.java",
+            r#"package example;
+class Job {
+    Job() {}
+    void run() {}
+    static Job create() { return new Job(); }
+    void work() {
+        java.util.function.Supplier<Job> factory = Job::new;
+        Job.create().run();
+        Runnable callback = new Runnable() { public void run() {} };
+    }
+}
+class Child extends Job { void start() { run(); } }
+"#,
+        )],
+        |c| {
+            c.check("def", "Job.run", "Job.java:4\n");
+            c.check("ref", "Job.Job", "Job.java:5\nJob.java:7\n");
+            c.check("ref", "run", "Job.java:8\nJob.java:12\n");
+            c.gap(
+                "return type inference and inherited methods",
+                "ref",
+                "Job.run",
+                "",
+                "Job.java:8\nJob.java:12\n",
+            );
         },
     );
 }
