@@ -74,3 +74,22 @@ CREATE INDEX IF NOT EXISTS ts_edge_names ON ts_edges(name);
 CREATE TABLE IF NOT EXISTS ts_manifests (
     blob INTEGER PRIMARY KEY, data TEXT NOT NULL
 );
+
+-- Intern repeated Java package and class names across blobs and snapshots.
+CREATE TABLE IF NOT EXISTS java_types (
+    id INTEGER PRIMARY KEY, name TEXT UNIQUE, simple TEXT
+);
+CREATE INDEX IF NOT EXISTS java_simple ON java_types(simple);
+CREATE TABLE IF NOT EXISTS java_parents (
+    child INTEGER, parent INTEGER, blob INTEGER, interface INTEGER,
+    PRIMARY KEY(child,parent,blob)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS java_children ON java_parents(parent);
+CREATE TABLE IF NOT EXISTS java_returns (
+    owner INTEGER, method TEXT, blob INTEGER, result INTEGER,
+    PRIMARY KEY(owner,method,blob,result)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS java_chains (
+    member TEXT, owner INTEGER, factory TEXT, blob INTEGER, line INTEGER,
+    PRIMARY KEY(member,owner,factory,blob)
+) WITHOUT ROWID;

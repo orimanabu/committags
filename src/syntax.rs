@@ -1,6 +1,6 @@
 mod c_family;
 pub(crate) mod go;
-mod java;
+pub(crate) mod java;
 mod python;
 mod rust;
 pub(crate) mod rust_scopes;
@@ -84,7 +84,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v15\n");
+    let mut key = String::from("tree-sitter-v17\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -181,7 +181,9 @@ impl Worker {
                     &mut self.links,
                 );
             }
-            Extractor::Java(parser) => return parser.collect(&self.source, blob.id, tags),
+            Extractor::Java(parser) => {
+                return parser.collect(&self.source, blob.id, tags, &mut self.links);
+            }
             Extractor::CFamily(parser) => return parser.collect(&self.source, blob.id, tags),
             Extractor::Tags(config) => config,
         };

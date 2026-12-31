@@ -1329,7 +1329,7 @@ fn java_import_changes_follow_snapshots() {
 }
 
 #[test]
-fn java_constructor_references_and_known_gaps() {
+fn java_constructor_references_and_factories() {
     fixture(
         &[(
             "Job.java",
@@ -1351,12 +1351,280 @@ class Child extends Job { void start() { run(); } }
             c.check("def", "Job.run", "Job.java:4\n");
             c.check("ref", "Job.Job", "Job.java:5\nJob.java:7\n");
             c.check("ref", "run", "Job.java:8\nJob.java:12\n");
-            c.gap(
-                "return type inference and inherited methods",
+            c.check("ref", "Job.run", "Job.java:8\nJob.java:12\n");
+        },
+    );
+}
+
+#[test]
+fn java_inheritance_overrides_and_cycles() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package app;
+interface Root { default void ping() {} }
+interface Mid extends Root {}
+class Base<T> implements Mid { void run() {} }
+class Child extends Base<String> { void execute() { run(); ping(); } }
+class Leaf extends Child { void call() { this.run(); } }
+class Override extends Child { void run() { super.run(); } void call() { run(); } }
+class Caller { void f(Child c, Override o) {
+    c.run();
+    o.run();
+} }
+class A extends B {}
+class B extends A {}
+"#,
+        )],
+        |c| {
+            c.check("def", "Child.run", "Types.java:4\n");
+            c.check("def", "app.Override.run", "Types.java:7\n");
+            c.check(
                 "ref",
-                "Job.run",
-                "",
-                "Job.java:8\nJob.java:12\n",
+                "Base.run",
+                "Types.java:5\nTypes.java:6\nTypes.java:7\nTypes.java:9\n",
+            );
+            c.check("ref", "Override.run", "Types.java:7\nTypes.java:10\n");
+            c.check("def", "Leaf.ping", "Types.java:2\n");
+            c.check("ref", "app.Root.ping", "Types.java:5\n");
+            c.check("def", "A.run", "");
+        },
+    );
+}
+
+#[test]
+fn java_return_types_and_inheritance_follow_declaration_only_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(
+        root.join("Caller.java"),
+        r#"package demo;
+class Caller {
+    void use(Factory f, Child c) {
+        f.make().run();
+        var x = f.make();
+        x.run();
+        c.run();
+        f.all().get(0).run();
+    }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Types.java"),
+        "package demo; class A { void run() {} } class B { void run() {} }",
+    )
+    .unwrap();
+    // Keep the one-file change small enough to exercise delta invalidation.
+    for i in 0..8 {
+        fs::write(
+            root.join(format!("Other{i}.java")),
+            format!("class Other{i} {{}}"),
+        )
+        .unwrap();
+    }
+    for ty in ["A", "B"] {
+        fs::write(
+            root.join("Factory.java"),
+            format!(
+                "package demo;
+                class Base {{
+                    {ty} make() {{ return null; }}
+                    java.util.List<{ty}> all() {{ return null; }}
+                }}
+                class Factory extends Base {{}}
+                class Child extends {ty} {{}}"
+            ),
+        )
+        .unwrap();
+        commit(&root);
+    }
+    for z in [false, true] {
+        for (rev, active, other) in [
+            ("HEAD~1", "A", "B"),
+            ("HEAD", "B", "A"),
+            ("HEAD~1", "A", "B"),
+        ] {
+            let (_, log) = cli(&root, z, &["index", "--rev", rev]);
+            if rev == "HEAD" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                cli(&root, z, &["cache", "gc", "--keep", "1"]);
+            }
+            let query = |ty| cli(&root, z, &["ref", &format!("demo.{ty}.run"), "--rev", rev]).0;
+            assert_eq!(
+                query(active),
+                "Caller.java:4\nCaller.java:6\nCaller.java:7\nCaller.java:8\n"
+            );
+            assert_eq!(query(other), "");
+        }
+    }
+}
+
+#[test]
+fn java_known_gaps_ambiguous_overloads() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package demo;
+class A { void run() {} A next() { return this; } }
+class B { void run() {} }
+class Test {
+    A get(int i) { return null; }
+    B get(String s) { return null; }
+    void test(A a) {
+        get(1).run();
+        a.next().next().run();
+    }
+}"#,
+        )],
+        |c| {
+            c.check("ref", "run", "Types.java:8\nTypes.java:9\n");
+            c.gap(
+                "overload selection",
+                "ref",
+                "A.run",
+                "Types.java:9\n",
+                "Types.java:8\nTypes.java:9\n",
+            );
+            c.check("ref", "B.run", "");
+        },
+    );
+}
+
+#[test]
+fn java_static_import_record_and_sibling_boundaries() {
+    fixture(
+        &[
+            (
+                "Types.java",
+                r#"package api;
+class Base { void run() {} }
+class Left extends Base {}
+class Right extends Base {}
+record Box(Left value) {}
+class Factory { static Right create() { return new Right(); } }
+"#,
+            ),
+            (
+                "Caller.java",
+                r#"package client;
+import api.Box;
+import static api.Factory.create;
+class Caller {
+    void work(Box box) {
+        box.value().run();
+        create().run();
+        create().run();
+    }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "api.Base.run",
+                "Caller.java:6\nCaller.java:7\nCaller.java:8\n",
+            );
+            c.check("ref", "Left.run", "Caller.java:6\n");
+            c.check("ref", "api.Right.run", "Caller.java:7\nCaller.java:8\n");
+        },
+    );
+}
+
+#[test]
+fn java_builders_and_bounded_chains() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package app;
+class Product { void send() {} }
+class Base { Product build() { return new Product(); } }
+class Builder extends Base {
+    Builder set() { return this; }
+    void test(Builder b) {
+        new Builder().set().set().build().send();
+        var configured = b.set().set();
+        configured.build().send();
+        b.set().set().set().set().set().set().set().build().send();
+        b.set().set().set().set().set().set().set().set().build().send();
+    }
+}"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "app.Product.send",
+                "Types.java:7\nTypes.java:9\nTypes.java:10\n",
+            );
+            c.check(
+                "ref",
+                "send",
+                "Types.java:7\nTypes.java:9\nTypes.java:10\nTypes.java:11\n",
+            );
+            c.check(
+                "ref",
+                "Builder.build",
+                "Types.java:7\nTypes.java:9\nTypes.java:10\nTypes.java:11\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn java_jdk_containers_and_returned_generics() {
+    fixture(
+        &[
+            (
+                "Client.java",
+                r#"package app;
+import java.util.Map;
+import java.util.List;
+import java.util.Optional;
+import api.Work;
+import api.Item;
+class Client {
+    Map.Entry<Item, Work> entry;
+    List<Item> items;
+    void f(Optional<Work> opt, Map<String,Item> map, api.Factory factory) {
+        entry.getKey().work().run();
+        this.entry.getValue().run();
+        items.get(0).work().run();
+        var w = opt.orElseThrow();
+        w.run();
+        map.get("key").work().run();
+        factory.items().get(0).work().run();
+        factory.work().get().run();
+        factory.map().entrySet().iterator().next().getValue().run();
+        factory.map().get("key").run();
+        factory.map().values().iterator().next().run();
+    }
+    void unknown(List<?> items, other.List<Work> other) {
+        items.get(0).run();
+        other.get(0).run();
+    }
+}"#,
+            ),
+            (
+                "Types.java",
+                r#"package api;
+class Work { void run() {} }
+class Item { Work work() {return null;} }
+class Factory {
+    java.util.List<Item> items() { return null; }
+    java.util.Optional<Work> work() { return null; }
+    java.util.Map<java.util.Map<Item,Work>,Work> map() { return null; }
+}"#,
+            ),
+        ],
+        |c| {
+            c.check("ref","api.Work.run","Client.java:11\nClient.java:12\nClient.java:13\nClient.java:15\nClient.java:16\nClient.java:17\nClient.java:18\nClient.java:19\nClient.java:20\nClient.java:21\n");
+            c.check(
+                "ref",
+                "Item.work",
+                "Client.java:11\nClient.java:13\nClient.java:16\nClient.java:17\n",
             );
         },
     );

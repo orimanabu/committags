@@ -6,6 +6,25 @@ use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 pub enum Link {
+    JavaReturn {
+        blob: i64,
+        owner: String,
+        method: String,
+        result: String,
+    },
+    JavaChain {
+        blob: i64,
+        owner: String,
+        factory: String,
+        member: String,
+        lines: Vec<u32>,
+    },
+    JavaParent {
+        blob: i64,
+        child: String,
+        parent: String,
+        interface: bool,
+    },
     TsManifest {
         blob: i64,
         data: String,
@@ -36,9 +55,66 @@ pub enum Link {
     },
 }
 
+fn java_type(db: &Connection, name: &str) -> Result<i64> {
+    if name.is_empty() {
+        return Ok(0);
+    }
+    if db
+        .prepare_cached("INSERT OR IGNORE INTO java_types(name,simple) VALUES(?,?)")?
+        .execute(params![name, name.rsplit('.').next()])?
+        != 0
+    {
+        return Ok(db.last_insert_rowid());
+    }
+    Ok(db
+        .prepare_cached("SELECT id FROM java_types WHERE name=?")?
+        .query_row([name], |r| r.get(0))?)
+}
+
 impl Link {
     pub fn store(self, db: &Connection) -> Result<()> {
         match self {
+            Link::JavaParent {
+                blob,
+                child,
+                parent,
+                interface,
+            } => db
+                .prepare_cached("INSERT OR IGNORE INTO java_parents VALUES(?,?,?,?)")?
+                .execute(params![
+                    java_type(db, &child)?,
+                    java_type(db, &parent)?,
+                    blob,
+                    interface
+                ])?,
+            Link::JavaReturn {
+                blob,
+                owner,
+                method,
+                result,
+            } => db
+                .prepare_cached("INSERT OR IGNORE INTO java_returns VALUES(?,?,?,?)")?
+                .execute(params![
+                    java_type(db, &owner)?,
+                    method,
+                    blob,
+                    java_type(db, &result)?
+                ])?,
+            Link::JavaChain {
+                blob,
+                owner,
+                factory,
+                member,
+                mut lines,
+            } => db
+                .prepare_cached("INSERT OR IGNORE INTO java_chains VALUES(?,?,?,?,?)")?
+                .execute(params![
+                    member,
+                    java_type(db, &owner)?,
+                    factory,
+                    blob,
+                    crate::lines::pack(&mut lines)
+                ])?,
             Link::TsManifest { blob, data } => db
                 .prepare_cached("INSERT INTO ts_manifests VALUES(?,?)")?
                 .execute(params![blob, data])?,

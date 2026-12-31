@@ -1,6 +1,6 @@
 # Java の修飾名検索と Apache Kafka での評価
 
-既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v15 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
+既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v17 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
 
 ## 検索の使い分け
 
@@ -18,7 +18,35 @@ committags ref KafkaProducer.KafkaProducer --rev HEAD~1
 - 変数の宣言型が Producer なら `Producer.send` に分類する。実行時に KafkaProducer を指していても、実装クラス側の検索には自動で加えない。候補を広げたいときは `ref send` を使う。
 - タグは既存の blob 単位の索引に保存する。修飾名を含むキーはソース内の package 宣言を使って生成し、ファイルの配置には依存しない。単純名や短い修飾名は他パッケージや他言語と混在し得る。通常版と圧縮版のどちらでも、参照検索は対象スナップショット内に同名の定義がある場合に結果を返す。
 
-## Kafka での測定
+## 継承と戻り値の解決（v16）
+
+```sh
+committags def ProducerConfig.getInt
+committags ref AbstractConfig.getInt
+committags ref TopicPartition.topic
+```
+
+- Phase A では extends と implements を記録する。定義検索は同名の宣言が見つかるまで親をたどり、クラス側を優先する。参照検索は指定した型とその子孫から、同じ宣言に解決される呼び出しを集める。子クラス指定で兄弟クラスの参照は拾わない。オーバーライドは名前単位で判定し、super の明示呼び出しは親を起点とする。循環は訪問済み集合で防ぎ、上方向の探索は 64 階層に制限する。
+- Phase B ではメソッドの戻り値宣言と record コンポーネントの型を使う。`obj.make().run()`、`Factory.create().run()`、`var x = obj.make(); x.run();` のように戻り値を 1 段たどる。同名メソッドで戻り値が一致しない場合は推論を控える。
+- 型名は整数 ID で共有し、同じ blob 内の同じ呼び出しについて行番号の差分をまとめて保存する。継承関係、戻り値、呼び出しを別々に保存し、検索時に選択中のスナップショットにある情報だけを組み合わせる。宣言だけを変更する回帰テストでは parsed=1 の差分更新と GC 後のコミット往復を検証した。
+- アクセス修飾子、引数の型や個数、型引数の置換、ワイルドカード import、ラムダ引数の暗黙型、生成コードは厳密に解決しない。例えば子が別の引数を取る同名メソッドを持つと、親のオーバーロードを隠す場合がある。曖昧なオーバーロードは [CLI テスト](../tests/tree_sitter/scope_cases.rs) に現状と期待値を記録した。
+
+## メソッドチェーンと標準ライブラリ（v17）
+
+- C1 では `new Builder().set().build().send()` や `var x = a.next(); x.next().run();` を扱う。検索対象の手前で戻り値を最大 8 段たどる。呼び出しの順序を blob ごとに保存し、検索時に型とメソッドの組ごとに解決結果を再利用する。上限を超えたり、途中で型が不明になったりした場合も、単純名のタグは残る。
+- C2 では明示的な import または完全修飾名で識別できる java.util の型に限定して、型引数から戻り値を決める。変数やフィールドだけでなく、別のファイルで宣言されたメソッドの戻り値にも対応する。例えば `factory.items().get(0).run()` は items の戻り値が `List<Job>` なら `Job.run` に解決する。宣言だけの変更で呼び出し元を再解析する必要はない。
+
+| 宣言型 | 対応する呼び出し |
+|---|---|
+| `Map.Entry<K,V>` | getKey、getValue |
+| `Map<K,V>` | get、getOrDefault、entrySet、values |
+| `List<T>` | get、getFirst、getLast、iterator |
+| `Collection<T>`、`Set<T>`、`Iterator<T>` | iterator または next |
+| `Optional<T>` | get、orElse、orElseGet、orElseThrow |
+
+ArrayList、LinkedList、HashMap、LinkedHashMap、SortedMap、TreeMap、ConcurrentMap、ConcurrentHashMap も対象。独自クラスの同名メソッドには標準ライブラリの規則を適用しない。`List<?>` の要素型、ダイヤモンド演算子だけからの型推論、独自クラスの型パラメーター置換、Stream のラムダ引数推論は対象外。
+
+## Kafka での初期測定（v15、8974358）
 
 Apache Kafka `53afea8b2cd63cffb9bf8bff93969da1240b1025`、8 CPU、`cargo build --release --locked`。Java 6,399 ファイルのうち 2,341 ファイルが src/test/ 以下。対象はリポジトリ全体で、初回は全言語と設定ファイルを合わせて 6,587 エントリ、parsed=6516。
 
@@ -51,4 +79,49 @@ Apache Kafka `53afea8b2cd63cffb9bf8bff93969da1240b1025`、8 CPU、`cargo build -
 - KafkaProducer.java の 1036 行と 1156 行の send が残り、Producer.java の 100 行と 105 行の宣言はインターフェース側で検索できた。TopicPartition.partition はフィールドの 33 行とメソッドの 41 行が両方残った。
 - `git grep -nE '\bmurmur2\(' HEAD -- '*.java'` の 6 行は定義 1 行と参照 5 行に一致した。UtilsTest.java の 119 行は static import 経由。
 - `git grep -nE '\bnew KafkaProducer(<[^()]*>)?\(' HEAD -- '*.java'` の 171 行から KafkaProducer.java の Javadoc 2 行を除くとコンストラクタ参照 169 行と一致した。これらは特定の表記を照合したもので、全検索結果をコンパイラと比較した数値ではない。
-- 継承、ワイルドカード import、メソッドの戻り値やラムダ引数の型推論、オーバーロードの選択、生成コードには未対応。型が不明な場合には単純名だけが残ることがある。同一パッケージや現在のクラスを仮定した結果に誤検出もあり得る。戻り値と継承による取りこぼしは [CLI テスト](../tests/tree_sitter/scope_cases.rs) で現状と期待値を記録した。
+
+## Kafka での再測定（v16）
+
+同じコミット、環境、手順で再測定した。初回の 12 語に AbstractConfig.getInt、ProducerConfig.getInt、ConsumerConfig.getInt、TopicPartition.topic を加えた 16 語の def / ref 全 32 検索で通常版と --zstd の出力が一致した。初期測定の 24 検索では従来の行がすべて残った。
+
+| 保存方式 | 初回構築 | 初回 DB | v15 からの増加 | 親への更新 | HEAD の再利用 |
+|---|---:|---:|---:|---:|---:|
+| 既定 | 4.46 秒 | 79.38 MiB | 3.93 MiB（5.2%） | 125 ms | 11.2 ms |
+| --zstd | 3.43 秒 | 23.45 MiB | 3.95 MiB（20.3%） | 169 ms | 13.6 ms |
+
+親への更新では 2 ファイルだけを解析し、HEAD 再利用時は parsed=0。追加の型情報は両方式で SQLite に保存する。試作時は --zstd の DB が約 27.6 MiB だった。行番号をまとめ、単独の void やプリミティブ型などの戻り値を省くことで、32 検索の結果を保ちながら容量を削減した。
+
+| 参照検索 | v15 行数 | v16 行数 | 既定 ms | --zstd ms |
+|---|---:|---:|---:|---:|
+| `AbstractConfig.getInt` | 143 | 397 | 19.2 | 59.0 |
+| `ProducerConfig.getInt` | 0 | 26 | 14.2 | 17.3 |
+| `ConsumerConfig.getInt` | 0 | 59 | 13.0 | 19.2 |
+| `TopicPartition.topic` | 626 | 665 | 15.8 | 20.1 |
+| `TopicPartition.partition` | 490 | 565 | 16.7 | 17.8 |
+| `KafkaProducer.send` | 225 | 225 | 12.8 | 18.9 |
+| `Producer.send` | 281 | 286 | 11.9 | 18.0 |
+| `StreamsBuilder.build` | 915 | 986 | 19.9 | 19.9 |
+
+- AbstractConfig.getInt は継承のみで 395 行、戻り値を含めて 397 行になった。`extends AbstractConfig` を含むファイルで、単純名検索と `getInt(...)` または `this.getInt(...)` の表記が一致する候補 94 行をすべて検出した。ProducerConfig と ConsumerConfig の getInt の定義はどちらも AbstractConfig.java の 191 行に解決した。子孫の多い親からの参照検索では、型ごとにタグを検索するため、特に圧縮版で時間が増える。
+- `git grep -nE '\.topicPartition\(\)\.(topic|partition)\(' HEAD -- '*.java'` の行をメソッド別に照合した。topic は 0/37 → 33/37、partition は 0/77 → 73/77。両方を呼ぶ行はそれぞれに含めた。残った 8 件は `entry.getKey().topicPartition()` を経由する 4 件と、型が明示されていないラムダ引数を経由する 4 件。表記との照合であり、コンパイラでの型検証は行っていない。
+
+## Kafka での再測定（v17）
+
+v16 と同じコミット・測定手順で、検索語に `Builder.build` と `org.apache.kafka.image.MetadataDelta.Builder.build` を追加した。全 36 検索で通常版と --zstd の出力が一致し、v16 の 32 検索で見つかった行はすべて残った。
+
+| 保存方式 | 初回構築 | 初回 DB | v16 からの増加 | 親への更新 | HEAD の再利用 |
+|---|---:|---:|---:|---:|---:|
+| 既定 | 4.44 秒 | 81.23 MiB | 1.85 MiB | 209 ms | 14.8 ms |
+| --zstd | 3.55 秒 | 25.29 MiB | 1.84 MiB | 180 ms | 13.8 ms |
+
+| 参照検索 | v16 行数 | v17 行数 | 既定 ms | --zstd ms |
+|---|---:|---:|---:|---:|
+| `TopicPartition.topic` | 665 | 686 | 12.8 | 17.8 |
+| `TopicPartition.partition` | 565 | 581 | 14.7 | 21.1 |
+| `AbstractConfig.getInt` | 397 | 400 | 22.8 | 55.6 |
+| `Producer.send` | 286 | 287 | 15.9 | 16.1 |
+| `Builder.build` | 未測定 | 3503 | 33.5 | 98.5 |
+| `org.apache.kafka.image.MetadataDelta.Builder.build` | 未測定 | 79 | 20.7 | 25.6 |
+
+- `.topicPartition().topic()` は 33/37 → 34/37、`.topicPartition().partition()` は 73/77 → 76/77。新たに検出した 4 件は FetchResponse.java、ShareFetchResponse.java、ShareAcknowledgeResponse.java の `Map.Entry<TopicIdPartition, ...>` で、getKey の戻り値を経由する。残り 4 件は暗黙のラムダ引数を経由する。
+- `git grep -nE 'new MetadataDelta\.Builder\(\)\.setImage\(.*\)\.build\(' HEAD -- '*.java'` に一致する 11 行すべてを完全修飾名の検索で確認した。短い `Builder.build` は定義が 190 行あり、同名の候補が多いときには完全修飾名で絞ると検索時間も短縮できた。

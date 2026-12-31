@@ -16,3 +16,11 @@ DELETE FROM ts_edges WHERE blob NOT IN live_blobs;
 DELETE FROM ts_manifests WHERE blob NOT IN live_blobs;
 DELETE FROM blobs WHERE id NOT IN live_blobs;
 DELETE FROM configs WHERE id NOT IN (SELECT config FROM snapshots);
+DELETE FROM java_parents WHERE blob NOT IN live_blobs;
+DELETE FROM java_returns WHERE blob NOT IN live_blobs;
+DELETE FROM java_chains WHERE blob NOT IN live_blobs;
+DELETE FROM java_types WHERE id NOT IN (
+    SELECT child FROM java_parents UNION SELECT parent FROM java_parents
+    UNION SELECT owner FROM java_returns UNION SELECT result FROM java_returns
+    UNION SELECT owner FROM java_chains
+);

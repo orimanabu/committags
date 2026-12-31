@@ -2,6 +2,7 @@ mod blocks;
 mod cache;
 mod ctags;
 mod go_search;
+mod java_search;
 mod lexer;
 mod lines;
 mod modules;
@@ -260,8 +261,7 @@ impl Search<'_> {
             scoped_search::search(self.db, self.id, symbol, def)?
         } else if symbol.contains('.') && !symbol.contains("::") {
             let mut hits = go_search::search(self, symbol, def)?;
-            // Java stores dotted names directly in the shared tag index.
-            hits.extend(self.lookup(symbol, def, Lookup::Normal)?);
+            hits.extend(java_search::search(self, symbol, def)?);
             hits.extend(scoped_search::search(self.db, self.id, symbol, def)?);
             hits
         } else if rooted {

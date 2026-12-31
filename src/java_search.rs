@@ -1,0 +1,234 @@
+//! Resolve Java inheritance and method chains against the selected snapshot.
+use crate::{
+    Hits, Lookup, Search,
+    scoped_search::{ACTIVE, LAYERS},
+    syntax::java::{erased, library_result},
+};
+use anyhow::Result;
+use rusqlite::params;
+use std::collections::{HashMap, HashSet};
+
+enum Direction {
+    Parents,
+    Children,
+    ShortChild,
+    ShortParent,
+}
+
+struct Resolver<'a> {
+    search: &'a Search<'a>,
+    member: &'a str,
+    definitions: HashMap<String, Hits>,
+}
+
+impl Resolver<'_> {
+    fn edges(&self, direction: Direction, value: &str) -> Result<Vec<(String, String, bool)>> {
+        let (side, key) = match direction {
+            Direction::ShortChild => ("child", "simple"),
+            Direction::ShortParent => ("parent", "simple"),
+            Direction::Parents => ("child", "name"),
+            Direction::Children => ("parent", "name"),
+        };
+        let mut stmt = self.search.db.prepare_cached(&format!(
+            "{LAYERS} SELECT c.name,p.name,t.interface FROM layers CROSS JOIN java_parents t CROSS JOIN files f
+             CROSS JOIN java_types c CROSS JOIN java_types p
+             WHERE t.{side} IN (SELECT id FROM java_types WHERE {key}=?2)
+               AND c.id=t.child AND p.id=t.parent {ACTIVE} ORDER BY t.interface"
+        ))?;
+        let rows = stmt.query_map(params![self.search.id, value], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // An unknown or conflicting overload blocks inference, including
+    // fallback to a less specific inherited signature.
+    fn returns(
+        &self,
+        owner: &str,
+        method: &str,
+        seen: &mut HashSet<String>,
+        depth: usize,
+    ) -> Result<HashSet<String>> {
+        if depth >= 64 || !seen.insert(owner.into()) {
+            return Ok(HashSet::new());
+        }
+        let mut stmt = self.search.db.prepare_cached(&format!(
+            "{LAYERS} SELECT COALESCE(r.name,'') FROM layers CROSS JOIN java_returns t CROSS JOIN files f
+             LEFT JOIN java_types r ON r.id=t.result
+             WHERE t.owner=(SELECT id FROM java_types WHERE name=?2) AND t.method=?3 {ACTIVE}"
+        ))?;
+        let mut results = stmt
+            .query_map(params![self.search.id, owner, method], |r| r.get(0))?
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        drop(stmt);
+        if results.is_empty() {
+            for (_, parent, interface) in self.edges(Direction::Parents, owner)? {
+                results.extend(self.returns(&parent, method, seen, depth + 1)?);
+                if !interface && !results.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn resolve_chain(
+        &self,
+        ty: &str,
+        path: &str,
+        cache: &mut HashMap<(String, String), Option<String>>,
+    ) -> Result<Option<String>> {
+        let mut current = ty.to_owned();
+        for method in path.split('#') {
+            if let Some(result) = library_result(&current, method) {
+                current = result;
+                continue;
+            }
+            let key = (erased(&current).to_owned(), method.to_owned());
+            let step = match cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let results = self.returns(&e.key().0, method, &mut HashSet::new(), 0)?;
+                    let result = if results.len() == 1 {
+                        results.into_iter().next().filter(|t| !t.is_empty())
+                    } else {
+                        None
+                    };
+                    e.insert(result)
+                }
+            };
+            let Some(next) = step else { return Ok(None) };
+            current.clone_from(next);
+        }
+        Ok(Some(erased(&current).to_owned()))
+    }
+
+    fn chains(&mut self, owner: &str, targets: &HashSet<String>, hits: &mut Hits) -> Result<()> {
+        let mut stmt = self.search.db.prepare_cached(&format!(
+            "{LAYERS} SELECT o.name,t.factory,f.path,t.line FROM layers CROSS JOIN java_chains t CROSS JOIN files f
+             CROSS JOIN java_types o WHERE t.member=?2 AND o.id=t.owner {ACTIVE}"
+        ))?;
+        let mut rows = stmt.query(params![self.search.id, self.member])?;
+        let mut cache = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let Some(result) = self.resolve_chain(
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                &mut cache,
+            )?
+            else {
+                continue;
+            };
+            if targets.contains(&result)
+                || ((result == owner || result.rsplit('.').next() == Some(owner))
+                    && !self.definitions(&result)?.is_empty())
+            {
+                hits.push((row.get(2)?, crate::lines::unpack(row.get_ref(3)?)?));
+            }
+        }
+        Ok(())
+    }
+
+    fn definitions(&mut self, owner: &str) -> Result<&Hits> {
+        if !self.definitions.contains_key(owner) {
+            let hits =
+                self.search
+                    .lookup(&format!("{owner}.{}", self.member), true, Lookup::Normal)?;
+            self.definitions.insert(owner.to_owned(), hits);
+        }
+        Ok(&self.definitions[owner])
+    }
+
+    // A class declaration takes precedence over inherited interface methods.
+    fn roots(
+        &mut self,
+        owner: &str,
+        seen: &mut HashSet<String>,
+        depth: usize,
+    ) -> Result<Vec<String>> {
+        if depth >= 64 || !seen.insert(owner.to_owned()) {
+            return Ok(vec![]);
+        }
+        if !self.definitions(owner)?.is_empty() {
+            return Ok(vec![owner.to_owned()]);
+        }
+        let mut roots = vec![];
+        for (_, parent, interface) in self.edges(Direction::Parents, owner)? {
+            roots.extend(self.roots(&parent, seen, depth + 1)?);
+            if !interface && !roots.is_empty() {
+                break;
+            }
+        }
+        Ok(roots)
+    }
+}
+
+pub(super) fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
+    let mut hits = search.lookup(symbol, def, Lookup::Normal)?;
+    let Some((owner, member)) = symbol.rsplit_once('.') else {
+        return Ok(hits);
+    };
+    if owner.rsplit('.').next() == Some(member) {
+        return Ok(hits);
+    }
+    let mut r = Resolver {
+        search,
+        member,
+        definitions: HashMap::new(),
+    };
+    let mut starts = HashSet::new();
+    if owner.contains('.') {
+        starts.insert(owner.to_owned());
+    } else {
+        for (child, _, _) in r.edges(Direction::ShortChild, owner)? {
+            starts.insert(child);
+        }
+        if !def {
+            for (_, parent, _) in r.edges(Direction::ShortParent, owner)? {
+                starts.insert(parent);
+            }
+        }
+    }
+    // Start at the requested type, even if the definition lives above it.
+    // A query for a subclass must not pick up calls on sibling classes.
+    let mut pending = vec![];
+    let mut allowed = HashSet::new();
+    for start in starts {
+        let roots = r.roots(&start, &mut HashSet::new(), 0)?;
+        if roots.is_empty() {
+            continue;
+        }
+        if def {
+            for root in roots {
+                hits.extend(r.definitions(&root)?.iter().cloned());
+            }
+        } else {
+            allowed.extend(roots);
+            pending.push(start);
+        }
+    }
+    // Keep only descendants that still dispatch to the same declarations.
+    let mut targets = HashSet::new();
+    let mut visited = HashSet::new();
+    while let Some(ty) = pending.pop() {
+        if !visited.insert(ty.clone()) {
+            continue;
+        }
+        let roots = r.roots(&ty, &mut HashSet::new(), 0)?;
+        if !roots.iter().any(|root| allowed.contains(root)) {
+            continue;
+        }
+        targets.insert(ty.clone());
+        if !allowed.contains(&ty) {
+            hits.extend(search.lookup(&format!("{ty}.{member}"), false, Lookup::ImportedCall)?);
+        }
+        for (child, _, _) in r.edges(Direction::Children, &ty)? {
+            pending.push(child);
+        }
+    }
+    if !def {
+        r.chains(owner, &targets, &mut hits)?;
+    }
+    Ok(hits)
+}

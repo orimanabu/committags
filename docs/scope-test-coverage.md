@@ -71,7 +71,11 @@ cargo test --locked --example rust_scopes
 | 型と import | `package_imports_receivers_and_shadowing` | 完全修飾名、同名型、static import、フィールド、引数、局所変数、var、メソッド参照、オーバーロード |
 | 宣言 | `records_nested_types_constants_and_annotations` | record、入れ子、enum、フィールド、アノテーション |
 | 履歴 | `import_changes_follow_snapshots` | import 変更前後のコミットを往復 |
-| 既知の差 | `constructor_references_and_known_gaps` | コンストラクタ参照、匿名クラス、未解決の戻り値型と継承 |
+| 継承 | `inheritance_overrides_and_cycles` | 多段継承、インターフェース、オーバーライド、super、循環 |
+| 戻り値 | `constructor_references_and_factories`、`static_import_record_and_sibling_boundaries` | 匿名クラス、コンストラクタ参照、静的ファクトリ、record、兄弟クラスとの分離 |
+| 宣言だけの変更 | `return_types_and_inheritance_follow_declaration_only_changes` | 呼び出し側を再解析せず継承と戻り値の変更に追従、var、差分更新、GC |
+| メソッドチェーン | `builders_and_bounded_chains`、`jdk_containers_and_returned_generics` | Builder、8 段と 9 段、var、Map.Entry、List、Optional、Iterator、入れ子の型引数、同名の独自クラスとワイルドカードの除外 |
+| 既知の差 | `known_gaps_ambiguous_overloads` | 同名メソッドの戻り値が異なるときの推論抑制 |
 
 ## 言語をまたぐ境界と未検証範囲
 
