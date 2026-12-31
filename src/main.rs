@@ -2,6 +2,7 @@ mod blocks;
 mod cache;
 mod ctags;
 mod deferred;
+mod dictionary;
 mod go_search;
 mod java_search;
 mod lexer;

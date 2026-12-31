@@ -90,6 +90,7 @@ impl Extractor {
         }
         for ((symbol, def, source), lines) in visitor.sites {
             links.push(Link::ScopeSite {
+                intern: true,
                 blob,
                 symbol,
                 def,

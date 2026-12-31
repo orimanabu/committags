@@ -6,7 +6,6 @@ use crate::{
     type_resolution::{INTERNAL, arguments, base, instantiate, substitute},
 };
 use anyhow::Result;
-use rusqlite::params;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -66,12 +65,12 @@ impl Chains {
     fn load(&mut self, r: &mut Resolver, key: &str) -> Result<()> {
         if !self.sites.contains_key(key) {
             let mut files = HashMap::<PathBuf, Vec<String>>::new();
-            let mut rows = r.sites.query(params![r.id, key, true])?;
+            let mut rows = super::site_rows(&mut r.sites, r.db, r.id, key, true)?;
             while let Some(row) = rows.next()? {
                 files
                     .entry(PathBuf::from(row.get::<_, String>(0)?))
                     .or_default()
-                    .push(row.get(1)?);
+                    .push(r.reader.source(r.db, row.get_ref(1)?)?.into_owned());
             }
             self.sites.insert(key.into(), files);
         }
@@ -217,13 +216,14 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
     let Some(member) = r.suffix.strip_prefix('.') else {
         return Ok(());
     };
-    let mut stmt = r.db.prepare_cached(&format!(
-        "{} SELECT f.path,t.source,t.line FROM layers CROSS JOIN ts_scopes t CROSS JOIN files f
-        WHERE t.symbol=?2 AND t.def=0 {}",
-        super::LAYERS,
-        super::ACTIVE
-    ))?;
-    let mut rows = stmt.query(params![r.id, format!("{INTERNAL}C{member}")])?;
+    let mut stmt = super::site_statement(r.db)?;
+    let mut rows = super::site_rows(
+        &mut stmt,
+        r.db,
+        r.id,
+        &format!("{INTERNAL}C{member}"),
+        false,
+    )?;
     let mut chains = Chains::default();
     for edge in &r.stars {
         chains
@@ -235,7 +235,8 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
     while let Some(row) = rows.next()? {
         let caller: String = row.get(0)?;
         let file = Path::new(&caller);
-        let mut recipe = row.get_ref(1)?.as_str()?.split(';');
+        let source = r.reader.source(r.db, row.get_ref(1)?)?;
+        let mut recipe = source.split(';');
         let mut types = vec![chains.names.bind(file, recipe.next().unwrap())];
         for op in recipe.take(crate::type_resolution::MAX_STEPS) {
             let op = if let Some((name, args)) = op.split_once('<') {

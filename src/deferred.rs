@@ -1,5 +1,5 @@
 //! Blob-local signatures and unresolved calls shared by Go and Rust.
-pub(crate) mod dictionary;
+use crate::dictionary;
 use crate::{
     Search, lines,
     modules::Link,

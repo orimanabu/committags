@@ -1,4 +1,4 @@
-//! Intern repeated Rust receiver/operation strings and Go receiver/result types.
+//! Intern repeated names across deferred calls and scoped JavaScript/TypeScript sites.
 //! IDs are local to a database. A blob never needs rewriting after promotion.
 use crate::modules::Link;
 use anyhow::{Context, Result, ensure};
@@ -40,15 +40,41 @@ pub(super) fn alternate(db: &Connection, name: &str) -> Result<Option<String>> {
     let Some((owner, method)) = name.split_once('.') else {
         return Ok(None);
     };
-    let id: Option<usize> = db
-        .prepare_cached("SELECT id FROM scope_names WHERE name=?")?
-        .query_row([owner], |r| r.get(0))
-        .optional()?;
+    let id = lookup(db, owner)?;
     Ok(id.map(|id| go_key(id, method)))
+}
+
+fn lookup(db: &Connection, name: &str) -> Result<Option<usize>> {
+    Ok(db
+        .prepare_cached("SELECT id FROM scope_names WHERE name=?")?
+        .query_row([name], |r| r.get(0))
+        .optional()?)
+}
+
+// A BLOB key cannot collide with a literal TEXT key. Keep the suffix
+// verbatim and use the fixed-width reference in place of the owner and dot.
+fn site_key(id: usize, member: &str) -> Vec<u8> {
+    [reference(id).as_slice(), member.as_bytes()].concat()
+}
+
+pub(crate) fn site_alternate(db: &Connection, symbol: &str) -> Result<Option<Vec<u8>>> {
+    let Some((owner, member)) = symbol.split_once('.') else {
+        return Ok(None);
+    };
+    Ok(lookup(db, owner)?.map(|id| site_key(id, member)))
+}
+
+struct Site {
+    blob: i64,
+    symbol: String,
+    def: bool,
+    source: String,
+    lines: Vec<u32>,
 }
 
 #[derive(Default)]
 pub(crate) struct Writer {
+    sites: Vec<Site>,
     pending: Vec<(i64, String, Vec<u8>)>,
     bytes: usize,
 }
@@ -56,6 +82,28 @@ pub(crate) struct Writer {
 impl Writer {
     pub fn store(&mut self, db: &Connection, link: Link) -> Result<()> {
         match link {
+            Link::ScopeSite {
+                intern: true,
+                blob,
+                symbol,
+                def,
+                source,
+                lines,
+            } => {
+                self.bytes +=
+                    std::mem::size_of::<Site>() + symbol.len() + source.len() + lines.len() * 4;
+                self.sites.push(Site {
+                    blob,
+                    symbol,
+                    def,
+                    source,
+                    lines,
+                });
+                if self.bytes >= WINDOW {
+                    self.flush(db)?;
+                }
+                Ok(())
+            }
             Link::Deferred { blob, key, data }
                 if key.starts_with("r-") || key.starts_with("G+") =>
             {
@@ -72,7 +120,7 @@ impl Writer {
     }
 
     pub fn flush(&mut self, db: &Connection) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.sites.is_empty() {
             return Ok(());
         }
         let mut counts = HashMap::<&str, usize>::new();
@@ -94,60 +142,44 @@ impl Writer {
                 }
             }
         }
-        let mut ids = HashMap::<String, usize>::new();
-        // Most deltas only mention a few names. Look those up directly
-        // instead of scanning the dictionary or allocating an ID bitmap.
-        let mut used = Vec::new();
-        let small = counts.len() < 256;
-        if small {
-            let mut find = db.prepare_cached("SELECT id FROM scope_names WHERE name=?")?;
-            for &name in counts.keys() {
-                if let Some(id) = find.query_row([name], |r| r.get(0)).optional()? {
-                    ids.insert(name.to_owned(), id);
-                }
+        for site in &self.sites {
+            if site.source.len() > 3 {
+                *counts.entry(&site.source).or_default() += 1;
             }
-        } else {
-            used.resize(LIMIT + 1, false);
-            let mut stmt = db.prepare_cached("SELECT id,name FROM scope_names")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: usize = row.get(0)?;
-                ensure!((1..=LIMIT).contains(&id), "invalid dictionary ID");
-                used[id] = true;
-                let name = row.get_ref(1)?.as_str()?;
-                if counts.contains_key(name) {
-                    ids.insert(name.to_owned(), id);
-                }
+            if let Some((owner, _)) = site.symbol.split_once('.')
+                && owner.len() > 3
+            {
+                *counts.entry(owner).or_default() += 1;
             }
         }
-        // Account for both the table and the unique name index. Short or
-        // infrequent names cost less as literals, even across many blobs.
-        let mut candidates: Vec<_> = counts
-            .into_iter()
-            .filter_map(|(name, n)| {
-                if ids.contains_key(name) {
-                    return None;
-                }
-                let saved = name.len().saturating_sub(3) * n;
-                let cost = 2 * name.len() + 24;
-                (saved > cost).then_some((std::cmp::Reverse(saved.saturating_sub(cost)), name))
-            })
-            .collect();
-        candidates.sort_unstable();
-        if small && !candidates.is_empty() {
-            used.resize(LIMIT + 1, false);
-            let mut stmt = db.prepare_cached("SELECT id FROM scope_names")?;
-            for id in stmt.query_map([], |row| row.get::<_, usize>(0))? {
-                used[id?] = true;
+        let ids = intern(db, counts)?;
+        if !self.sites.is_empty() {
+            use rusqlite::types::Value;
+            let mut stmt = db.prepare_cached("INSERT INTO ts_scopes VALUES(?,?,?,?,?)")?;
+            for Site {
+                blob,
+                symbol,
+                def,
+                source,
+                mut lines,
+            } in self.sites.drain(..)
+            {
+                let key = symbol
+                    .split_once('.')
+                    .and_then(|(owner, member)| ids.get(owner).map(|&id| site_key(id, member)));
+                let key = key.map(Value::Blob).unwrap_or(Value::Text(symbol));
+                let source = match ids.get(&source) {
+                    Some(&id) => Value::Blob(reference(id).to_vec()),
+                    None => Value::Text(source),
+                };
+                stmt.execute(rusqlite::params![
+                    key,
+                    def,
+                    blob,
+                    source,
+                    crate::lines::pack(&mut lines)
+                ])?;
             }
-        }
-        let mut add = db.prepare_cached("INSERT INTO scope_names(id,name) VALUES(?,?)")?;
-        for ((_, name), id) in candidates
-            .into_iter()
-            .zip((1..used.len()).filter(|&i| !used[i]))
-        {
-            add.execute(rusqlite::params![id, name])?;
-            ids.insert(name.to_owned(), id);
         }
         let mut insert = db.prepare_cached("INSERT INTO deferred VALUES(?,?,?)")?;
         let mut buf = Vec::new();
@@ -190,9 +222,80 @@ impl Writer {
     }
 }
 
+fn intern(db: &Connection, counts: HashMap<&str, usize>) -> Result<HashMap<String, usize>> {
+    let mut ids = HashMap::<String, usize>::new();
+    // Most deltas only mention a few names. Look those up directly
+    // instead of scanning the dictionary or allocating an ID bitmap.
+    let mut used = Vec::new();
+    let small = counts.len() < 256;
+    if small {
+        let mut find = db.prepare_cached("SELECT id FROM scope_names WHERE name=?")?;
+        for &name in counts.keys() {
+            if let Some(id) = find.query_row([name], |r| r.get(0)).optional()? {
+                ids.insert(name.to_owned(), id);
+            }
+        }
+    } else {
+        used.resize(LIMIT + 1, false);
+        let mut stmt = db.prepare_cached("SELECT id,name FROM scope_names")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: usize = row.get(0)?;
+            ensure!((1..=LIMIT).contains(&id), "invalid dictionary ID");
+            used[id] = true;
+            let name = row.get_ref(1)?.as_str()?;
+            if counts.contains_key(name) {
+                ids.insert(name.to_owned(), id);
+            }
+        }
+    }
+    // Account for both the table and the unique name index. Short or
+    // infrequent names cost less as literals, even across many blobs.
+    let mut candidates: Vec<_> = counts
+        .into_iter()
+        .filter_map(|(name, n)| {
+            if ids.contains_key(name) {
+                return None;
+            }
+            let saved = name.len().saturating_sub(3) * n;
+            let cost = 2 * name.len() + 24;
+            (saved > cost).then_some((std::cmp::Reverse(saved.saturating_sub(cost)), name))
+        })
+        .collect();
+    candidates.sort_unstable();
+    if small && !candidates.is_empty() {
+        used.resize(LIMIT + 1, false);
+        let mut stmt = db.prepare_cached("SELECT id FROM scope_names")?;
+        for id in stmt.query_map([], |row| row.get::<_, usize>(0))? {
+            used[id?] = true;
+        }
+    }
+    let mut add = db.prepare_cached("INSERT INTO scope_names(id,name) VALUES(?,?)")?;
+    for ((_, name), id) in candidates
+        .into_iter()
+        .zip((1..used.len()).filter(|&i| !used[i]))
+    {
+        add.execute(rusqlite::params![id, name])?;
+        ids.insert(name.to_owned(), id);
+    }
+    Ok(ids)
+}
+
 #[derive(Default)]
 pub(super) struct Reader(HashMap<usize, String>);
 impl Reader {
+    pub(crate) fn source<'a>(
+        &mut self,
+        db: &Connection,
+        value: rusqlite::types::ValueRef<'a>,
+    ) -> Result<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        if let rusqlite::types::ValueRef::Blob(bytes) = value {
+            return Ok(Cow::Owned(self.decode(db, bytes, false)?));
+        }
+        Ok(Cow::Borrowed(value.as_str()?))
+    }
+
     pub fn decode(&mut self, db: &Connection, value: &[u8], recipe: bool) -> Result<String> {
         if !value.contains(&MARK) {
             return Ok(std::str::from_utf8(value)?.into());
@@ -250,6 +353,18 @@ pub(crate) fn gc(db: &Connection) -> Result<()> {
             }
         }
     }
+    let mut sites = db.prepare(
+        "SELECT symbol,source FROM ts_scopes WHERE typeof(symbol)='blob' OR typeof(source)='blob'",
+    )?;
+    let mut rows = sites.query([])?;
+    while let Some(row) = rows.next()? {
+        for i in 0..2 {
+            if let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(i)? {
+                let prefix = bytes.get(..3).context("short scope dictionary reference")?;
+                live.insert(parse_id(prefix)?.context("invalid scope dictionary reference")?);
+            }
+        }
+    }
     let ids = db
         .prepare("SELECT id FROM scope_names")?
         .query_map([], |r| r.get::<_, usize>(0))?
@@ -282,7 +397,7 @@ mod tests {
     #[test]
     fn gc_distinguishes_references_from_line_gaps_and_reuses_holes() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(include_str!("schema.sql"))?;
         db.execute_batch(
             "INSERT INTO scope_names VALUES (1,'Receiver'),(2,'Unused'),(3,'Result'),(4,'step');",
         )?;
@@ -327,9 +442,32 @@ mod tests {
     }
 
     #[test]
+    fn gc_tracks_site_keys_and_sources_independently() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(
+            "INSERT INTO scope_names VALUES(1,'LongReceiver'),(2,'../module.js'),(3,'unused')",
+        )?;
+        let key = site_alternate(&db, "LongReceiver.実行")?.unwrap();
+        db.execute(
+            "INSERT INTO ts_scopes VALUES(?,0,1,?,1)",
+            rusqlite::params![key, reference(2)],
+        )?;
+        gc(&db)?;
+        assert_eq!(lookup(&db, "unused")?, None);
+        assert_eq!(site_alternate(&db, "LongReceiver.実行")?, Some(key));
+        assert_eq!(lookup(&db, "../module.js")?, Some(2));
+        db.execute("DELETE FROM ts_scopes", [])?;
+        gc(&db)?;
+        assert_eq!(lookup(&db, "LongReceiver")?, None);
+        assert_eq!(lookup(&db, "../module.js")?, None);
+        Ok(())
+    }
+
+    #[test]
     fn full_dictionary_keeps_new_values_literal() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(include_str!("schema.sql"))?;
         db.execute_batch(
             "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<64516)
             INSERT INTO scope_names SELECT id,'reserved'||id FROM ids;",

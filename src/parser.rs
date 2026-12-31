@@ -417,7 +417,7 @@ pub fn parse(
     let mut parsing = Duration::ZERO;
     let mut count = 0;
     let mut directory = crate::blocks::Directory::default();
-    let mut dictionary = crate::deferred::dictionary::Writer::default();
+    let mut dictionary = crate::dictionary::Writer::default();
 
     const RANGE: i64 = 1024;
     if opt.is_none() {

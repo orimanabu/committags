@@ -2598,3 +2598,58 @@ app.get('/', (req,res) => res.send());
         },
     );
 }
+
+#[test]
+fn javascript_dictionary_mixes_literal_and_encoded_sites_across_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    for i in 0..50 {
+        fs::write(root.join(format!("empty{i}.js")), "").unwrap();
+    }
+    fs::write(
+        root.join("long-module-name.js"),
+        "export class LongReceiverName { run(){} }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("old.js"),
+        "import {LongReceiverName} from './long-module-name.js';\nnew LongReceiverName().run();",
+    )
+    .unwrap();
+    commit(&root);
+    let symbol = "long-module-name.js#LongReceiverName.run";
+    for z in [false, true] {
+        assert_eq!(cli(&root, z, &["ref", symbol]).0, "old.js:2\n");
+    }
+    let mut code="import {LongReceiverName} from './long-module-name.js';\nconst r = new LongReceiverName();\nr.run();\n".to_string();
+    for i in 0..12 {
+        code.push_str(&format!("r.method{i}();\nr.chain().next{i}();\n"));
+    }
+    fs::write(root.join("new.ts"), code).unwrap();
+    commit(&root);
+    for z in [false, true] {
+        let (hits, log) = cli(&root, z, &["ref", symbol]);
+        assert!(log.contains("kind=delta"), "{log}");
+        assert_eq!(hits, "new.ts:3\nold.js:2\n");
+        let path = root.join(".git/committags").join(if z {
+            "zstd.sqlite3"
+        } else {
+            "metadata.sqlite3"
+        });
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let count = || {
+            db.query_row("SELECT count(*) FROM scope_names WHERE name IN ('LongReceiverName','./long-module-name.js','LongReceiverName|./long-module-name.js;chain')",[],|r|r.get::<_,usize>(0)).unwrap()
+        };
+        assert_eq!(count(), 3);
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM ts_scopes WHERE typeof(symbol)='blob' AND typeof(source)='blob')",[],|r|r.get::<_,bool>(0)).unwrap());
+        cli(&root, z, &["cache", "gc", "--keep", "1"]);
+        assert_eq!(count(), 3);
+        assert_eq!(
+            cli(&root, z, &["ref", symbol, "--rev", "HEAD~1"]).0,
+            "old.js:2\n"
+        );
+        assert_eq!(cli(&root, z, &["ref", symbol]).0, hits);
+    }
+}

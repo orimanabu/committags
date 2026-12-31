@@ -37,6 +37,7 @@ impl Extractor {
         v.walk(tree.root_node(), 0);
         for ((symbol, def, source), lines) in v.sites {
             links.push(Link::ScopeSite {
+                intern: false,
                 blob,
                 symbol,
                 def,

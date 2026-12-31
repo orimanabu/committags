@@ -1,6 +1,6 @@
 //! Resolve TypeScript and Python imports at the paths in a single Git snapshot.
 mod chains;
-use crate::{Hits, lines, ts_workspace::Workspace};
+use crate::{Hits, dictionary, lines, ts_workspace::Workspace};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::{
@@ -132,6 +132,7 @@ struct Resolver<'a> {
     id: i64,
     suffix: &'a str,
     sites: rusqlite::CachedStatement<'a>,
+    reader: dictionary::Reader,
     stars: Vec<Edge>,
     definitions: HashMap<Item, Vec<u32>>,
     loaded: HashSet<String>,
@@ -164,9 +165,8 @@ impl Resolver<'_> {
 
     fn load(&mut self, name: &str) -> Result<()> {
         if self.loaded.insert(name.to_owned()) {
-            let mut rows =
-                self.sites
-                    .query(params![self.id, format!("{name}{}", self.suffix), true])?;
+            let key = format!("{name}{}", self.suffix);
+            let mut rows = site_rows(&mut self.sites, self.db, self.id, &key, true)?;
             while let Some(row) = rows.next()? {
                 let item = Item {
                     file: PathBuf::from(row.get::<_, String>(0)?),
@@ -283,17 +283,15 @@ impl Resolver<'_> {
             pending.entry(root.name).or_default().insert(root.file);
         }
         while let Some((name, files)) = pending.pop_first() {
-            let mut rows =
-                self.sites
-                    .query(params![self.id, format!("{name}{}", self.suffix), false])?;
+            let key = format!("{name}{}", self.suffix);
+            let mut rows = site_rows(&mut self.sites, self.db, self.id, &key, false)?;
             while let Some(row) = rows.next()? {
                 let caller: String = row.get(0)?;
-                if self
-                    .imports
-                    .resolves(Path::new(&caller), row.get_ref(1)?.as_str()?, |p| {
-                        files.contains(p)
-                    })?
-                {
+                if self.imports.resolves(
+                    Path::new(&caller),
+                    &self.reader.source(self.db, row.get_ref(1)?)?,
+                    |p| files.contains(p),
+                )? {
                     hits.push((caller, lines::unpack(row.get_ref(2)?)?));
                 }
             }
@@ -352,14 +350,29 @@ impl Resolver<'_> {
     }
 }
 
+fn site_statement(db: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
+    db.prepare_cached(&format!(
+        "{LAYERS} SELECT f.path,t.source,t.line FROM layers CROSS JOIN ts_scopes t CROSS JOIN files f
+        WHERE t.symbol IN (?2,?4) AND t.def=?3 {ACTIVE}"
+    )).map_err(Into::into)
+}
+
+// Older blobs keep literal keys even when a later snapshot interns the owner.
+fn site_rows<'s>(
+    stmt: &'s mut rusqlite::Statement<'_>,
+    db: &Connection,
+    id: i64,
+    key: &str,
+    def: bool,
+) -> Result<rusqlite::Rows<'s>> {
+    Ok(stmt.query(params![id, key, def, dictionary::site_alternate(db, key)?])?)
+}
+
 pub fn search(db: &Connection, id: i64, symbol: &str, def: bool) -> Result<Hits> {
     let (file, symbol) =
         file_symbol(symbol).map_or((None, symbol), |(p, s)| (Some(Path::new(p)), s));
     let (name, suffix) = symbol.split_at(symbol.find('.').unwrap_or(symbol.len()));
-    let sites = db.prepare_cached(&format!(
-        "{LAYERS} SELECT f.path,t.source,t.line FROM layers CROSS JOIN ts_scopes t CROSS JOIN files f
-        WHERE t.symbol=?2 AND t.def=?3 {ACTIVE}"
-    ))?;
+    let sites = site_statement(db)?;
     let mut resolver = Resolver {
         imports: Imports {
             db,
@@ -370,6 +383,7 @@ pub fn search(db: &Connection, id: i64, symbol: &str, def: bool) -> Result<Hits>
         id,
         suffix,
         sites,
+        reader: dictionary::Reader::default(),
         stars: vec![],
         definitions: HashMap::new(),
         loaded: HashSet::new(),

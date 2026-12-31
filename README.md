@@ -90,7 +90,7 @@ committags ref 'lib/utils.js#normalizeType'
 committags ref Vector3.copy
 ```
 
-JavaScript / JSX でも TypeScript と共通のスコープ解析を使います。ES Modules、CommonJS、クラス継承、prototype への代入、JSDoc による型の絞り込みに対応します。型が分からないコールバック引数などは `ref send` のように単純名で検索してください。索引キーを `tree-sitter-v25` に更新したため、既存の Tree-sitter 索引は初回に再構築されます。[対応範囲と Express・three.js の評価](docs/javascript-scopes.md)
+JavaScript / JSX でも TypeScript と共通のスコープ解析を使います。ES Modules、CommonJS、クラス継承、prototype への代入、JSDoc による型の絞り込みに対応します。型が分からないコールバック引数などは `ref send` のように単純名で検索してください。モジュールパスやクラス名などの辞書化で索引キーを `tree-sitter-v26` に更新したため、既存の Tree-sitter 索引は初回に再構築されます。[対応範囲と Express・three.js の評価](docs/javascript-scopes.md)
 
 ### TypeScript の修飾名検索（実験的）
 

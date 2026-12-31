@@ -42,6 +42,7 @@ pub enum Link {
         inherits: bool,
     },
     ScopeSite {
+        intern: bool,
         blob: i64,
         symbol: String,
         def: bool,
@@ -138,6 +139,7 @@ impl Link {
                 .prepare_cached("INSERT OR IGNORE INTO ts_edges VALUES(?,?,?,?,?)")?
                 .execute(params![target, name, blob, source, inherits])?,
             Link::ScopeSite {
+                intern: _,
                 blob,
                 symbol,
                 def,
