@@ -106,7 +106,7 @@ impl Extractor {
             }
         }
         if self.cpp {
-            let mut index = crate::cpp_search::Index::default();
+            let mut index = crate::cpp_search::Index::new(compressed);
             index.simple(local, tags);
             super::cpp::collect(
                 tree.root_node(),

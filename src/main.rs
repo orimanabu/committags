@@ -281,6 +281,9 @@ impl Search<'_> {
         } else {
             self.lookup(symbol, def, Lookup::Normal)?
         };
+        if !def && !rooted && symbol.contains("::") {
+            hits.extend(cpp_search::references(self, symbol)?);
+        }
         if symbol.contains("::") {
             let key = symbol.strip_prefix("crate::").unwrap_or(symbol);
             let (definitions, callers) = modules::resolve(

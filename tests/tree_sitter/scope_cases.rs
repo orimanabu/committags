@@ -6282,3 +6282,164 @@ fn cpp_packed_symbols_keep_prefixes_and_line_numbers() {
         c.check("def", "example120", "names.cc:123\n");
     });
 }
+
+#[test]
+fn cpp_nearest_namespace_and_explicit_global() {
+    fixture(
+        &[
+            (
+                "types.h",
+                r#"struct Job { void run() {} };
+namespace api {
+struct Job { static void run() {} };
+namespace inner { struct Job { void run() {} }; }
+}
+"#,
+            ),
+            (
+                "use.cc",
+                r#"#include "types.h"
+namespace api {
+namespace nested {
+void use(Job& j, ::Job& g) {
+  j.run();
+  g.run();
+  Job::run();
+}
+}
+namespace inner { void f(Job& j) { j.run(); } }
+}
+void test(api::Job& j) { j.run(); }
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "api::Job::run", "use.cc:5\nuse.cc:7\nuse.cc:12\n");
+            c.check("ref", "api::inner::Job::run", "use.cc:10\n");
+            c.check(
+                "ref",
+                "Job::run",
+                "use.cc:5\nuse.cc:6\nuse.cc:7\nuse.cc:10\nuse.cc:12\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn cpp_free_calls_do_not_leak_to_unrelated_methods() {
+    fixture(
+        &[
+            (
+                "types.h",
+                r#"namespace one { struct Job { void run(); void stop(); }; }
+namespace two { struct Job { void stop(); }; }
+"#,
+            ),
+            (
+                "test.cc",
+                r#"#include "types.h"
+namespace one {
+void run() {}
+void Job::run() {}
+void Job::stop() { run(); }
+}
+namespace two {
+void run() {}
+void Job::stop() { run(); }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "Job::run", "test.cc:5\n");
+            c.check("ref", "one::Job::run", "test.cc:5\n");
+            c.check("ref", "one::run", "");
+            c.check("ref", "two::run", "test.cc:9\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_include_paths_are_relative_to_each_copy() {
+    let use_handle = "#include \"../handle.h\"\nvoid f(Handle h) { h->run(); }";
+    fixture(
+        &[
+            ("a/handle.h", "using Handle = A*;"),
+            ("b/handle.h", "using Handle = B*;"),
+            (
+                "types.hpp",
+                "struct A { void run() {} }; struct B { void run() {} };",
+            ),
+            ("a/src/use.cc", use_handle),
+            ("b/src/use.cc", use_handle),
+            (
+                "both.cc",
+                "#include \"a/handle.h\"\n#include \"b/handle.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+        ],
+        |c| {
+            c.check("ref", "A::run", "a/src/use.cc:2\n");
+            c.check("ref", "B::run", "b/src/use.cc:2\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_quoted_alias_follows_header_moves_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cpp")), "// empty\n").unwrap();
+    }
+    fs::write(root.join("types.hpp"), "struct A { void run() {} };").unwrap();
+    fs::write(root.join("handle.h"), "using Handle = A*;").unwrap();
+    fs::write(
+        root.join("use.cc"),
+        "#include \"handle.h\"\nvoid f(Handle h) { h->run(); }",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &["ref", "A::run"]).0, "use.cc:2\n");
+    }
+    fs::rename(root.join("handle.h"), root.join("moved.h")).unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (hits, log) = cli(root, z, &["ref", "A::run"]);
+        assert!(hits.is_empty(), "{hits}");
+        assert!(log.contains("parsed=0 kind=delta"), "{log}");
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(root, z, &["ref", "A::run", "--rev", "HEAD~1"]).0,
+            "use.cc:2\n"
+        );
+    }
+}
+
+#[test]
+fn cpp_prototype_and_local_shadow_free_function() {
+    fixture(
+        &[
+            (
+                "job.hpp",
+                "namespace example { struct Job { void run(); void stop(); }; }",
+            ),
+            (
+                "job.cc",
+                r#"#include "job.hpp"
+namespace example {
+void run() {}
+void Job::stop() { run(); }
+void f(Callback run) { run(); }
+void g() { run();
+run(); }
+}"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "example::run", "job.cc:6\njob.cc:7\n");
+            c.check("ref", "example::Job::run", "");
+        },
+    );
+}

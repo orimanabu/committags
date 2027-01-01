@@ -126,7 +126,10 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             n
         };
         let (name, _) = self.path(n, 0)?;
-        let name = name.trim_start_matches("::");
+        if name.starts_with("::") {
+            return Some(name);
+        }
+        let name = name.as_str();
         Some(
             visible(&self.aliases, name)
                 .cloned()
@@ -172,17 +175,24 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 v.starts_with(char::is_uppercase)
                     && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             }) {
-                self.index.edge(self.text(name), ty);
+                self.index.macro_alias(self.text(name), ty);
             }
         }
     }
 
-    fn call(&mut self, f: Node, owner: &str) -> Result<()> {
-        if matches!(f.kind(), "identifier" | "template_function") && !owner.is_empty() {
+    fn call(&mut self, f: Node, owner: &str, scope: &str) -> Result<()> {
+        if matches!(f.kind(), "identifier" | "template_function")
+            && (!owner.is_empty() || !scope.is_empty())
+        {
             if let Some((name, leaf)) = self.path(f, 0)
                 && visible(&self.locals, &name).is_none()
             {
-                self.record(&qualify(owner, &name), false, leaf.start_position().row + 1)?;
+                self.index.candidate(
+                    &name,
+                    if owner.is_empty() { scope } else { owner },
+                    "",
+                    leaf.start_position().row + 1,
+                );
             }
             return Ok(());
         }
@@ -222,7 +232,16 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 .child_by_field_name("field")
                 .and_then(|field| self.path(field, 0))
         {
-            self.record(&qualify(ty, &name), false, leaf.start_position().row + 1)?;
+            let line = leaf.start_position().row + 1;
+            let scope = if owner.is_empty() { scope } else { owner };
+            if !scope.is_empty()
+                && obj.kind() == "identifier"
+                && !ty.contains("::")
+                && !ty.starts_with(crate::type_resolution::INTERNAL)
+            {
+                self.index.candidate(&name, scope, ty, line);
+            }
+            self.record(&qualify(ty.trim_start_matches("::"), &name), false, line)?;
         }
         Ok(())
     }
@@ -238,6 +257,11 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
         let mut owner = owner;
         let full;
         match n.kind() {
+            "preproc_include" => {
+                if let Some(path) = field("path").filter(|p| p.kind() == "string_literal") {
+                    self.index.include(self.text(path).trim_matches('"'));
+                }
+            }
             "preproc_def" => self.macro_type(n),
             "alias_declaration" | "type_definition" => {
                 let ty = field("type").and_then(|t| self.ty(t));
@@ -253,15 +277,21 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 }
             }
             "field_declaration" if !owner.is_empty() => {
-                if let Some(ty) = field("type").and_then(|t| self.ty(t)) {
-                    for d in n.children_by_field_name("declarator", &mut n.walk()) {
-                        if let Some((_, name)) = self.path(d, 0)
-                            && name.kind() == "field_identifier"
-                            && !self.text(d).contains('(')
-                        {
-                            self.index
-                                .edge(&format!("{owner}.{}", self.text(name)), &ty);
+                let ty = field("type").and_then(|t| self.ty(t));
+                for d in n.children_by_field_name("declarator", &mut n.walk()) {
+                    if d.kind() == "function_declarator" {
+                        if let Some((name, _)) = self.path(d, 0) {
+                            self.index.declaration(&qualify(owner, &name), 'p');
                         }
+                    } else if let Some(ty) = &ty
+                        && let Some((_, name)) = self.path(d, 0)
+                        && name.kind() == "field_identifier"
+                        && !self.text(d).contains('(')
+                    {
+                        self.index.edge(
+                            &format!("{owner}.{}", self.text(name)),
+                            ty.trim_start_matches("::"),
+                        );
                     }
                 }
             }
@@ -283,6 +313,8 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 {
                     full = qualify(scope, &name);
                     self.record(&full, true, leaf.start_position().row + 1)?;
+                    self.index
+                        .declaration(&full, if function { 'd' } else { 't' });
                     if function {
                         if name.contains("::") {
                             owner = full.rsplit_once("::").map_or("", |(p, _)| p);
@@ -321,16 +353,23 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                     && parent.child_by_field_name("name") != Some(n)
                     && let Some((name, leaf)) = self.path(n, 0)
                 {
-                    self.record(
-                        name.trim_start_matches("::"),
-                        false,
-                        leaf.start_position().row + 1,
-                    )?;
+                    let line = leaf.start_position().row + 1;
+                    let scope = if owner.is_empty() { scope } else { owner };
+                    if !scope.is_empty()
+                        && let Some((ty, method)) = name.split_once("::")
+                        && !ty.is_empty()
+                        && !method.contains("::")
+                        && parent.kind() == "call_expression"
+                        && parent.child_by_field_name("function") == Some(n)
+                    {
+                        self.index.candidate(method, scope, ty, line);
+                    }
+                    self.record(name.trim_start_matches("::"), false, line)?;
                 }
             }
             "call_expression" => {
                 if let Some(f) = field("function") {
-                    self.call(f, owner)?;
+                    self.call(f, owner, scope)?;
                 }
             }
             _ => {}

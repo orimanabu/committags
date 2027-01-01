@@ -1,4 +1,5 @@
 //! C++ receiver names and type relationships are resolved in the selected tree.
+mod resolve;
 use crate::{
     Search, lines,
     modules::Link,
@@ -17,11 +18,76 @@ type Entries = BTreeMap<(String, bool), Vec<u32>>;
 
 #[derive(Default)]
 pub(crate) struct Index {
+    compressed: bool,
+    offsets: BTreeMap<String, usize>,
+    candidates: BTreeMap<(String, String, String), String>,
     postings: BTreeMap<String, Entries>,
     groups: BTreeMap<String, Vec<u8>>,
 }
 
 impl Index {
+    pub fn new(compressed: bool) -> Self {
+        Self {
+            compressed,
+            ..Self::default()
+        }
+    }
+
+    // Compressed blocks already share repeated prefixes. Plain postings
+    // reference long scope names by byte offset in a per-blob dictionary.
+    fn scope(&mut self, name: &str) -> String {
+        if self.compressed || name.len() < 6 {
+            return name.to_owned();
+        }
+        let offset = self.offsets.entry(name.to_owned()).or_insert_with(|| {
+            let data = self.groups.entry("Cs".into()).or_default();
+            let pos = data.len();
+            data.extend(name.as_bytes());
+            data.push(0);
+            pos
+        });
+        format!("@{offset}")
+    }
+
+    fn metadata(&mut self, key: String, fields: &[&str]) {
+        let data = self.groups.entry(key).or_default();
+        for text in fields {
+            data.extend(text.as_bytes());
+            data.push(0);
+        }
+    }
+
+    pub fn declaration(&mut self, full: &str, kind: char) {
+        let (owner, name) = split(full);
+        if kind == 't' {
+            self.metadata(format!("Ct{name}"), &[owner]);
+        } else if !owner.is_empty() {
+            let owner = self.scope(owner);
+            self.metadata(format!("C#{name}"), &[&format!("{kind}{owner}")]);
+        }
+    }
+
+    pub fn candidate(&mut self, member: &str, scope: &str, receiver: &str, line: usize) {
+        let scope = self.scope(scope);
+        let rows = self
+            .candidates
+            .entry((member.into(), scope, receiver.into()))
+            .or_default();
+        if !rows.is_empty() {
+            rows.push(',');
+        }
+        rows.push_str(&line.to_string());
+    }
+
+    pub fn include(&mut self, path: &str) {
+        self.metadata("Ci".into(), &[path]);
+    }
+
+    pub fn macro_alias(&mut self, name: &str, ty: &str) {
+        self.edge(name, ty);
+        self.metadata(format!("Cm{name}"), &[ty]);
+    }
+
     pub fn record(&mut self, name: &str, def: bool, line: usize) -> Result<()> {
         if let Some((owner, member)) = name.rsplit_once("::") {
             self.postings
@@ -70,6 +136,9 @@ impl Index {
     }
 
     pub fn store(mut self, id: i64, links: &mut Vec<Link>) {
+        for ((member, scope, receiver), rows) in std::mem::take(&mut self.candidates) {
+            self.metadata(format!("C?{member}"), &[&scope, &receiver, &rows]);
+        }
         for (owner, entries) in self.postings {
             let (ns, short) = split(&owner);
             let buf = self.groups.entry(format!("C:{short}")).or_default();
@@ -140,7 +209,7 @@ pub(crate) fn compress(
 ) -> Result<()> {
     let mut edges = BTreeMap::new();
     let is_edge = |link: &mut Link| match link {
-        Link::Deferred { key, .. } => key.starts_with("C+") || key.starts_with("C="),
+        Link::Deferred { key, .. } => key.starts_with('C') && key != "Ci",
         _ => false,
     };
     for link in links.extract_if(.., is_edge) {
@@ -254,12 +323,19 @@ pub(super) fn lookup(search: &Search, name: &str, def: bool) -> Result<()> {
     if !search.compressed {
         postings(search, Some(owner), member, def, false)?;
     }
-    if def {
-        return Ok(());
-    }
+    Ok(())
+}
+
+pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
+    let Some((owner, member)) = name.rsplit_once("::") else {
+        return Ok(vec![]);
+    };
+    let Some(mut hits) = resolve::calls(search, owner, member)? else {
+        return Ok(vec![]);
+    };
     let mut seen = BTreeSet::from([owner.to_owned()]);
     let mut pending = vec![owner.to_owned()];
-    let mut aliases = BTreeSet::new();
+    let mut fields = BTreeSet::new();
     let mut followed = 0;
     while let Some(ty) = pending.pop() {
         let (ns, short) = split(&ty);
@@ -284,32 +360,24 @@ pub(super) fn lookup(search: &Search, name: &str, def: bool) -> Result<()> {
                     continue;
                 }
                 followed += 1;
-                let mut targets = BTreeSet::new();
-                records(search, &format!("C={receiver}"), |_, mut data| {
-                    while !data.is_empty() {
-                        targets.insert(field(&mut data)?.to_vec());
-                    }
-                    Ok(())
-                })?;
-                if targets.len() != 1 {
-                    continue;
+                let targets = resolve::Targets::load(search, &receiver)?;
+                if targets.unique() {
+                    pending.push(receiver.clone());
                 }
-                pending.push(receiver.clone());
-            }
-            aliases.insert(if receiver.contains('.') {
-                field_key(&receiver)
+                targets.append(search, &receiver, member, &ty, &mut hits)?;
             } else {
-                receiver
-            });
+                fields.insert(field_key(&receiver));
+            }
         }
     }
-    if search.compressed && !aliases.is_empty() {
+    if fields.is_empty() {
+        return Ok(hits);
+    }
+    search.db.execute("DELETE FROM matches", [])?;
+    if search.compressed {
         let mut keys = Vec::new();
-        for alias in aliases {
+        for alias in fields {
             keys.push(format!("{alias}::{member}"));
-            if !alias.contains("::") && !alias.starts_with(INTERNAL) {
-                keys.push(format!("{}{alias}::{member}", crate::syntax::SUFFIX));
-            }
         }
         keys.sort_unstable();
         let mut insert = search
@@ -322,9 +390,17 @@ pub(super) fn lookup(search: &Search, name: &str, def: bool) -> Result<()> {
             Ok(())
         })?;
     } else {
-        for alias in aliases {
+        for alias in fields {
             postings(search, Some(&alias), member, false, true)?;
         }
     }
-    Ok(())
+    let mut stmt = search.db.prepare_cached(&format!(
+        "{LAYERS} SELECT f.path,t.line FROM layers CROSS JOIN matches t
+         CROSS JOIN files f WHERE 1 {ACTIVE}"
+    ))?;
+    let mut rows = stmt.query([search.id])?;
+    while let Some(row) = rows.next()? {
+        hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
+    }
+    Ok(hits)
 }
