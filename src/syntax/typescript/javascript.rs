@@ -75,6 +75,78 @@ impl<'a> Visitor<'a> {
         })
     }
 
+    // Resolve constructors in module scope after imports and classes are
+    // known. Keep these separate from bindings used during module execution.
+    pub(super) fn collect_js_constants(&mut self, program: Node) {
+        for item in program.named_children(&mut program.walk()) {
+            let decl = item.child_by_field_name("declaration").unwrap_or(item);
+            if decl.kind() != "lexical_declaration"
+                || !decl
+                    .child_by_field_name("kind")
+                    .is_some_and(|k| k.kind() == "const")
+            {
+                continue;
+            }
+            for var in decl.named_children(&mut decl.walk()) {
+                if let Some(name) = var.child_by_field_name("name")
+                    && name.kind() == "identifier"
+                    && let Some(value) = var.child_by_field_name("value")
+                    && value.kind() == "new_expression"
+                    && value
+                        .child_by_field_name("constructor")
+                        .is_some_and(|n| n.kind() == "identifier")
+                    && let Some(target) = self.js_variable(var, name)
+                {
+                    self.js_constants.insert(self.text(name), target);
+                }
+            }
+        }
+    }
+
+    // Hide forward candidates even before a local declaration executes.
+    // Visit binding positions only, not property keys or default values.
+    pub(super) fn shadow_constants(&mut self, pattern: Node) {
+        if self.js_constants.is_empty() {
+            return;
+        }
+        let mut pending = vec![pattern];
+        while let Some(n) = pending.pop() {
+            match n.kind() {
+                "identifier" | "shorthand_property_identifier_pattern" => {
+                    let name = self.text(n);
+                    if self.js_constants.contains_key(name) {
+                        self.bindings.push((name, None));
+                    }
+                }
+                "variable_declarator" => pending.extend(n.child_by_field_name("name")),
+                "pair_pattern" => pending.extend(n.child_by_field_name("value")),
+                "assignment_pattern" | "object_assignment_pattern" => {
+                    pending.extend(n.child_by_field_name("left"));
+                }
+                "array_pattern"
+                | "object_pattern"
+                | "rest_pattern"
+                | "lexical_declaration"
+                | "variable_declaration" => pending.extend(n.named_children(&mut n.walk())),
+                _ => {}
+            }
+        }
+    }
+
+    // Computed names execute at class definition time, unlike method bodies.
+    pub(super) fn in_class_method(mut node: Node) -> bool {
+        while let Some(parent) = node.parent() {
+            if parent.kind() == "method_definition"
+                && parent.child_by_field_name("body") == Some(node)
+                && parent.parent().is_some_and(|p| p.kind() == "class_body")
+            {
+                return true;
+            }
+            node = parent;
+        }
+        false
+    }
+
     pub(super) fn js_variable(&self, node: Node, name: Node) -> Option<Target<'a>> {
         if let Some(doc) = self.doc(node)
             && let Some((_, ty, _)) = annotations(doc).find(|(tag, _, _)| *tag == "type")
@@ -265,6 +337,11 @@ impl<'a> Visitor<'a> {
     pub(super) fn javascript(&mut self, node: Node) -> Result<()> {
         match node.kind() {
             "assignment_expression" => self.assignment(node)?,
+            "catch_clause" => {
+                if let Some(param) = node.child_by_field_name("parameter") {
+                    self.shadow_constants(param);
+                }
+            }
             "variable_declarator" => {
                 if let (Some(pattern), Some(value)) = (
                     node.child_by_field_name("name"),
@@ -303,6 +380,8 @@ impl<'a> Visitor<'a> {
                                 .js_param(node, name)
                                 .or_else(|| self.callback_parameter(node, p));
                             self.bindings.push((name, ty));
+                        } else {
+                            self.shadow_constants(param);
                         }
                     }
                 }

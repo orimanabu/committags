@@ -74,6 +74,7 @@ impl Extractor {
             parent: None,
             edges: vec![],
             bindings: vec![],
+            js_constants: HashMap::new(),
             owner: None,
             fields: HashMap::new(),
             sites: HashMap::new(),
@@ -160,6 +161,7 @@ struct Visitor<'a> {
     js: bool,
     bytes: &'a [u8],
     bindings: Vec<(&'a str, Option<Target<'a>>)>,
+    js_constants: HashMap<&'a str, Target<'a>>,
     owner: Option<Target<'a>>,
     parent: Option<Target<'a>>,
     edges: Vec<(String, Target<'a>, bool)>,
@@ -443,6 +445,11 @@ impl<'a> Visitor<'a> {
                 if let Some((_, target)) = self.bindings.iter().rev().find(|(s, _)| *s == name) {
                     return target.clone();
                 }
+                if let Some(target) = self.js_constants.get(name)
+                    && Self::in_class_method(node)
+                {
+                    return Some(target.clone());
+                }
                 let builtin = match name {
                     "Array" | "ReadonlyArray" => "%Array",
                     "Promise" | "PromiseLike" => "%Promise",
@@ -538,6 +545,12 @@ impl<'a> Visitor<'a> {
     // Bind names before visiting bodies so later class declarations are visible.
     fn hoist(&mut self, body: Node) {
         for mut item in body.named_children(&mut body.walk()) {
+            if body.kind() == "statement_block"
+                && matches!(item.kind(), "lexical_declaration" | "variable_declaration")
+            {
+                self.shadow_constants(item);
+                continue;
+            }
             if item.kind() == "import_statement" {
                 self.imports(item);
                 continue;
@@ -561,6 +574,9 @@ impl<'a> Visitor<'a> {
                 let name = self.text(name);
                 self.bindings.push((name, Some(Target::new("", name))));
             }
+        }
+        if self.js && body.kind() == "program" {
+            self.collect_js_constants(body);
         }
     }
 

@@ -5229,3 +5229,46 @@ r.load();
         },
     );
 }
+
+#[test]
+fn javascript_late_module_constants_only_fill_unbound_method_receivers() {
+    fixture(
+        &[
+            ("job.js", "export class Job { run() {} }\n"),
+            (
+                "use.js",
+                r#"import {Job as Task} from './job.js';
+class Other { run() {} }
+class Worker {
+    work() { job.run(); }
+    other(Task) { job.run(); }
+    local() { const job = new Other(); job.run(); }
+    param(job) { job.run(); }
+    shadow() { job.run(); const job = new Other(); }
+    nested() { { const job = null; job.run(); } }
+    missing() { mutable.run(); }
+    static work() { spare.run(); }
+    pattern({job}) { job.run(); }
+    caught() { try {} catch (job) { job.run(); } }
+    destructured(x) { const {job} = x; job.run(); }
+    [job.run()]() {}
+    static field = job.run();
+}
+job.run();
+function ordinary() { job.run(); }
+export const job = /*@__PURE__*/ new Task(), spare = new Task();
+let mutable = new Task();
+job.run();
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "job.js#Job.run",
+                "use.js:4\nuse.js:5\nuse.js:11\nuse.js:22\n",
+            );
+            c.check("ref", "use.js#Other.run", "use.js:6\n");
+        },
+    );
+}

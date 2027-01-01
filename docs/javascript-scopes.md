@@ -97,3 +97,9 @@ zstd 版では HEAD から第一親を2回遡り、各世代2語の def と ref 
 [three.js の v42 評価](javascript-three-v42.md) と同じコミット・候補行で再測定した。通常版と zstd 版で関数代入の修飾名 def が 0/80 → 80/80、通常メソッドは 162/162 を維持した。80個の修飾名のうち ref が返ったものは 0 → 24 個、各検索の参照行数の合計は 0 → 40 行で、両形式の出力は一致した。例として WebGLRenderer.clear は4行、LoadingManager.getHandler は5行。WebGLRenderer.render は1665行の定義を検出し、参照は0行のまま。型が特定できない renderer を名前だけで WebGLRenderer とみなすことはしない。
 
 回帰テストは `cargo test javascript_constructor_assignments` で実行できる。
+
+## JS5 メソッド本体から後方のモジュール定数を参照する場合（v44）
+
+import とクラス名の収集後に、ファイル直下の `const x = new ClassName()` を先読みする。export 付きと複数宣言も対象。通常の束縛が見つからないクラスメソッド本体でのみ補完するため、コンストラクタの名前がメソッドの引数に隠れても型の出所は変わらない。引数、分割代入、同じブロックの後方のローカル宣言による隠蔽も確認する。モジュール直下での初期化前の呼び出し、計算されたメソッド名、通常関数単独の本体、let、任意のファクトリ呼び出しは先読みの対象外。実行時にメソッドが初期化前に呼ばれるかどうかは判定しない。
+
+[three.js の評価](javascript-three-v42.md) と同じ標本で、宣言より前の参照は 0/6 → 6/6。通常版と zstd 版ともに宣言後の31件、this の11件、通常定義162件と JS4 の定義80件を維持した。v43 と v44 の通常版で12メソッドの ref 行集合を比較し、Vector3.copy が86行から89行、Vector3.normalize が41行から44行に増え、消えた行はなかった。回帰テストは `cargo test javascript_late_module_constants` で実行できる。
