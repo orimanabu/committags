@@ -3104,3 +3104,110 @@ func use(items lib.Items) {
         }
     }
 }
+
+#[test]
+fn go_package_variables_resolve_across_files_and_respect_shadowing() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/demo\n"),
+            (
+                "api/client.go",
+                r#"package api
+type Runner interface { New() *Client }
+type Client struct{}
+func (*Client) Close(){}
+"#,
+            ),
+            (
+                "app/globals.go",
+                r#"package app
+import svc "example.org/demo/api"
+var (
+    runner svc.Runner
+    Shared *svc.Client
+)
+"#,
+            ),
+            (
+                "app/use.go",
+                r#"package app
+func use() {
+    c := runner.New()
+    c.Close()
+    Shared.Close()
+    later.Close()
+    runner := unknown()
+    runner.New().Close()
+}
+var later *local
+type local struct{}
+func (*local) Close(){}
+"#,
+            ),
+            (
+                "app/external_test.go",
+                "package app_test\nfunc f(){ Shared.Close() }\n",
+            ),
+            (
+                "other/use.go",
+                "package app\nfunc f(){ runner.New().Close() }\n",
+            ),
+        ],
+        |c| {
+            c.check("ref", "api.Runner.New", "app/use.go:3\n");
+            c.check("ref", "api.Client.Close", "app/use.go:4\napp/use.go:5\n");
+            c.check("ref", "app.local.Close", "app/use.go:6\n");
+        },
+    );
+}
+
+#[test]
+fn go_channel_receives_ranges_and_select_cases_keep_value_scopes() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/demo\n"),
+            (
+                "api/events.go",
+                r#"package api
+type Event struct{}
+func (*Event) Run(){}
+type Stream <-chan *Event
+func Watch() Stream { panic(0) }
+"#,
+            ),
+            (
+                "main.go",
+                r#"package main
+import "example.org/demo/api"
+func use(ch <-chan *api.Event, send chan<- *api.Event) {
+    (<-ch).Run()
+    v, ok := <-ch
+    v.Run()
+    ok.Run()
+    select {
+    case resp, valid := <-api.Watch():
+        resp.Run()
+        valid.Run()
+    case other := <-ch:
+        other.Run()
+        resp.Run()
+    }
+    for e := range api.Watch() { e.Run() }
+    x := make(chan api.Event)
+    var y = <-x
+    y.Run()
+    (<-send).Run()
+    x[0].Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "api.Event.Run",
+                "main.go:4\nmain.go:6\nmain.go:10\nmain.go:13\nmain.go:16\nmain.go:19\n",
+            )
+        },
+    );
+}

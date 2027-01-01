@@ -150,6 +150,7 @@ pub(crate) fn named_type(
                 .unwrap_or_else(|| "?".into())
         };
         match name.as_str() {
+            "!chan" => return Some(format!("!chan<{}>", component("value"))),
             "!seq" => return Some(format!("!seq<{}>", component("element"))),
             "!map" => return Some(format!("!map<{},{}>", component("key"), component("value"))),
             _ => {}

@@ -29,15 +29,16 @@ pub fn key(local: &str, import: Option<&str>) -> String {
 }
 
 // These operations cannot collide with Go identifiers. Unlike indexing,
-// comma-ok requires a map, and the first range variable is never a value.
+// comma-ok requires a map, while channel ranges yield a single value.
 pub const INDEX: &str = "!index";
 pub const MAP_VALUE: &str = "!value";
-pub const MAP_KEY: &str = "!key";
+pub const RANGE_FIRST: &str = "!first";
+pub const RECEIVE: &str = "!recv";
 pub const CONTAINER: &str = "!container";
 
 pub fn project(ty: &str, op: &str) -> Option<String> {
     let index = match (base(ty), op) {
-        ("!map", MAP_KEY) | ("!seq", INDEX) => 0,
+        ("!chan", RECEIVE | RANGE_FIRST) | ("!map", RANGE_FIRST) | ("!seq", INDEX) => 0,
         ("!map", INDEX | MAP_VALUE) => 1,
         _ => return None,
     };
@@ -223,7 +224,7 @@ impl<'a> Visitor<'a, '_> {
         let name = self.text(spec.child_by_field_name("name")?);
         let ty = spec.child_by_field_name("type")?;
         let list = match ty.kind() {
-            "map_type" | "array_type" | "slice_type" => {
+            "channel_type" | "map_type" | "array_type" | "slice_type" => {
                 let template = result_type(spec, ty, "", |t| self.path(t))?.replace('^', "@");
                 self.returns
                     .insert(format!("{name}.{CONTAINER}"), Some(template));
@@ -320,6 +321,15 @@ impl<'a> Visitor<'a, '_> {
     }
     fn path(&self, n: Node) -> Option<String> {
         match n.kind() {
+            "channel_type" => {
+                let send_only = n
+                    .children(&mut n.walk())
+                    .filter(|c| !c.is_extra())
+                    .take(2)
+                    .map(|c| c.kind())
+                    .eq(["chan", "<-"]);
+                (!send_only).then(|| "!chan".into())
+            }
             "map_type" => Some("!map".into()),
             "array_type" | "slice_type" | "implicit_length_array_type" => Some("!seq".into()),
             "type_identifier" | "identifier" => Some(self.text(n).into()),
@@ -348,7 +358,7 @@ impl<'a> Visitor<'a, '_> {
         }
     }
     fn element(&self, owner: &str, op: &str) -> Option<String> {
-        if matches!(base(owner), "!map" | "!seq") {
+        if matches!(base(owner), "!map" | "!seq" | "!chan") {
             project(owner, op)
         } else {
             defer(owner, op, &[])
@@ -378,6 +388,15 @@ impl<'a> Visitor<'a, '_> {
                     && self.local("make").is_none() =>
             {
                 self.ty(n.child_by_field_name("arguments")?.named_child(0)?)
+            }
+            "unary_expression"
+                if depth < MAX_STEPS
+                    && index == 0
+                    && arity <= 2
+                    && self.text(n.child_by_field_name("operator")?) == "<-" =>
+            {
+                let owner = self.infer(n.child_by_field_name("operand")?, depth + 1)?;
+                self.element(&owner, RECEIVE)
             }
             "index_expression" if depth < MAX_STEPS => {
                 let op = match (arity, index) {
@@ -431,11 +450,22 @@ impl<'a> Visitor<'a, '_> {
                 let field = self.text(n.child_by_field_name("field")?);
                 self.returns.call(&owner, ".", &format!("%{field}"), &[])
             }
-            "identifier" => self.local(self.text(n))?.clone(),
+            "identifier" => {
+                let name = self.text(n);
+                match self.local(name) {
+                    Some(binding) => binding.clone(),
+                    None if self.imports.contains_key(name)
+                        || matches!(name, "_" | "nil" | "true" | "false") =>
+                    {
+                        None
+                    }
+                    None => defer("", &format!("!var:{name}"), &[]),
+                }
+            }
             _ => None,
         }
     }
-    fn target(&self, operand: Node, method: &str) -> Option<String> {
+    fn target(&mut self, operand: Node, method: &str, line: u32) -> Option<String> {
         let value = unwrapped(operand);
         let owner = match value.kind() {
             "identifier" => {
@@ -445,9 +475,13 @@ impl<'a> Visitor<'a, '_> {
                 } else if let Some(path) = self.imports.get(s) {
                     return Some(format!("{path}{GO}{method}"));
                 } else if s.starts_with(char::is_uppercase) {
+                    // Exported variables and type method expressions share syntax.
+                    if let Some(owner) = self.infer(value, 0) {
+                        self.sites.record(&member(&owner, ".", method), line);
+                    }
                     s.into()
                 } else {
-                    return None;
+                    self.infer(value, 0)?
                 }
             }
             "selector_expression" => self.ty(value).or_else(|| self.infer(value, 0))?,
@@ -472,13 +506,17 @@ impl<'a> Visitor<'a, '_> {
         } else {
             None
         };
-        let rhs: Vec<_> = values
-            .map(|v| {
-                v.named_children(&mut v.walk())
-                    .filter(|n| !n.is_extra())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rhs: Vec<_> = if n.kind() == "receive_statement" {
+            values.into_iter().collect()
+        } else {
+            values
+                .map(|v| {
+                    v.named_children(&mut v.walk())
+                        .filter(|n| !n.is_extra())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let bindings: Vec<_> = names
             .iter()
             .enumerate()
@@ -487,7 +525,7 @@ impl<'a> Visitor<'a, '_> {
                 let inferred = if range {
                     collection
                         .as_deref()
-                        .and_then(|t| self.element(t, if i == 0 { MAP_KEY } else { INDEX }))
+                        .and_then(|t| self.element(t, if i == 0 { RANGE_FIRST } else { INDEX }))
                 } else if field("type").is_some() {
                     ty.clone()
                 } else if rhs.len() == names.len() {
@@ -495,7 +533,7 @@ impl<'a> Visitor<'a, '_> {
                 } else if let [expr] = rhs.as_slice()
                     && matches!(
                         unwrapped(*expr).kind(),
-                        "call_expression" | "index_expression"
+                        "call_expression" | "index_expression" | "unary_expression"
                     )
                 {
                     self.infer_slot(*expr, 0, names.len(), i)
@@ -505,6 +543,22 @@ impl<'a> Visitor<'a, '_> {
                 (self.text(*name), inferred)
             })
             .collect();
+        // Store explicit package types as zero-argument recipes. The snapshot
+        // supplies the package identity, including external test packages.
+        if n.kind() == "var_spec" && ty.is_some() {
+            let mut parent = n.parent();
+            if parent.is_some_and(|p| p.kind() == "var_spec_list") {
+                parent = parent.and_then(|p| p.parent());
+            }
+            if parent
+                .and_then(|p| p.parent())
+                .is_some_and(|p| p.kind() == "source_file")
+            {
+                for (name, value) in &bindings {
+                    self.returns.insert(format!("!var:{name}"), value.clone());
+                }
+            }
+        }
         self.bindings.extend(bindings);
     }
     fn walk(&mut self, node: Node, depth: usize) -> Result<()> {
@@ -598,7 +652,7 @@ impl<'a> Visitor<'a, '_> {
                         let s = self.text(name);
 
                         let key = if let Some(value) = f.child_by_field_name("operand") {
-                            self.target(value, s)
+                            self.target(value, s, u32::try_from(name.start_position().row + 1)?)
                         } else if self.local(s).is_none() {
                             Some(s.into())
                         } else {
@@ -622,7 +676,9 @@ impl<'a> Visitor<'a, '_> {
             "parameter_declaration" | "var_spec" | "const_spec" | "short_var_declaration" => {
                 self.bind(node)
             }
-            "range_clause" if node.children(&mut node.walk()).any(|c| c.kind() == ":=") => {
+            "range_clause" | "receive_statement"
+                if node.children(&mut node.walk()).any(|c| c.kind() == ":=") =>
+            {
                 self.bind(node)
             }
             "block"

@@ -515,7 +515,10 @@ fn chained(
         let mut parts = site.source.split(';');
         let mut owner = qualify(&caller, parts.next().unwrap());
         for op in parts {
-            if matches!(op, go::INDEX | go::MAP_KEY | go::MAP_VALUE) {
+            if matches!(
+                op,
+                go::INDEX | go::RANGE_FIRST | go::RECEIVE | go::MAP_VALUE
+            ) {
                 if let Some((scope, name)) = base(&owner).split_once(GO) {
                     let key = format!("{name}.{}", go::CONTAINER);
                     let Some(Some(template)) = cache.lookup(search, paths, scope, &key)? else {
