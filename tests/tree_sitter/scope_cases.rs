@@ -4005,3 +4005,156 @@ class Use {
         }
     }
 }
+
+#[test]
+fn java_static_fields_enum_constants_and_imports_respect_shadowing() {
+    fixture(
+        &[
+            (
+                "Api.java",
+                r#"package api;
+class A { void run() {} }
+class B { void run() {} }
+class Registry {
+    static A instance;
+    B nonStatic;
+    static class Nested { static void run(){} }
+}
+interface Values { A DEFAULT = new A(); }
+enum Mode {
+    ON, OFF;
+    void run(){}
+    void check(){ ON.run(); }
+}
+"#,
+            ),
+            (
+                "Use.java",
+                r#"package api;
+import static api.Registry.instance;
+import static api.Mode.ON;
+class Use extends Registry {
+    void f(){
+        Registry.instance.run();
+        instance.run();
+        Registry.Nested.run();
+        Registry.nonStatic.run();
+        Mode.OFF.run();
+        ON.run();
+        Values.DEFAULT.run();
+        api.Registry.instance.run();
+    }
+    void shadow(B instance, B ON){
+        instance.run();
+        ON.run();
+    }
+    static class Inner {
+        B instance;
+        void f(){ instance.run(); }
+    }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "api.A.run",
+                "Use.java:6\nUse.java:7\nUse.java:12\nUse.java:13\n",
+            );
+            c.check(
+                "ref",
+                "api.B.run",
+                "Use.java:16\nUse.java:17\nUse.java:21\n",
+            );
+            c.check(
+                "ref",
+                "api.Mode.run",
+                "Api.java:13\nUse.java:10\nUse.java:11\n",
+            );
+            c.check("ref", "api.Registry.Nested.run", "Use.java:8\n");
+        },
+    );
+}
+
+#[test]
+fn java_mixed_field_chains_follow_generic_types_across_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+class Parent<T> { T item; }
+class Root {
+    static Root instance;
+    Box box;
+    Box get(){ return box; }
+    void f(Root obj){
+        obj.box.item.run();
+        this.box.item.run();
+        Root.instance.get().item.run();
+        var value = obj.get().item;
+        value.run();
+        Runnable action = obj.box.item::run;
+    }
+}
+"#,
+    )
+    .unwrap();
+    for kind in ["A", "B"] {
+        fs::write(
+            root.join("Box.java"),
+            format!("package p; class Box extends Parent<{kind}> {{}}\n"),
+        )
+        .unwrap();
+        commit(root);
+        for compressed in [false, true] {
+            let expected = "Use.java:10\nUse.java:11\nUse.java:12\nUse.java:14\nUse.java:15\n";
+            assert_eq!(
+                cli(root, compressed, &["ref", &format!("p.{kind}.run")]).0,
+                expected
+            );
+            if kind == "B" {
+                assert_eq!(cli(root, compressed, &["ref", "p.A.run"]).0, "");
+                assert_eq!(
+                    cli(root, compressed, &["ref", "p.A.run", "--rev", "HEAD~1"]).0,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn java_field_receivers_keep_external_imports_and_super_distinct() {
+    fixture(
+        &[
+            (
+                "Local.java",
+                r#"package metrics;
+class Meter { void mark(){} }
+class Parent { Meter REQUESTS; }
+class Cache extends Parent {
+    private static Meter TOTAL;
+    void update(External other){
+        super.REQUESTS.mark();
+        Cache.TOTAL.mark();
+        other.requests.mark();
+    }
+}
+"#,
+            ),
+            (
+                "External.java",
+                r#"package metrics;
+import external.Meter;
+class External { Meter requests; }
+"#,
+            ),
+        ],
+        |c| c.check("ref", "metrics.Meter.mark", "Local.java:7\nLocal.java:8\n"),
+    );
+}

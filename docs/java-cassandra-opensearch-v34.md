@@ -54,7 +54,7 @@ Cassandra は初回 6,679 blob、差分 51 blob、OpenSearch は初回 14,144 bl
 全体の上位はテスト呼び出しに偏る。本体で選び直すと一致率は約14ポイント低い。全体上位の未検出 3,175 行中 1,742 行は、レシーバーが javac の `MEMBER_SELECT` に該当する。
 
 - `AbstractType.decompose` は 246/1,219 行。未検出 973 行中 925 行はメンバー選択式。CassandraRoleManager.java:743 の `UTF8Type.instance.decompose(str)` では、UTF8Type.java:37 に同型の static フィールドがある。
-- 本体の `Meter.mark` は 1/169 行。AuthCache.java:476 の `metrics.requests.mark(i)` は、UnweightedCacheMetrics の親 AbstractCacheMetrics が宣言する Meter 型のフィールドを経由する。
+- 本体の `Meter.mark` は 1/169 行。AuthCache.java:476 の `metrics.requests.mark(i)` は、UnweightedCacheMetrics の親 AbstractCacheMetrics が宣言する Meter 型のフィールドを経由する。後の調査で、この宣言は外部の `com.codahale.metrics.Meter` を明示的に import していると確認した。同名の Cassandra 内の型への未検出例としては扱えない。[v35 の訂正と再評価](java-fields-v35.md)を参照。
 - 本体の `CassandraRelevantProperties.getBoolean` は 0/131 行。AuthCache.java:60 で enum 定数を static import し、265 行目で `DISABLE_AUTH_CACHES_REMOTE_CONFIGURATION.getBoolean()` を呼ぶ。`CassandraMetricsRegistry.register` も 15/169 行で、BootStrapper.java:75 に static import した `Metrics` 経由の例がある。
 - 本体の `TableMetadata.Builder.addRegularColumn` は 91/213 行。未検出 122 行はすべてメソッドの戻り値がレシーバー。AbstractSchemaMetadataTable.java:132 には長い呼び出し列があり、現状の探索上限（8段）の影響を切り分けたい。
 - 基準外には実際に異なるメンバーも含む。`ColumnFamilyStore.metadata` の検索は同名フィールドも返し、ColumnFamilyStore.java:1204 の `metadata.id` が混ざる。

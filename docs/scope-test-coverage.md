@@ -87,6 +87,7 @@ cargo test --locked --example rust_scopes
 | メソッドチェーン | `builders_and_bounded_chains`、`jdk_containers_and_returned_generics` | Builder、8 段と 9 段、var、Map.Entry、List、Optional、Iterator、入れ子の型引数、同名の独自クラスとワイルドカードの除外 |
 | ジェネリクス | `generic_returns_and_known_gaps_method_scope` | 複数引数、record、入れ子、raw 型とワイルドカード、メソッド型変数による隠蔽と推論の制約 |
 | 継承時の型引数 | `generic_inheritance_remaps_slots_and_stops_at_overrides`、`generic_self_typed_builder_and_recursive_parent` | 型引数の順序変更、インターフェース経由、super、オーバーライド、自己参照する型境界、循環の打ち切り |
+| Java v35 | `java_static_fields_enum_constants_and_imports_respect_shadowing`、`java_mixed_field_chains_follow_generic_types_across_snapshots`、`java_field_receivers_keep_external_imports_and_super_distinct` | static フィールド、enum、static import、同名変数、継承した型引数、履歴差分、外部型と同名の型 |
 | Java v34 | `java_nested_builders_resolve_bounds_and_prefer_concrete_arguments`、`java_lambda_targets_from_returns_fields_and_locals`、`java_lambda_and_bound_signatures_follow_snapshot_changes` | 同名の入れ子型、再帰境界、具体型の優先、複数引数・曖昧なラムダ、宣言だけの履歴変更 |
 | Java v33 | `java_enclosing_members_respect_shadowing_and_static_boundaries`、`java_inherited_fields_bind_generic_arguments_across_revisions`、`java_inherited_overloads_use_arity_literals_and_varargs` | 外側の宣言、継承フィールドの型引数と履歴、引数個数・リテラル・可変長引数 |
 | 既知の差 | `known_gaps_ambiguous_overloads` | 非リテラル引数で同名メソッドの戻り値が異なるときの推論抑制 |

@@ -88,9 +88,23 @@ impl Resolver<'_> {
              WHERE t.owner=(SELECT id FROM java_types WHERE name=?2) AND t.method=?3 {ACTIVE}"
         ))?;
         let mut results = HashSet::new();
-        let mut rows = stmt.query(params![self.search.id, erased(owner), name])?;
+        let field = name.strip_prefix("%:").map(|field| format!("%{field}"));
+        let mut rows = stmt.query(params![
+            self.search.id,
+            erased(owner),
+            field.as_deref().unwrap_or(name)
+        ])?;
         while let Some(row) = rows.next()? {
             let result = row.get_ref(0)?.as_str()?;
+            let result = if let Some(ty) = result.strip_prefix('+') {
+                ty
+            } else if field.is_some() {
+                // An instance field hides any static field of the same name.
+                results.insert(String::new());
+                continue;
+            } else {
+                result
+            };
             let ty = if let Some((params, ty)) =
                 result.strip_prefix('!').and_then(|s| s.split_once(':'))
             {
@@ -151,7 +165,13 @@ impl Resolver<'_> {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let results =
                         self.returns(&e.key().0, method, &mut HashSet::new(), 0, false)?;
-                    let result = if results.len() == 1 {
+                    // Type.Member can also name a nested type. Prefer a declared field.
+                    let result = if results.is_empty()
+                        && let Some(nested) = method.strip_prefix("%:")
+                        && nested.starts_with(char::is_uppercase)
+                    {
+                        Some(format!("{current}.{nested}"))
+                    } else if results.len() == 1 {
                         results
                             .into_iter()
                             .next()
