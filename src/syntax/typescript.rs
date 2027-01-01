@@ -189,7 +189,10 @@ impl<'a> Visitor<'a> {
         if member && target.commonjs && target.steps.is_empty() {
             self.record(n, Target::new(target.source, ""), true, def)?;
         }
-        let (name, source) = if !target.steps.is_empty() {
+        let (name, source) = if !target.steps.is_empty()
+            || target.source == crate::type_resolution::JSDOC_SOURCE
+            || target.name == "%Union"
+        {
             if !member {
                 return Ok(());
             }

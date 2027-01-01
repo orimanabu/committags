@@ -41,6 +41,40 @@ impl<'a> Visitor<'a> {
     }
 
     fn doc_type(&self, name: &'a str) -> Option<Target<'a>> {
+        let name = name.strip_prefix('?').unwrap_or(name);
+        let name = name
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(name);
+        if !name.contains('|') {
+            return self.doc_atom(name.trim());
+        }
+        let mut alternatives = Vec::new();
+        for (i, part) in name.split('|').enumerate() {
+            if i >= 8 {
+                return None;
+            }
+            let part = part.trim();
+            if matches!(
+                part,
+                "null" | "undefined" | "void" | "boolean" | "number" | "string"
+            ) {
+                continue;
+            }
+            let ty = self.doc_atom(part)?.ty();
+            if !alternatives.contains(&ty) {
+                alternatives.push(ty);
+            }
+        }
+        if alternatives.is_empty() {
+            return None;
+        }
+        let mut target = Target::new("", "%Union");
+        target.args = format!("<{}>", alternatives.join(","));
+        Some(target)
+    }
+
+    fn doc_atom(&self, name: &'a str) -> Option<Target<'a>> {
         if name == "this" {
             return self.owner.clone();
         }
@@ -62,17 +96,17 @@ impl<'a> Visitor<'a> {
                 return None;
             }
             let mut target = Target::new("", kind);
-            target.args = format!("<{}>", self.doc_type(inner)?.ty());
+            target.args = format!("<{}>", self.doc_atom(inner)?.ty());
             return Some(target);
         }
         if !identifier(name) {
             return None;
         }
-        self.binding(name).or_else(|| {
-            // A documented constructor can be declared later in the file.
-            name.starts_with(char::is_uppercase)
-                .then(|| Target::new("", name))
-        })
+        if let Some((_, binding)) = self.bindings.iter().rev().find(|(s, _)| *s == name) {
+            return binding.clone();
+        }
+        name.starts_with(char::is_uppercase)
+            .then(|| Target::new(crate::type_resolution::JSDOC_SOURCE, name))
     }
 
     // Resolve constructors in module scope after imports and classes are
@@ -175,7 +209,7 @@ impl<'a> Visitor<'a> {
 
     fn documented_type(&self, node: Node) -> Option<Target<'a>> {
         let (_, ty, _) = annotations(self.doc(node)?).find(|(tag, _, _)| *tag == "type")?;
-        self.doc_type(ty.strip_prefix('?').unwrap_or(ty))
+        self.doc_type(ty)
     }
 
     fn documented_field(&mut self, node: Node, name: Node) {

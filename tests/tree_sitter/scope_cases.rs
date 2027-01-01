@@ -5368,8 +5368,8 @@ class Local {
             ),
         ],
         |c| {
-            c.check("ref", "api.js#Job.run", "use.js:5\nuse.js:20\n");
-            c.check("ref", "use.js#Other.run", "use.js:6\n");
+            c.check("ref", "api.js#Job.run", "use.js:5\nuse.js:9\nuse.js:20\n");
+            c.check("ref", "use.js#Other.run", "use.js:6\nuse.js:9\n");
         },
     );
 }
@@ -5436,4 +5436,78 @@ fn javascript_constructor_field_follows_separate_default_export() {
             c.check("def", "timer.js#default.update", "timer.js:1\n");
         },
     );
+}
+
+#[test]
+fn javascript_jsdoc_union_members_respect_imports_and_source_roots() {
+    fixture(
+        &[
+            ("src/a.js", "export class A { run() {} }\n"),
+            ("src/b.js", "export class B { run() {} }\n"),
+            ("build/a.js", "export class A { run() {} }\n"),
+            (
+                "src/use.js",
+                r#"import { B as Picked } from './b.js';
+/** @param {(A | Picked | null)} obj */
+function work(obj) { obj.run(); }
+/** @param {A[]} jobs */
+function each(jobs) { jobs.forEach(j => j.run()); }
+/** @returns {Picked|A} */
+function make() { return null; }
+make().run();
+/** @param {A|A|undefined} a */
+function repeated(a) { a.run(); }
+/** @param {A|B|C|D|E|F|G|H|I} x */
+function tooMany(x) { x.run(); }
+/** @param {?A} a */
+function shadow(a) { function inner(a) { a.run(); } }
+"#,
+            ),
+            (
+                "src/explicit.js",
+                "import {A} from '../build/a.js';\n/** @param {A} a */\nfunction call(a) { a.run(); }\n",
+            ),
+            (
+                "outside.js",
+                "/** @param {A} a */\nfunction call(a) { a.run(); }\n",
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "src/a.js#A.run",
+                "src/use.js:3\nsrc/use.js:5\nsrc/use.js:8\nsrc/use.js:10\n",
+            );
+            c.check("ref", "src/b.js#B.run", "src/use.js:3\nsrc/use.js:8\n");
+            c.check("ref", "build/a.js#A.run", "src/explicit.js:3\n");
+        },
+    );
+}
+
+#[test]
+fn javascript_jsdoc_ambiguity_follows_snapshot_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("a.js"), "export class Job { run() {} }\n").unwrap();
+    fs::write(
+        root.join("use.js"),
+        "/** @param {Job} j */\nfunction work(j) { j.run(); }\n",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &["ref", "a.js#Job.run"]).0, "use.js:2\n");
+    }
+    fs::write(root.join("b.js"), "export class Job { run() {} }\n").unwrap();
+    commit(root);
+    for z in [false, true] {
+        let query = |rev: &str| cli(root, z, &["ref", "a.js#Job.run", "--rev", rev]).0;
+        assert_eq!(query("HEAD"), "");
+        assert_eq!(cli(root, z, &["ref", "b.js#Job.run"]).0, "");
+        assert_eq!(query("HEAD~1"), "use.js:2\n");
+        cli(root, z, &["cache", "gc", "--keep", "1"]);
+        assert_eq!(query("HEAD"), "");
+        assert_eq!(query("HEAD~1"), "use.js:2\n");
+    }
 }

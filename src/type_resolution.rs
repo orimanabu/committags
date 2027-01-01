@@ -16,6 +16,8 @@ pub(crate) fn cached_match<K: Eq + std::hash::Hash>(
 // Reserved ts_scopes keys keep deferred operations separate from ordinary
 // TypeScript and Python sites. Source paths remain relative to their own blob.
 pub(crate) const INTERNAL: char = '\x1b';
+// A JSDoc name with no lexical binding is resolved in the selected tree.
+pub(crate) const JSDOC_SOURCE: &str = "\x1bJ";
 pub(crate) const MAX_STEPS: usize = 8;
 
 pub(crate) fn chain_site(member: &str, root: &str, steps: &[impl AsRef<str>]) -> (String, String) {

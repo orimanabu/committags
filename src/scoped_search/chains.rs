@@ -76,6 +76,39 @@ impl Chains {
         Ok(())
     }
 
+    // Never bind an ambiguous documentation-only name by iteration order.
+    // Prefer a unique definition under the caller's own src/ tree so a
+    // generated copy elsewhere does not mask the source declaration.
+    fn jsdoc_file(
+        &mut self,
+        r: &mut Resolver,
+        caller: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        self.load(r, name)?;
+        let files = &self.sites[name];
+        if files.contains_key(caller) {
+            return Ok(Some(caller.to_owned()));
+        }
+        let root = caller
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|s| s == "src"));
+        let mut all = files.keys().filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("js" | "jsx" | "cjs" | "mjs")
+            )
+        });
+        if let Some(root) = root {
+            let mut local = all.clone().filter(|p| p.starts_with(root));
+            if let Some(first) = local.next() {
+                return Ok(local.next().is_none().then(|| first.clone()));
+            }
+        }
+        let first = all.next();
+        Ok(first.filter(|_| all.next().is_none()).cloned())
+    }
+
     fn call(&mut self, r: &mut Resolver, receiver: &str, op: &str) -> Result<Vec<String>> {
         let member = base(op);
         let mut todo = vec![receiver.to_owned()];
@@ -93,10 +126,14 @@ impl Chains {
             };
             let (name, source) = parts(&origin.name);
             let mut files = vec![];
-            r.imports.resolves(&origin.file, source, |path| {
-                files.push(path.to_owned());
-                false
-            })?;
+            if source == crate::type_resolution::JSDOC_SOURCE {
+                files.extend(self.jsdoc_file(r, &origin.file, name)?);
+            } else {
+                r.imports.resolves(&origin.file, source, |path| {
+                    files.push(path.to_owned());
+                    false
+                })?;
+            }
             if files.is_empty() {
                 continue;
             }
@@ -212,6 +249,16 @@ impl Chains {
     }
 }
 
+// Most calls have a single target. Expand only explicit JSDoc unions,
+// including ones returned by an intermediate method.
+fn expand_union(ty: String, out: &mut impl Extend<String>) {
+    if ty.starts_with("%Union<") {
+        out.extend(arguments(&ty).into_iter().map(str::to_owned));
+    } else {
+        out.extend(std::iter::once(ty));
+    }
+}
+
 pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut Hits) -> Result<()> {
     let Some(member) = r.suffix.strip_prefix('.') else {
         return Ok(());
@@ -233,7 +280,8 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
         let file = Path::new(&caller);
         let source = r.reader.source(r.db, row.get_ref(1)?)?;
         let mut recipe = source.split(';');
-        let mut types = vec![chains.names.bind(file, recipe.next().unwrap())];
+        let mut types = Vec::new();
+        expand_union(chains.names.bind(file, recipe.next().unwrap()), &mut types);
         for op in recipe.take(crate::type_resolution::MAX_STEPS) {
             let op = if let Some((name, args)) = op.split_once('<') {
                 format!("{name}<{}", chains.names.bind(file, args))
@@ -242,7 +290,9 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
             };
             let mut next = HashSet::new();
             for ty in types {
-                next.extend(chains.step(r, &ty, &op)?);
+                for result in chains.step(r, &ty, &op)? {
+                    expand_union(result, &mut next);
+                }
             }
             if next.len() > 64 {
                 next.clear();
@@ -253,11 +303,19 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
             }
         }
         for ty in types {
-            let Some((id, origin)) = chains.names.get(&ty) else {
+            let Some((id, _)) = chains.names.get(&ty) else {
                 continue;
             };
             if crate::type_resolution::cached_match(&mut matches, id, || {
+                let origin = &chains.names.items[id];
                 let (name, source) = parts(&origin.name);
+                if source == crate::type_resolution::JSDOC_SOURCE {
+                    let name = name.to_owned();
+                    let caller = origin.file.clone();
+                    return Ok(chains
+                        .jsdoc_file(r, &caller, &name)?
+                        .is_some_and(|file| targets.contains(&Item { file, name })));
+                }
                 r.imports.resolves(&origin.file, source, |path| {
                     targets.contains(&Item {
                         file: path.to_owned(),

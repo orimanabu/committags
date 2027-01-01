@@ -163,3 +163,33 @@ JS8 の同一データで JS7 前後の通常版と JS7 後の zstd 版を比較
 | Vector3.add | 37.68 | 40.80 |
 
 従来の12検索では Material.dispose が4行増え、ほかの11検索は変化なし。軽い検索では速度差の方向が一定しない。回帰テストは `cargo test javascript_constructor` と `cargo test javascript_wildcard` で実行できる。
+
+## JS9・JS10 JSDoc の未解決型と Union 型（v47）
+
+JS9 では明示 import とローカルの束縛を優先し、束縛のない大文字始まりの単純な型名だけを検索時に解決する。呼び出し側の blob に定義パスを固定しない。JSDoc を記述したファイルを基準に、指定リビジョンの修飾名索引で次の順に候補を選ぶ。
+
+1. 同じファイル内の定義。
+2. 最も近い src/ ディレクトリの下にある同名の JS 定義が1ファイルならそれを採用する。複数なら未解決とする。
+3. その範囲に候補がなければ、リポジトリ全体の JS 定義が1ファイルの場合に限り採用する。
+
+この規則は three.js の src/ と build/ の重複を区別するための近似。パッケージ境界や実行時の可視性を保証せず、同一ファイル内の同名宣言は区別しない。明示した import は build/ が宛先でも優先する。
+
+JS10 は `@param {(Renderer|WebGLRenderer)} renderer` のような最上位の Union 型を、括弧の有無を問わず最大8要素まで扱う。@type と @returns も同じ規則を使う。null、undefined、void、boolean、number、string は候補から除外する。入れ子の Union や複雑な型式は対象外。呼び出し列の途中で Union 型が返る場合も候補に展開する。同じメソッドが両方にあれば両方の ref に現れる。実行時の型の絞り込みは行わない。
+
+### three.js での評価
+
+a4b7d83da1 のツリー全体を release 版で解析した。JS8 の77検索に Renderer.render と WebGLRenderer.clear のファイル指定検索を追加。v46 から v47 で検索ごとの行集合に合計29行の追加があり、削除は0行。通常版と zstd 版で79検索すべての行集合が一致した。追加行の合計には複数の型に対応する同じ行を含む。
+
+| 対象（src/ の宣言を指定） | v46 | v47 |
+|---|---:|---:|
+| WebGLRenderer.render | 0 | 6 |
+| Renderer.render | 1 | 9 |
+| WebGLRenderer.clear | 4 | 5 |
+| Object3D.traverse | 2 | 3 |
+| Vector3.add | 31 | 32 |
+
+CubeCamera.js の222、226、230、234、238、247行は両方の render の候補。QuadMesh.js の103、118行は Renderer.render のみ。WebGLRenderer.js:1478 の scene.traverse() と WebGLCubeRenderTarget.js:172 の renderer.clear() も検出した。
+
+初回 cache stats は通常 5,046,272 → 5,091,328 bytes、zstd 3,809,280 → 3,858,432 bytes。従来の12検索と追加2検索で、構築済み通常版の CLI を交互に各9回実行した。各中央値の合計は 383.06 → 382.46 ms で、この標本では差が小さい。
+
+`cargo test javascript_jsdoc` で import 優先、同名定義の追加と旧リビジョンへの再訪、GC、配列・戻り値・Union の候補、上限を通常・zstd の双方で確認できる。
