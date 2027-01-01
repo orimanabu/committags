@@ -12,7 +12,7 @@ fn text<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
     Ok(std::str::from_utf8(field(data)?)?)
 }
 
-fn expand<'a>(
+pub(super) fn expand<'a>(
     search: &Search,
     blob: i64,
     cache: &'a mut Option<Vec<u8>>,
@@ -134,7 +134,23 @@ impl Resolver {
     }
 }
 
-pub(super) fn calls(search: &Search, owner: &str, member: &str) -> Result<Option<Hits>> {
+pub(super) fn append_rows(search: &Search, blob: i64, rows: &str, hits: &mut Hits) -> Result<()> {
+    let found = rows
+        .split(',')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()?;
+    for path in paths(search, blob)? {
+        hits.push((path, found.clone()));
+    }
+    Ok(())
+}
+
+pub(super) fn calls(
+    search: &Search,
+    owner: &str,
+    member: &str,
+    fields: &mut Vec<(i64, String, String)>,
+) -> Result<Option<Hits>> {
     let mut declared = BTreeSet::new();
     let mut definitions = BTreeSet::new();
     records(search, &format!("C#{member}"), |blob, mut data| {
@@ -164,6 +180,12 @@ pub(super) fn calls(search: &Search, owner: &str, member: &str) -> Result<Option
             let scope = expand(search, blob, &mut cache, text(&mut data)?)?;
             let receiver = text(&mut data)?;
             let rows = text(&mut data)?;
+            // Delay field matching until reverse aliases are known. This uses
+            // the same member lookup for every possible field receiver.
+            if receiver.starts_with('.') {
+                fields.push((blob, format!("{scope}{receiver}"), rows.to_owned()));
+                continue;
+            }
             let target = if receiver.is_empty() {
                 let mut current = scope;
                 loop {
@@ -242,6 +264,12 @@ impl Targets {
             let files = paths(search, id)?;
             while !data.is_empty() {
                 let ty = text(&mut data)?;
+                let ty = if let Some(name) = ty.strip_prefix('#') {
+                    targets.macro_alias = true;
+                    name
+                } else {
+                    ty
+                };
                 targets.all.insert(ty.to_owned());
                 for path in &files {
                     targets
@@ -251,10 +279,6 @@ impl Targets {
                         .insert(ty.to_owned());
                 }
             }
-            Ok(())
-        })?;
-        records(search, &format!("Cm{alias}"), |_, _| {
-            targets.macro_alias = true;
             Ok(())
         })?;
         Ok(targets)
@@ -290,9 +314,15 @@ impl Targets {
             let mut targets = BTreeSet::new();
             let mut quoted = false;
             if let Some(mut data) = row.get_ref(2)?.as_blob_or_null()? {
+                let mut path_bytes = Vec::new();
                 while !data.is_empty() {
                     quoted = true;
-                    let spec = text(&mut data)?;
+                    let prefix = usize::from(data[0]);
+                    anyhow::ensure!(prefix <= path_bytes.len(), "invalid include path prefix");
+                    path_bytes.truncate(prefix);
+                    data = &data[1..];
+                    path_bytes.extend_from_slice(field(&mut data)?);
+                    let spec = std::str::from_utf8(&path_bytes)?;
                     if let Some(file) = relative(&path, spec)
                         && let Some(types) = self.files.get(&file)
                     {

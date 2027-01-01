@@ -277,7 +277,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             "identifier" => match visible(&self.locals, self.text(obj)) {
                 Some(ty) => ty.as_deref(),
                 None if !owner.is_empty() => {
-                    field = crate::cpp_search::field_key(&format!("{owner}.{}", self.text(obj)));
+                    field = format!(".{}", self.text(obj));
                     Some(field.as_str())
                 }
                 _ => None,
@@ -291,7 +291,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 let Some(member) = obj.child_by_field_name("field") else {
                     return Ok(());
                 };
-                field = crate::cpp_search::field_key(&format!("{owner}.{}", self.text(member)));
+                field = format!(".{}", self.text(member));
                 Some(field.as_str())
             }
             _ => None,
@@ -314,11 +314,9 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             };
             let line = leaf.start_position().row + 1;
             let scope = if owner.is_empty() { scope } else { owner };
-            if !ty.starts_with(crate::type_resolution::INTERNAL) {
-                self.index.candidate(&name, scope, ty, line);
-                if ty.ends_with("()") {
-                    return Ok(());
-                }
+            self.index.candidate(&name, scope, ty, line);
+            if ty.starts_with('.') || ty.ends_with("()") {
+                return Ok(());
             }
             self.record(&qualify(ty.trim_start_matches("::"), &name), false, line)?;
         }

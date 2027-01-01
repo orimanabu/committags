@@ -6589,3 +6589,84 @@ void f(api::Factory& factory) {
         |c| c.check("ref", "api::Job::run", "use.cc:3\nuse.cc:4\nuse.cc:5\n"),
     );
 }
+
+#[test]
+fn cpp_grouped_fields_distinguish_owners_and_repeated_calls() {
+    fixture(
+        &[
+            (
+                "types.hpp",
+                r#"namespace example {
+struct A { void run() {} };
+struct B { void run() {} };
+struct FirstHolder { example::A item; example::B other; void f(); };
+struct SecondHolder { example::B item; void f(); };
+}"#,
+            ),
+            (
+                "use.cc",
+                r#"#include "types.hpp"
+namespace example {
+void FirstHolder::f() {
+  item.run();
+  other.run();
+  this->item.run();
+  A local;
+  local.run();
+}
+void SecondHolder::f() { item.run(); }
+}"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "example::A::run", "use.cc:4\nuse.cc:6\nuse.cc:8\n");
+            c.check("ref", "example::B::run", "use.cc:5\nuse.cc:10\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_include_prefixes_can_split_utf8_and_exceed_one_byte() {
+    let dir = "long/".repeat(55);
+    let first = format!("{dir}あ.hpp");
+    let second = format!("{dir}い.hpp");
+    let source = format!(
+        "#include \"{second}\"\n#include \"{first}\"\n#include \"{first}\"\n#include \"a/あ.hpp\"\n#include \"a/い.hpp\"\nvoid f(Handle h, Other x) {{ h->run(); x->run(); }}"
+    );
+    fixture(
+        &[
+            (&first, "using Handle = A*;"),
+            (&second, "using Other = B*;"),
+            (
+                "types.hpp",
+                "struct A { void run() {} }; struct B { void run() {} };",
+            ),
+            ("use.cc", &source),
+        ],
+        |c| {
+            c.check("ref", "A::run", "use.cc:6\n");
+            c.check("ref", "B::run", "use.cc:6\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_known_gap_relative_field_type_in_qualified_search() {
+    fixture(
+        &[
+            (
+                "types.hpp",
+                "namespace example { struct A { void run() {} }; struct Holder { A item; void f(); }; }",
+            ),
+            (
+                "use.cc",
+                "namespace example { void Holder::f(){ item.run(); } }",
+            ),
+        ],
+        |c| {
+            c.check("ref", "A::run", "use.cc:1\n");
+            // Reverse field edges still use the type spelling from the declaration.
+            c.check("ref", "example::A::run", "");
+        },
+    );
+}

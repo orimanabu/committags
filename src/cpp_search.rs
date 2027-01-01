@@ -19,6 +19,7 @@ type Entries = BTreeMap<(String, bool), Vec<u32>>;
 #[derive(Default)]
 pub(crate) struct Index {
     compressed: bool,
+    includes: BTreeSet<String>,
     offsets: BTreeMap<String, usize>,
     candidates: BTreeMap<(String, String, String), String>,
     postings: BTreeMap<String, Entries>,
@@ -86,12 +87,11 @@ impl Index {
     }
 
     pub fn include(&mut self, path: &str) {
-        self.metadata("Ci".into(), &[path]);
+        self.includes.insert(path.into());
     }
 
     pub fn macro_alias(&mut self, name: &str, ty: &str) {
-        self.edge(name, ty);
-        self.metadata(format!("Cm{name}"), &[ty]);
+        self.type_edge(name, ty, true);
     }
 
     pub fn record(&mut self, name: &str, def: bool, line: usize) -> Result<()> {
@@ -109,16 +109,28 @@ impl Index {
     // Reverse edges allow Client::send to include Ptr::send and Server.field::send
     // without re-parsing callers after a header edit.
     pub fn edge(&mut self, receiver: &str, ty: &str) {
+        self.type_edge(receiver, ty, false);
+    }
+
+    fn type_edge(&mut self, receiver: &str, ty: &str, macro_alias: bool) {
         if ty.is_empty() || receiver == ty || ty.contains('\0') || receiver.contains('\0') {
             return;
         }
         // Verify global aliases in the active snapshot before following them.
         if !receiver.contains('.') {
             let names = self.groups.entry(format!("C={receiver}")).or_default();
+            if macro_alias {
+                names.push(b'#');
+            }
             names.extend(ty.as_bytes());
             names.push(0);
         }
         let (ns, short) = split(ty);
+        let receiver = if let Some((owner, member)) = receiver.split_once('.') {
+            format!("{}.{}", self.scope(owner), member)
+        } else {
+            receiver.to_owned()
+        };
         let buf = self.groups.entry(format!("C+{short}")).or_default();
         buf.extend(ns.as_bytes());
         buf.push(0);
@@ -142,6 +154,24 @@ impl Index {
     }
 
     pub fn store(mut self, id: i64, links: &mut Vec<Link>) {
+        // Include order is irrelevant for the direct alias visibility check.
+        // Adjacent sorted paths frequently share long directory prefixes.
+        if !self.includes.is_empty() {
+            let buf = self.groups.entry("Ci".into()).or_default();
+            let mut last = String::new();
+            for path in std::mem::take(&mut self.includes) {
+                let prefix = last
+                    .bytes()
+                    .zip(path.bytes())
+                    .take(255)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                buf.push(prefix as u8);
+                buf.extend(&path.as_bytes()[prefix..]);
+                buf.push(0);
+                last = path;
+            }
+        }
         for ((member, scope, receiver), rows) in std::mem::take(&mut self.candidates) {
             self.metadata(format!("C?{member}"), &[&scope, &receiver, &rows]);
         }
@@ -198,12 +228,6 @@ fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 
 const INTERNAL: char = crate::type_resolution::INTERNAL;
-
-// Keep synthetic field receivers together in the compressed directory. The
-// declaring class is known, so these internal keys need no suffix aliases.
-pub(crate) fn field_key(owner: &str) -> String {
-    format!("{INTERNAL}F{}", owner.replace("::", "/"))
-}
 
 // Only C++ type edges contain NUL-delimited UTF-8 fields. Replace the
 // delimiters with an impossible UTF-8 byte inside the posting block.
@@ -336,7 +360,8 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
     let Some((owner, member)) = name.rsplit_once("::") else {
         return Ok(vec![]);
     };
-    let Some(mut hits) = resolve::calls(search, owner, member)? else {
+    let mut field_calls = Vec::new();
+    let Some(mut hits) = resolve::calls(search, owner, member, &mut field_calls)? else {
         return Ok(vec![]);
     };
     let mut seen = BTreeSet::from([owner.to_owned()]);
@@ -346,12 +371,21 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
     while let Some(ty) = pending.pop() {
         let (ns, short) = split(&ty);
         let mut candidates = BTreeSet::new();
-        records(search, &format!("C+{short}"), |_, mut data| {
+        records(search, &format!("C+{short}"), |blob, mut data| {
+            let mut cache = None;
             while !data.is_empty() {
                 let target = field(&mut data)?;
                 let receiver = std::str::from_utf8(field(&mut data)?)?;
                 if ns.is_empty() || ns.as_bytes() == target {
-                    candidates.insert(receiver.to_owned());
+                    if let Some((scope, member)) = receiver.split_once('.') {
+                        if field_calls.is_empty() {
+                            continue;
+                        }
+                        let scope = resolve::expand(search, blob, &mut cache, scope)?;
+                        candidates.insert(format!("{scope}.{member}"));
+                    } else {
+                        candidates.insert(receiver.to_owned());
+                    }
                 }
             }
             Ok(())
@@ -372,41 +406,14 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
                 }
                 targets.append(search, &receiver, member, &ty, &mut hits)?;
             } else {
-                fields.insert(field_key(&receiver));
+                fields.insert(receiver);
             }
         }
     }
-    if fields.is_empty() {
-        return Ok(hits);
-    }
-    search.db.execute("DELETE FROM matches", [])?;
-    if search.compressed {
-        let mut keys = Vec::new();
-        for alias in fields {
-            keys.push(format!("{alias}::{member}"));
+    for (blob, receiver, rows) in field_calls {
+        if fields.contains(&receiver) {
+            resolve::append_rows(search, blob, &rows, &mut hits)?;
         }
-        keys.sort_unstable();
-        let mut insert = search
-            .db
-            .prepare_cached("INSERT INTO matches VALUES(?,?,0)")?;
-        crate::blocks::lookup_many(search.db, &keys, |_, blob, definition, rows| {
-            if !definition {
-                insert.execute(params![blob, rows])?;
-            }
-            Ok(())
-        })?;
-    } else {
-        for alias in fields {
-            postings(search, Some(&alias), member, false, true)?;
-        }
-    }
-    let mut stmt = search.db.prepare_cached(&format!(
-        "{LAYERS} SELECT f.path,t.line FROM layers CROSS JOIN matches t
-         CROSS JOIN files f WHERE 1 {ACTIVE}"
-    ))?;
-    let mut rows = stmt.query([search.id])?;
-    while let Some(row) = rows.next()? {
-        hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
     }
     Ok(hits)
 }
