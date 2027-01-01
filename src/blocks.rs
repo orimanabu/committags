@@ -258,11 +258,32 @@ fn decompress(decoder: &mut Decompressor<'_>, data: &[u8], raw: &mut Vec<u8>) ->
     Ok(())
 }
 
-// Probe a sorted set of exact keys in one pass over the block directory.
-// A block can span many owners, especially in a large inheritance hierarchy.
+// Imported references and deferred metadata never need definition records.
+// Check just the reference filter for these keys, even in mixed blocks.
+pub(crate) fn lookup_refs(
+    db: &Connection,
+    symbols: &[String],
+    mut found: impl FnMut(&str, i64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    probe(db, symbols, false, |name, blob, _, data| {
+        found(name, blob, data)
+    })
+}
+
 pub(crate) fn lookup_many(
     db: &Connection,
     symbols: &[String],
+    found: impl FnMut(&str, i64, bool, &[u8]) -> Result<()>,
+) -> Result<()> {
+    probe(db, symbols, true, found)
+}
+
+// Probe a sorted set of exact keys in one pass over the block directory.
+// A block can span many owners, especially in a large inheritance hierarchy.
+fn probe(
+    db: &Connection,
+    symbols: &[String],
+    include_defs: bool,
     mut found: impl FnMut(&str, i64, bool, &[u8]) -> Result<()>,
 ) -> Result<()> {
     debug_assert!(symbols.is_sorted());
@@ -299,7 +320,7 @@ pub(crate) fn lookup_many(
         let may_contain = |h| positions(h, bits.len()).all(|(i, m)| bits[i] & m != 0);
         if !keys[start..end]
             .iter()
-            .any(|k| may_contain(k.1) || may_contain(k.2))
+            .any(|k| may_contain(k.1) || (include_defs && may_contain(k.2)))
         {
             continue;
         }
@@ -319,7 +340,7 @@ pub(crate) fn lookup_many(
                 while pos < end && keys[pos].0.as_bytes() < name {
                     pos += 1;
                 }
-                if pos < end && keys[pos].0.as_bytes() == name {
+                if (include_defs || !def) && pos < end && keys[pos].0.as_bytes() == name {
                     found(keys[pos].0, id, def, gaps)?;
                 }
                 Ok(())
@@ -469,6 +490,17 @@ mod tests {
             },
         )?;
         assert_eq!(batch_hits.len(), 256);
+        let mut refs = HashSet::new();
+        lookup_refs(
+            &db,
+            &["sam".into(), "same".into(), "same2".into()],
+            |name, id, _| {
+                assert_eq!(name, "same");
+                assert!(refs.insert(id));
+                Ok(())
+            },
+        )?;
+        assert_eq!(refs.len(), 128);
         for defs_only in [true, false] {
             db.execute("DELETE FROM matches", [])?;
             lookup(&db, "same", defs_only, 4)?;

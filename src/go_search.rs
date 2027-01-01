@@ -1,8 +1,8 @@
 //! Join file-local Go tags with package membership at the selected revision.
-use crate::{Hits, Search, lines, syntax::go};
 use crate::{
-    deferred,
-    syntax::go::GO,
+    Hits, Search, deferred, lines,
+    snapshot::{ACTIVE, LAYERS},
+    syntax::go::{self, GO},
     type_resolution::{MAX_STEPS, arguments, base, substitute},
 };
 
@@ -16,15 +16,10 @@ struct Packages {
 
 impl Packages {
     fn load(search: &Search) -> Result<Self> {
-        let mut stmt = search.db.prepare(
-            "WITH layers(id) AS (
-            SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
-        )
-        SELECT f.path,g.name FROM layers CROSS JOIN go_names g CROSS JOIN files f
-        WHERE g.module=1 AND f.snapshot=layers.id AND f.blob=g.blob
-        AND (layers.id=?1 OR NOT EXISTS
-            (SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))",
-        )?;
+        let mut stmt = search.db.prepare(&format!(
+            "{LAYERS} SELECT f.path,t.name FROM layers CROSS JOIN go_names t CROSS JOIN files f
+             WHERE t.module=1 {ACTIVE}"
+        ))?;
         let modules = stmt
             .query_map([search.id], |r| {
                 let path: String = r.get(0)?;
@@ -150,17 +145,46 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
             }
         }
         drop(rows);
-        // Imported calls carry the literal import path, independent of its alias.
-        search.db.execute("DELETE FROM matches", [])?;
-        for path in imports {
-            search.extra(&go::key(local, Some(&path)), false)?;
-        }
-        let mut rows = stmt.query(params![search.id, "", false, true])?;
-        while let Some(row) = rows.next()? {
-            hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
-        }
+        imported_calls(
+            search,
+            imports
+                .into_iter()
+                .map(|path| go::key(local, Some(&path)))
+                .collect(),
+            &mut hits,
+        )?;
     }
     Ok(hits)
+}
+
+// Import keys already identify the target package. Combine them only after
+// the caller has resolved package paths, embedding and shadowing.
+fn imported_calls(search: &Search, mut keys: Vec<String>, hits: &mut Hits) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    search.db.execute("DELETE FROM matches", [])?;
+    if search.compressed && keys.len() > 1 {
+        keys.sort_unstable();
+        keys.dedup();
+        let mut save = search
+            .db
+            .prepare_cached("INSERT INTO matches VALUES(?,?,0)")?;
+        crate::blocks::lookup_refs(search.db, &keys, |_, blob, line| {
+            save.execute(params![blob, line])?;
+            Ok(())
+        })?;
+    } else {
+        for key in keys {
+            search.extra(&key, false)?;
+        }
+    }
+    let mut stmt = search.db.prepare_cached(include_str!("search.sql"))?;
+    let mut rows = stmt.query(params![search.id, "", false, true])?;
+    while let Some(row) = rows.next()? {
+        hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
+    }
+    Ok(())
 }
 
 impl Packages {
@@ -435,6 +459,7 @@ fn methods(
     let mut package = search
         .db
         .prepare("SELECT name FROM go_names WHERE blob=?")?;
+    let mut imports = Vec::new();
     for (local, scopes) in keys {
         let key = go::key(&local, None);
         search.db.execute("DELETE FROM matches", [])?;
@@ -454,19 +479,15 @@ fn methods(
         }
         drop(rows);
         if !def {
-            search.db.execute("DELETE FROM matches", [])?;
-            for scope in scopes {
-                if !scope.is_empty() {
-                    search.extra(&go::key(&local, Some(scope)), false)?;
-                }
-            }
-            let mut rows = stmt.query(params![search.id, "", false, true])?;
-            while let Some(row) = rows.next()? {
-                hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
-            }
+            imports.extend(
+                scopes
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|scope| go::key(&local, Some(scope))),
+            );
         }
     }
-    Ok(())
+    imported_calls(search, imports, hits)
 }
 
 // Cache both positive and negative lookups for the duration of one query.

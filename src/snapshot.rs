@@ -1,7 +1,37 @@
 use crate::{git, parser::Config};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+// Layered queries bind the selected snapshot to ?1. A delta replaces or
+// removes base paths, even when the same blob survives at another path.
+pub(crate) const LAYERS: &str = "WITH layers(id) AS (
+    SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
+)";
+
+macro_rules! visible_file {
+    () => {
+        "f.snapshot=layers.id AND (layers.id=?1 OR NOT EXISTS (
+            SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))"
+    };
+}
+pub(crate) const VISIBLE: &str = visible_file!();
+pub(crate) const ACTIVE: &str = concat!(" AND f.blob=t.blob AND ", visible_file!());
+
+// Interpret source paths lexically within the Git tree. Neither the working
+// directory nor symlinks on disk participate in module or include resolution.
+pub(crate) fn join(dir: &Path, relative: impl AsRef<Path>) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for part in dir.components().chain(relative.as_ref().components()) {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if path.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
 
 pub struct Change {
     pub path: String,
@@ -147,4 +177,23 @@ pub fn plan(db: &Connection, tree: &str, config: i64, parser: &Config) -> Result
         }
     }
     full(tree, parser)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_paths_stay_in_the_git_tree() {
+        let dir = Path::new("pkg/src");
+        assert_eq!(
+            join(dir, ".././gen/a/../b.h").as_deref(),
+            Some(Path::new("pkg/gen/b.h"))
+        );
+        assert_eq!(join(dir, "../..").as_deref(), Some(Path::new("")));
+        for invalid in ["../../../x", "/outside", "a/../../../../x"] {
+            assert!(join(dir, invalid).is_none());
+        }
+        assert!(join(Path::new("../base"), "local").is_none());
+    }
 }

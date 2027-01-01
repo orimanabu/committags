@@ -1,27 +1,17 @@
 //! Resolve quoted includes against the selected snapshot, never the checkout.
-use super::{LAYERS, field};
-use crate::Search;
+use super::field;
+use crate::{
+    Search,
+    snapshot::{LAYERS, VISIBLE, join},
+};
 use anyhow::Result;
 use rusqlite::OptionalExtension;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 const MAX_PATHS: usize = 256;
-
-fn relative(dir: &Path, path: &str) -> Option<PathBuf> {
-    let mut base = dir.to_owned();
-    for part in Path::new(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::Normal(name) => base.push(name),
-            Component::ParentDir if base.pop() => {}
-            _ => return None,
-        }
-    }
-    Some(base)
-}
 
 #[derive(Default)]
 pub(super) struct Graph {
@@ -38,8 +28,7 @@ impl Graph {
             let mut stmt = search.db.prepare_cached(&format!(
                 "{LAYERS}
                 SELECT f.path,f.blob FROM layers CROSS JOIN files f
-                WHERE f.snapshot=layers.id AND (layers.id=?1 OR NOT EXISTS
-                (SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))"
+                WHERE {VISIBLE}"
             ))?;
             let entries = stmt.query_map([search.id], |r| {
                 Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?))
@@ -65,12 +54,12 @@ impl Graph {
             data = &data[1..];
             bytes.extend_from_slice(field(&mut data)?);
             let spec = std::str::from_utf8(&bytes)?;
-            let Some(mut file) = relative(dir, spec) else {
+            let Some(mut file) = join(dir, spec) else {
                 continue;
             };
             if search.cpp_include_root
                 && !self.files(search)?.contains_key(&file)
-                && let Some(root) = relative(Path::new(""), spec)
+                && let Some(root) = join(Path::new(""), spec)
             {
                 file = root;
             }

@@ -1,8 +1,9 @@
 //! Persist language metadata and resolve Rust module paths from committed files.
+use crate::snapshot::{self, LAYERS, VISIBLE};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
 pub enum Link {
@@ -297,20 +298,6 @@ pub fn declarations(root: Node, source: &str, blob: i64, links: &mut Vec<Link>) 
     }
 }
 
-// Resolve only repository-relative paths, even for untrusted #[path] strings.
-fn normalize(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
-            Component::ParentDir if out.pop() => {}
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
 #[derive(Default)]
 struct Graph {
     files: HashMap<PathBuf, i64>,
@@ -322,12 +309,10 @@ impl Graph {
     fn load(db: &Connection, id: i64) -> Result<Self> {
         let mut graph = Self::default();
         let mut stmt = db.prepare(&format!(
-            "{} SELECT f.path,f.blob,l.name,l.path FROM layers
-            JOIN files f ON f.snapshot=layers.id JOIN blobs b ON b.id=f.blob
+            "{LAYERS} SELECT f.path,f.blob,l.name,l.path FROM layers
+            JOIN files f ON {VISIBLE} JOIN blobs b ON b.id=f.blob
             LEFT JOIN rust_links l ON l.blob=f.blob
-            WHERE b.ext IN ('rs','toml') AND (layers.id=?1 OR NOT EXISTS
-            (SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))",
-            crate::scoped_search::LAYERS
+            WHERE b.ext IN ('rs','toml')"
         ))?;
         let mut rows = stmt.query([id])?;
         let mut dirs = HashSet::new();
@@ -340,7 +325,7 @@ impl Graph {
                 let parent = file.parent().unwrap();
                 packages.insert(parent.to_owned());
                 if let Some(kind) = name.filter(|s| !s.is_empty())
-                    && let Some(p) = normalize(&parent.join(row.get::<_, String>(3)?))
+                    && let Some(p) = snapshot::join(parent, row.get::<_, String>(3)?)
                 {
                     if kind == "dir" {
                         dirs.insert(p);
@@ -394,7 +379,7 @@ impl Graph {
                 }
             } else {
                 let dir = if inline.is_empty() { parent } else { &base };
-                if let Some(child) = normalize(&dir.join(attr)) {
+                if let Some(child) = snapshot::join(dir, attr) {
                     visit(name, child);
                 }
             }

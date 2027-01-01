@@ -1,14 +1,15 @@
 //! Resolve bare TypeScript imports using only files in the selected Git tree.
 use crate::{
     modules::Link,
-    scoped_search::{ACTIVE, LAYERS, ts_candidates},
+    scoped_search::ts_candidates,
+    snapshot::{ACTIVE, LAYERS, VISIBLE, join},
 };
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub fn is_manifest(path: &Path) -> bool {
@@ -83,19 +84,6 @@ pub fn manifest(bytes: &[u8], blob: i64, links: &mut Vec<Link>) {
         blob,
         data: Value::Object(data).to_string(),
     });
-}
-
-fn join(base: &Path, relative: &str) -> Option<PathBuf> {
-    let mut path = base.to_owned();
-    for part in Path::new(relative).components() {
-        match part {
-            Component::Normal(p) => path.push(p),
-            Component::CurDir => {}
-            Component::ParentDir if path.pop() => {}
-            _ => return None,
-        }
-    }
-    Some(path)
 }
 
 // Exact keys precede wildcards. Among matches prefer the longest literal prefix.
@@ -234,11 +222,9 @@ impl Workspace {
         // Choose the first existing file even if it has no matching symbol.
         let mut stmt = db.prepare(&format!(
             "{LAYERS} SELECT f.path FROM layers CROSS JOIN files f
-            WHERE f.snapshot=layers.id AND (f.path GLOB '*.ts' OR f.path GLOB '*.tsx'
+            WHERE {VISIBLE} AND (f.path GLOB '*.ts' OR f.path GLOB '*.tsx'
             OR f.path GLOB '*.mts' OR f.path GLOB '*.cts'
-            OR f.path GLOB '*.js' OR f.path GLOB '*.jsx' OR f.path GLOB '*.mjs' OR f.path GLOB '*.cjs')
-            AND (layers.id=?1 OR NOT EXISTS (SELECT 1 FROM invalidated i
-            WHERE i.snapshot=?1 AND i.path=f.path))"
+            OR f.path GLOB '*.js' OR f.path GLOB '*.jsx' OR f.path GLOB '*.mjs' OR f.path GLOB '*.cjs')"
         ))?;
         let mut rows = stmt.query([id])?;
         while let Some(row) = rows.next()? {

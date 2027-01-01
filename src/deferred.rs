@@ -3,7 +3,7 @@ use crate::dictionary;
 use crate::{
     Search, lines,
     modules::Link,
-    scoped_search::{ACTIVE, LAYERS},
+    snapshot::{ACTIVE, LAYERS},
     type_resolution::{INTERNAL, Returns},
 };
 use anyhow::{Context, Result};

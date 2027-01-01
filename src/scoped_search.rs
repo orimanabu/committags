@@ -1,11 +1,12 @@
 //! Resolve TypeScript and Python imports at the paths in a single Git snapshot.
 mod chains;
+use crate::snapshot::{self, ACTIVE, LAYERS};
 use crate::{Hits, dictionary, lines, ts_workspace::Workspace};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -64,15 +65,9 @@ impl Imports<'_> {
                 .resolve(caller, source)
                 .is_some_and(|p| contains(&p)));
         }
-        let mut target = caller.parent().unwrap_or(Path::new("")).to_path_buf();
-        for part in Path::new(source).components() {
-            match part {
-                Component::Normal(p) => target.push(p),
-                Component::CurDir => {}
-                Component::ParentDir if target.pop() => {}
-                _ => return Ok(false),
-            }
-        }
+        let Some(target) = snapshot::join(caller.parent().unwrap_or(Path::new("")), source) else {
+            return Ok(false);
+        };
         if directory && let Some(file) = self.workspace()?.directory(&target) {
             return Ok(contains(&file));
         }
@@ -127,14 +122,6 @@ struct Edge {
     target: String,
     inherits: bool,
 }
-
-// Apply the same snapshot and invalidation rules to definitions, calls and edges.
-pub(crate) const LAYERS: &str = "WITH layers(id) AS (
-    SELECT ?1 UNION ALL SELECT base FROM deltas WHERE snapshot=?1
-)";
-pub(crate) const ACTIVE: &str = " AND f.snapshot=layers.id AND f.blob=t.blob
-    AND (layers.id=?1 OR NOT EXISTS (
-        SELECT 1 FROM invalidated i WHERE i.snapshot=?1 AND i.path=f.path))";
 
 struct Resolver<'a> {
     imports: Imports<'a>,

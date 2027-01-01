@@ -5,7 +5,7 @@ use crate::{
     Search, lines,
     modules::Link,
     parser::Tags,
-    scoped_search::{ACTIVE, LAYERS},
+    snapshot::{ACTIVE, LAYERS},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -275,7 +275,7 @@ fn compressed_records(
              SELECT EXISTS(SELECT 1 FROM layers CROSS JOIN t CROSS JOIN files f WHERE 1 {ACTIVE})"
     ))?;
     let mut buf = Vec::new();
-    crate::blocks::lookup_many(search.db, keys, |symbol, blob, _, data| {
+    crate::blocks::lookup_refs(search.db, keys, |symbol, blob, data| {
         if active.query_row(params![search.id, blob], |r| r.get::<_, bool>(0))? {
             buf.clear();
             buf.extend(data.iter().map(|&b| if b == 255 { 0 } else { b }));

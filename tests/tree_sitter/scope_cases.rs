@@ -7116,3 +7116,73 @@ fn cpp_frequent_member_prefetch_respects_scopes_and_history() {
         }
     }
 }
+
+#[test]
+fn go_import_batches_keep_package_and_embedding_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module example.org/batch\n").unwrap();
+    fs::create_dir(root.join("base")).unwrap();
+    fs::write(
+        root.join("base/base.go"),
+        "package base\ntype Base struct{}\nfunc (Base) Run() {}\n",
+    )
+    .unwrap();
+    for n in 0..16 {
+        let dir = root.join(format!("lib{n:02}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("lib.go"),
+            r#"package lib
+import b "example.org/batch/base"
+type Child struct { b.Base }
+func Start() {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("call{n:02}.go")),
+            format!(
+                r#"package app
+import x "example.org/batch/lib{n:02}"
+func use{n}(v x.Child) {{
+    x.Start()
+    v.Run()
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+    commit(root);
+    let expected = |line| {
+        (0..16)
+            .map(|n| format!("call{n:02}.go:{line}\n"))
+            .collect::<String>()
+    };
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &["ref", "lib.Start"]).0, expected(4));
+        assert_eq!(
+            cli(root, z, &["ref", "example.org/batch/lib02.Start"]).0,
+            "call02.go:4\n"
+        );
+        assert_eq!(cli(root, z, &["ref", "base.Base.Run"]).0, expected(5));
+    }
+    fs::write(
+        root.join("lib02/lib.go"),
+        "package lib\ntype Child struct{}\nfunc (Child) Run() {}\nfunc Start() {}\n",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (hits, log) = cli(root, z, &["ref", "base.Base.Run"]);
+        assert!(log.contains("kind=delta"), "{log}");
+        assert_eq!(hits, expected(5).replace("call02.go:5\n", ""));
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(root, z, &["ref", "base.Base.Run", "--rev", "HEAD~1"]).0,
+            expected(5)
+        );
+    }
+}

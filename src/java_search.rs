@@ -2,7 +2,7 @@
 mod nested;
 use crate::{
     Hits, Lookup, Search,
-    scoped_search::{ACTIVE, LAYERS},
+    snapshot::{ACTIVE, LAYERS},
     syntax::java::library_result,
 };
 use anyhow::Result;
