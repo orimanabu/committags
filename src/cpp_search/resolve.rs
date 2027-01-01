@@ -45,7 +45,7 @@ fn matches_owner(query: &str, owner: &str) -> bool {
 // selected tree. Conflicting declarations cannot determine a unique type.
 type Relations = BTreeMap<String, BTreeSet<String>>;
 #[derive(Default)]
-struct Resolver {
+pub(super) struct Resolver {
     names: BTreeMap<String, Relations>,
 }
 
@@ -94,7 +94,12 @@ impl Resolver {
         }
     }
 
-    fn target(&mut self, search: &Search, scope: &str, name: &str) -> Result<Option<String>> {
+    pub(super) fn target(
+        &mut self,
+        search: &Search,
+        scope: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
         let Some((parent, _)) = self.resolve(search, 't', scope, name)? else {
             return Ok(None);
         };

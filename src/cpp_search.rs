@@ -132,6 +132,10 @@ impl Index {
             receiver.to_owned()
         };
         let buf = self.groups.entry(format!("C+{short}")).or_default();
+        // Preserve an explicit global qualifier even for a single type name.
+        if ty.starts_with("::") && ns.is_empty() {
+            buf.extend(b"::");
+        }
         buf.extend(ns.as_bytes());
         buf.push(0);
         buf.extend(receiver.as_bytes());
@@ -367,6 +371,7 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
     let mut seen = BTreeSet::from([owner.to_owned()]);
     let mut pending = vec![owner.to_owned()];
     let mut fields = BTreeSet::new();
+    let mut resolver = resolve::Resolver::default();
     let mut followed = 0;
     while let Some(ty) = pending.pop() {
         let (ns, short) = split(&ty);
@@ -376,16 +381,29 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
             while !data.is_empty() {
                 let target = field(&mut data)?;
                 let receiver = std::str::from_utf8(field(&mut data)?)?;
-                if ns.is_empty() || ns.as_bytes() == target {
-                    if let Some((scope, member)) = receiver.split_once('.') {
-                        if field_calls.is_empty() {
+                if let Some((scope, member)) = receiver.split_once('.') {
+                    if field_calls.is_empty() {
+                        continue;
+                    }
+                    let scope = resolve::expand(search, blob, &mut cache, scope)?;
+                    if !ns.is_empty() {
+                        let spelling = match std::str::from_utf8(target)? {
+                            "" => short.to_owned(),
+                            "::" => format!("::{short}"),
+                            prefix => format!("{prefix}::{short}"),
+                        };
+                        let resolved = resolver.target(search, scope, &spelling)?;
+                        if resolved
+                            .as_deref()
+                            .unwrap_or(spelling.trim_start_matches("::"))
+                            != ty
+                        {
                             continue;
                         }
-                        let scope = resolve::expand(search, blob, &mut cache, scope)?;
-                        candidates.insert(format!("{scope}.{member}"));
-                    } else {
-                        candidates.insert(receiver.to_owned());
                     }
+                    candidates.insert(format!("{scope}.{member}"));
+                } else if ns.is_empty() || ns.as_bytes() == target {
+                    candidates.insert(receiver.to_owned());
                 }
             }
             Ok(())
@@ -411,7 +429,13 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
         }
     }
     for (blob, receiver, rows) in field_calls {
-        if fields.contains(&receiver) {
+        // Raw pointers use the ordinary field key. Smart pointers only
+        // match the marked arrow form, never calls such as ptr.reset().
+        if fields.contains(&receiver)
+            || receiver
+                .split_once(".>")
+                .is_some_and(|(owner, name)| fields.contains(&format!("{owner}.{name}")))
+        {
             resolve::append_rows(search, blob, &rows, &mut hits)?;
         }
     }

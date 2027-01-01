@@ -106,6 +106,13 @@ impl Extractor {
             }
         }
         if self.cpp {
+            let tree = if tree.root_node().has_error()
+                && let Some(masked) = super::cpp::mask_annotations(source)
+            {
+                self.parser.parse(&masked, None).unwrap_or(tree)
+            } else {
+                tree
+            };
             let mut index = crate::cpp_search::Index::new(compressed);
             index.simple(local, tags);
             super::cpp::collect(

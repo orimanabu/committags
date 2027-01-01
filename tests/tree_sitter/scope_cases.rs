@@ -6651,7 +6651,7 @@ fn cpp_include_prefixes_can_split_utf8_and_exceed_one_byte() {
 }
 
 #[test]
-fn cpp_known_gap_relative_field_type_in_qualified_search() {
+fn cpp_relative_field_type_in_qualified_search() {
     fixture(
         &[
             (
@@ -6665,8 +6665,139 @@ fn cpp_known_gap_relative_field_type_in_qualified_search() {
         ],
         |c| {
             c.check("ref", "A::run", "use.cc:1\n");
-            // Reverse field edges still use the type spelling from the declaration.
-            c.check("ref", "example::A::run", "");
+            c.check("ref", "example::A::run", "use.cc:1\n");
         },
+    );
+}
+
+#[test]
+fn cpp_field_type_respects_global_and_nearest_namespace() {
+    fixture(
+        &[
+            (
+                "types.hpp",
+                r#"struct Job { void run() {} };
+namespace api {
+struct Job { void run() {} };
+namespace nested {
+struct Holder { Job local; ::Job global; void f(); };
+}
+}
+namespace other { struct Job { void run() {} }; }
+"#,
+            ),
+            (
+                "use.cc",
+                r#"void api::nested::Holder::f() {
+  local.run();
+  global.run();
+}"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "api::Job::run", "use.cc:2\n");
+            c.check("ref", "other::Job::run", "");
+            c.check("ref", "Job::run", "use.cc:2\nuse.cc:3\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_smart_fields_require_arrow_and_follow_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cpp")), "// empty\n").unwrap();
+    }
+    fs::write(
+        root.join("use.cc"),
+        r#"#include "holder.hpp"
+void api::Holder::call() {
+  ptr->run();
+  this->shared->run();
+  ptr.reset();
+  shared.reset();
+  raw->run();
+  ptr->reset();
+  { api::Other* ptr; ptr->run(); }
+}"#,
+    )
+    .unwrap();
+    for (ty, old) in [("A", "B"), ("B", "A")] {
+        fs::write(
+            root.join("holder.hpp"),
+            format!(
+                r#"namespace api {{
+struct A {{ void run() {{}} void reset() {{}} }};
+struct B {{ void run() {{}} void reset() {{}} }};
+struct Other {{ void run() {{}} }};
+struct Holder {{
+    std::unique_ptr<{ty}> ptr;
+    std::shared_ptr<{ty}> shared;
+    {ty}* raw;
+    void call();
+}};
+}}"#
+            ),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let expected = "use.cc:3\nuse.cc:4\nuse.cc:7\n";
+            let (hits, log) = cli(root, z, &["ref", &format!("api::{ty}::run")]);
+            assert_eq!(hits, expected);
+            assert_eq!(cli(root, z, &["ref", &format!("{ty}::run")]).0, expected);
+            assert_eq!(cli(root, z, &["ref", &format!("api::{old}::run")]).0, "");
+            assert_eq!(
+                cli(root, z, &["ref", &format!("api::{ty}::reset")]).0,
+                "use.cc:8\n"
+            );
+            assert_eq!(cli(root, z, &["ref", "api::Other::run"]).0, "use.cc:9\n");
+            if ty == "B" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(root, z, &["ref", "api::A::run", "--rev", "HEAD~1"]).0,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpp_guarded_fields_use_declaring_namespace() {
+    fixture(
+        &[(
+            "use.cc",
+            r#"namespace api {
+struct Job { void run() {} };
+struct Holder {
+  Job item ABSL_GUARDED_BY(mu);
+  void f() { item.run(); }
+};
+}"#,
+        )],
+        |c| c.check("ref", "api::Job::run", "use.cc:5\n"),
+    );
+}
+
+#[test]
+fn cpp_annotated_method_does_not_hide_smart_field() {
+    fixture(
+        &[(
+            "use.cc",
+            r#"namespace api {
+struct Job { void run() {} };
+struct Holder {
+  ABSL_MUST_USE_RESULT Common::Handle
+  add(int n) override { return callback(n); }
+  std::unique_ptr<Job> job;
+};
+void Holder::f() { job->run(); }
+}"#,
+        )],
+        |c| c.check("ref", "api::Job::run", "use.cc:8\n"),
     );
 }

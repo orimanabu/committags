@@ -32,6 +32,26 @@ pub(super) fn header(source: &[u8]) -> bool {
     })
 }
 
+// A leading annotation before a qualified return type can make the parser
+// close the class early. Preserve byte offsets for the qualified-name pass.
+pub(super) fn mask_annotations(source: &[u8]) -> Option<Vec<u8>> {
+    const TOKEN: &[u8] = b"ABSL_MUST_USE_RESULT";
+    let mut masked = None;
+    let mut offset = 0;
+    for line in source.split_inclusive(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii_start();
+        if trimmed
+            .strip_prefix(TOKEN)
+            .is_some_and(|tail| tail.first().is_some_and(u8::is_ascii_whitespace))
+        {
+            let start = offset + line.len() - trimmed.len();
+            masked.get_or_insert_with(|| source.to_vec())[start..start + TOKEN.len()].fill(b' ');
+        }
+        offset += line.len();
+    }
+    masked
+}
+
 pub(super) fn collect(
     root: Node,
     source: &[u8],
@@ -148,6 +168,13 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             return Some(format!("->{}", self.template_arg(n)?));
         }
         Some(name)
+    }
+
+    fn field_type(&mut self, owner: &str, name: Node, ty: &str) {
+        // The marker distinguishes pointee calls from operations on the wrapper.
+        let (marker, ty) = ty.strip_prefix("->").map_or(("", ty), |inner| (">", inner));
+        self.index
+            .edge(&format!("{owner}.{marker}{}", self.text(name)), ty);
     }
 
     fn inferred(&self, n: Node) -> Option<String> {
@@ -268,6 +295,10 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             return Ok(());
         };
         let field;
+        let arrow = f
+            .child_by_field_name("operator")
+            .is_some_and(|op| self.text(op) == "->");
+        let marker = if arrow { ">" } else { "" };
         let ty = match obj.kind() {
             "call_expression" => {
                 field = self.inferred(obj).unwrap_or_default();
@@ -277,7 +308,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             "identifier" => match visible(&self.locals, self.text(obj)) {
                 Some(ty) => ty.as_deref(),
                 None if !owner.is_empty() => {
-                    field = format!(".{}", self.text(obj));
+                    field = format!(".{marker}{}", self.text(obj));
                     Some(field.as_str())
                 }
                 _ => None,
@@ -291,7 +322,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 let Some(member) = obj.child_by_field_name("field") else {
                     return Ok(());
                 };
-                field = format!(".{}", self.text(member));
+                field = format!(".{marker}{}", self.text(member));
                 Some(field.as_str())
             }
             _ => None,
@@ -302,10 +333,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 .and_then(|field| self.path(field, 0))
         {
             let ty = if let Some(inner) = ty.strip_prefix("->") {
-                if !f
-                    .child_by_field_name("operator")
-                    .is_some_and(|op| self.text(op) == "->")
-                {
+                if !arrow {
                     return Ok(());
                 }
                 inner
@@ -354,9 +382,22 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 }
             }
             "field_declaration" if !owner.is_empty() => {
-                let ty = field("type").and_then(|t| self.ty(t));
+                let ty = field("type").and_then(|t| self.binding(t));
                 for d in n.children_by_field_name("declarator", &mut n.walk()) {
                     if Self::function(d) {
+                        // Tree-sitter can parse "T field GUARDED_BY(mu)" as
+                        // an error identifier followed by a method declaration.
+                        if let Some(annotation) = d.child_by_field_name("declarator")
+                            && matches!(self.text(annotation), "ABSL_GUARDED_BY" | "GUARDED_BY")
+                            && let Some(err) = d.prev_named_sibling().filter(|e| e.is_error())
+                            && err.named_child_count() == 1
+                            && let Some(name) =
+                                err.named_child(0).filter(|n| n.kind() == "identifier")
+                            && let Some(ty) = &ty
+                        {
+                            self.field_type(owner, name, ty);
+                            continue;
+                        }
                         self.returns(d, owner, field("type"));
                         if let Some((name, _)) = self.path(d, 0) {
                             self.index.declaration(&qualify(owner, &name), 'p');
@@ -366,10 +407,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                         && name.kind() == "field_identifier"
                         && !self.text(d).contains('(')
                     {
-                        self.index.edge(
-                            &format!("{owner}.{}", self.text(name)),
-                            ty.trim_start_matches("::"),
-                        );
+                        self.field_type(owner, name, ty);
                     }
                 }
             }
