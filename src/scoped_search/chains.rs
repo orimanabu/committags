@@ -208,12 +208,16 @@ impl Chains {
     }
 
     fn step(&mut self, r: &mut Resolver, ty: &str, op: &str) -> Result<Vec<String>> {
+        if op == "%await" {
+            return Ok(crate::type_resolution::await_output(ty, "%Promise")
+                .into_iter()
+                .collect());
+        }
         let args = arguments(ty);
         let index = match (base(ty), base(op)) {
             ("%Mapping", "%values" | "%get")
             | ("%Sequence" | "%Mapping", "%index")
             | ("%Sequence" | "%Iterable", "%element")
-            | ("%Promise", "%await")
             | ("%Array", "%index" | "%arrayItem" | "find" | "findLast" | "at" | "pop" | "shift") => {
                 Some(0)
             }

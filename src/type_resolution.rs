@@ -59,6 +59,92 @@ pub(crate) fn arguments(owner: &str) -> Vec<&str> {
     split_arguments(args)
 }
 
+// Language frontends choose the wrapper and decide when an await is legal.
+pub(crate) fn await_output(ty: &str, wrapper: &str) -> Option<String> {
+    (base(ty) == wrapper)
+        .then(|| project_argument(ty, 1, 0))
+        .flatten()
+}
+
+// Keys are qualified by the frontend. Bound both recursion and fan-out
+// because a generic alias can duplicate its arguments at every step.
+#[derive(Default)]
+pub(crate) struct Aliases(std::collections::HashMap<String, Option<(usize, String)>>);
+
+impl Aliases {
+    pub(crate) fn insert(&mut self, name: String, arity: usize, template: Option<String>) {
+        self.0
+            .entry(name)
+            .and_modify(|old| *old = None)
+            .or_insert_with(|| template.map(|t| (arity, t)));
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
+    pub(crate) fn expand_args(&self, mut args: Vec<String>) -> Vec<String> {
+        if !self.is_empty() {
+            for arg in &mut args {
+                *arg = self
+                    .expand(std::mem::take(arg))
+                    .unwrap_or_else(|| "?".into());
+            }
+        }
+        args
+    }
+
+    pub(crate) fn expand(&self, ty: String) -> Option<String> {
+        if self.0.is_empty() {
+            return Some(ty);
+        }
+        self.expand_inner(&ty, 0, &mut 128)
+    }
+
+    fn expand_inner(&self, ty: &str, depth: usize, budget: &mut usize) -> Option<String> {
+        *budget = budget.checked_sub(1)?;
+        if depth > MAX_STEPS || ty.len() > 16384 {
+            return None;
+        }
+        let name = base(ty);
+        let args = arguments(ty);
+        if let Some(alias) = self.0.get(name) {
+            let (arity, template) = alias.as_ref()?;
+            // A bare generic alias can name an associated function even
+            // when its arguments cannot be inferred at the call site.
+            if !args.is_empty() && args.len() != *arity {
+                return None;
+            }
+            let next = substitute(template, &args, None);
+            if next == "?" {
+                return None;
+            }
+            return self.expand_inner(&next, depth + 1, budget);
+        }
+        if args.is_empty() {
+            return Some(ty.into());
+        }
+        let mut out = format!("{name}<");
+        for (i, arg) in args.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str(&self.expand_inner(arg, depth + 1, budget)?);
+            if out.len() >= 16384 {
+                return None;
+            }
+        }
+        out.push('>');
+        Some(out)
+    }
+}
+
 // Select a known element only when the container has the expected shape.
 // Nested type arguments keep their own commas and substitution slots.
 pub(crate) fn project_argument(ty: &str, arity: usize, index: usize) -> Option<String> {
@@ -331,7 +417,36 @@ impl Returns {
 
 #[cfg(test)]
 mod projection_tests {
-    use super::project_argument;
+    use super::{Aliases, await_output, project_argument};
+
+    #[test]
+    fn await_projects_one_known_layer_of_the_requested_wrapper() {
+        for wrapper in ["%future", "%Promise"] {
+            let inner = format!("{wrapper}<Item>");
+            assert_eq!(
+                await_output(&format!("{wrapper}<{inner}>"), wrapper),
+                Some(inner)
+            );
+            assert_eq!(await_output(&format!("{wrapper}<?>"), wrapper), None);
+            assert_eq!(await_output(&format!("{wrapper}<A,B>"), wrapper), None);
+        }
+        assert_eq!(await_output("%Promise<T>", "%future"), None);
+    }
+
+    #[test]
+    fn alias_templates_reject_conflicts_cycles_and_wrong_arity() {
+        let mut aliases = Aliases::default();
+        aliases.insert("Swap".into(), 2, Some("Pair<@1,@0>".into()));
+        assert_eq!(
+            aliases.expand("Swap<A,B>".into()).as_deref(),
+            Some("Pair<B,A>")
+        );
+        assert_eq!(aliases.expand("Swap<A>".into()), None);
+        aliases.insert("Swap".into(), 2, Some("Pair<@0,@1>".into()));
+        assert_eq!(aliases.expand("Swap<A,B>".into()), None);
+        aliases.insert("Loop".into(), 1, Some("Loop<Vec<@0>>".into()));
+        assert_eq!(aliases.expand("Loop<A>".into()), None);
+    }
 
     #[test]
     fn select_only_known_arguments_at_the_expected_arity() {

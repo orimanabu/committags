@@ -5,8 +5,8 @@ use crate::{
     modules::Link,
     parser::Tags,
     type_resolution::{
-        INTERNAL, MAX_STEPS, Returns, arguments, base, defer, explicit_args, member, named_type,
-        result_type,
+        Aliases, INTERNAL, MAX_STEPS, Returns, arguments, base, defer, explicit_args, member,
+        named_type, result_type,
     },
 };
 use anyhow::{Context, Result};
@@ -92,6 +92,7 @@ impl Extractor {
             id,
             imports: HashMap::new(),
             bindings: Vec::new(),
+            aliases: Aliases::default(),
             returns: Returns::default(),
             sites: Sites::default(),
             members: HashMap::new(),
@@ -114,6 +115,18 @@ impl Extractor {
         for child in root.named_children(&mut root.walk()) {
             if child.kind() == "import_declaration" {
                 visitor.walk(child, 0)?;
+            }
+        }
+        // Collect package aliases before signatures, including forward references.
+        for decl in root
+            .named_children(&mut root.walk())
+            .filter(|n| n.kind() == "type_declaration")
+        {
+            for spec in decl
+                .named_children(&mut decl.walk())
+                .filter(|n| n.kind() == "type_alias")
+            {
+                visitor.alias(spec);
             }
         }
         let mut type_names = Vec::new();
@@ -153,6 +166,7 @@ impl Extractor {
 }
 
 struct Visitor<'a, 't> {
+    aliases: Aliases,
     returns: Returns,
     sites: Sites,
     members: HashMap<String, Vec<u8>>,
@@ -259,7 +273,34 @@ impl<'a> Visitor<'a, '_> {
         visible(&self.bindings, name)
     }
     fn ty(&self, n: Node) -> Option<String> {
-        named_type(n, &[], 0, &|n| self.path(n))
+        self.aliases.expand(named_type(n, &[], 0, &|node| {
+            let name = self.path(node)?;
+            if self.aliases.contains(&name) && self.local(&name).is_some() {
+                return None;
+            }
+            Some(name)
+        })?)
+    }
+
+    fn alias(&mut self, spec: Node) -> Option<()> {
+        let name = self.text(spec.child_by_field_name("name")?);
+        let rhs = spec.child_by_field_name("type")?;
+        let mut params = Vec::new();
+        if let Some(list) = spec.child_by_field_name("type_parameters") {
+            for param in list.named_children(&mut list.walk()) {
+                for id in param.children_by_field_name("name", &mut param.walk()) {
+                    params.push(self.text(id));
+                }
+            }
+        }
+        let template = named_type(rhs, &params, 0, &|n| self.path(n));
+        self.aliases.insert(name.into(), params.len(), template);
+        Some(())
+    }
+
+    fn result(&self, decl: Node, ty: Node, owner: &str) -> Option<String> {
+        self.aliases
+            .expand(result_type(decl, ty, owner, |t| self.path(t))?)
     }
     fn metadata(&mut self, key: String, value: &str) {
         let buf = self.members.entry(key).or_default();
@@ -275,15 +316,14 @@ impl<'a> Visitor<'a, '_> {
                 let slots = result_slots(ty.child_by_field_name("result")?)?;
                 let arity = slots.len();
                 for (i, result) in slots.into_iter().enumerate() {
-                    let template = result_type(spec, result, "", |t| self.path(t))
-                        .map(|s| s.replace('^', "@"));
+                    let template = self.result(spec, result, "").map(|s| s.replace('^', "@"));
                     self.returns
                         .insert(format!("{name}.{}", slot(CALL, arity, i)), template);
                 }
                 return Some(());
             }
             "channel_type" | "map_type" | "array_type" | "slice_type" => {
-                let template = result_type(spec, ty, "", |t| self.path(t))?.replace('^', "@");
+                let template = self.result(spec, ty, "")?.replace('^', "@");
                 self.returns
                     .insert(format!("{name}.{CONTAINER}"), Some(template));
                 return Some(());
@@ -312,8 +352,7 @@ impl<'a> Visitor<'a, '_> {
                 .children_by_field_name("name", &mut item.walk())
                 .map(|n| self.text(n))
                 .collect();
-            let target =
-                result_type(spec, field, "", |t| self.path(t)).map(|s| s.replace('^', "@"));
+            let target = self.result(spec, field, "").map(|s| s.replace('^', "@"));
             if fields.is_empty()
                 && let Some(parent) = &target
             {
@@ -323,7 +362,14 @@ impl<'a> Visitor<'a, '_> {
                 if item.kind() == "type_elem" {
                     continue;
                 }
-                fields.push(parent.rsplit(GO).next()?);
+                // An embedded alias promotes the underlying methods but
+                // retains its declared name for explicit field selection.
+                let spelling = self.text(field.child_by_field_name("type").unwrap_or(field));
+                fields.push(if self.aliases.contains(spelling) {
+                    spelling
+                } else {
+                    parent.rsplit(GO).next()?
+                });
             }
             for field in fields {
                 if embeds {
@@ -355,7 +401,7 @@ impl<'a> Visitor<'a, '_> {
         let slots = result_slots(result)?;
         let arity = slots.len();
         for (index, ty) in slots.into_iter().enumerate() {
-            let result = result_type(n, ty, &owner, |t| self.path(t));
+            let result = self.result(n, ty, &owner);
             self.returns.insert(slot(&key, arity, index), result);
         }
         Some(())
@@ -479,7 +525,7 @@ impl<'a> Visitor<'a, '_> {
                 let f = unwrapped(n.child_by_field_name("function")?);
                 // Only single-argument calls can also be named conversions.
                 let package_call = |name: &str| {
-                    let args = explicit_args(n, |t| self.path(t));
+                    let args = self.aliases.expand_args(explicit_args(n, |t| self.path(t)));
                     let key = slot(name, arity, index);
                     if self.returns.declares(&key) {
                         return self.call("", &key, &args);
@@ -678,8 +724,16 @@ impl<'a> Visitor<'a, '_> {
         }
         let field = |name| node.child_by_field_name(name);
         let kind = node.kind();
-        let mark = self.bindings.len();
+        let mut mark = self.bindings.len();
         match kind {
+            "type_parameter_declaration" if !self.aliases.is_empty() => {
+                for id in node.children_by_field_name("name", &mut node.walk()) {
+                    let name = self.text(id);
+                    if self.aliases.contains(name) {
+                        self.bindings.push((name, None));
+                    }
+                }
+            }
             "import_spec" => {
                 if let Some(path) = field("path") {
                     let path = self.text(path).trim_matches(['"', '`']);
@@ -730,6 +784,11 @@ impl<'a> Visitor<'a, '_> {
                     }) {
                         self.tag(name, true, Some(s))?;
                     } else {
+                        if matches!(kind, "type_spec" | "type_alias") && self.aliases.contains(s) {
+                            // The local type outlives its own type parameters.
+                            self.bindings.push((s, None));
+                            mark += 1;
+                        }
                         self.tag(name, true, None)?;
                     }
                 }
@@ -743,7 +802,8 @@ impl<'a> Visitor<'a, '_> {
                 {
                     return Ok(());
                 }
-                let target = self.ty(if parent.kind() == "qualified_type" {
+                // Preserve the spelling of references to the alias itself.
+                let target = self.path(if parent.kind() == "qualified_type" {
                     parent
                 } else {
                     node
@@ -796,6 +856,8 @@ impl<'a> Visitor<'a, '_> {
             | "method_declaration"
             | "func_literal"
             | "function_type"
+            | "type_spec"
+            | "type_alias"
             | "method_elem"
             | "for_statement"
             | "if_statement"

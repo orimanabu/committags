@@ -60,7 +60,8 @@ cargo test --locked --example rust_scopes
 | 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・メソッド、ポインタ、名前付き戻り値、型引数、複数戻り値を単独の値として使うケースの除外 |
 | 戻り値と履歴 | `result_positions_imports_and_field_chains`、`result_type_arguments_keep_caller_and_declaration_packages`、`dot_imported_result_and_ambiguous_candidates`、`imported_result_tracks_declaration_only_changes` | 戻り値位置、宣言元と呼び出し元の型引数、ドット import、宣言だけを変えた差分と GC |
 | 埋め込み | `promoted_methods_ambiguity_cycles_and_overrides`、`qualified_direct_methods_keep_competing_parents_and_same_named_types_separate`、`promoted_field_and_interface_result`、`deep_diamond_does_not_select_a_shared_ancestor` | 直接宣言、深さ、経路の競合、循環、昇格したフィールドとインターフェース |
-| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、メソッド値（埋め込みとフィールドは解決済み） |
+| 型別名 | `file_alias_templates_and_shadowing` | 前方参照、別名の連鎖、ジェネリックなコンテナ、循環、型引数とブロック内の隠蔽 |
+| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | メソッド値（同一ファイルの型エイリアス、埋め込みとフィールドは解決済み） |
 | 既知の差 | `known_gaps_import_names_and_build_constraints` | 末尾とパッケージ名の不一致、ビルドタグ |
 | 呼び出し列の再利用 | `repeated_chains_keep_package_file_and_generic_contexts_separate` | 異なるドット import、同名の型引数、複数ファイルの検索位置 |
 | 埋め込み型と変数の初期化 | `embedded_dot_imports_follow_the_declaration_for_calls_and_results`、`imported_package_variables_follow_initializers_and_stop_at_cycles`、`initializer_follows_changes_to_the_imported_factory_only` | 昇格メソッド、別パッケージの変数、循環、シャドーイング、戻り値の変更と履歴 |

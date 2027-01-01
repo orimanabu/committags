@@ -118,7 +118,9 @@ committags --rev HEAD~1 def k8s.io/api/core/v1.Pod.DeepCopyInto
 
 `ref` は型注釈、構造体リテラル、`new(T)`、import 別名などから候補を絞ります。インターフェース経由の呼び出しには宣言されたインターフェース名を使ってください。呼び出し先の型が不明な場合は `ref Run` のような単純名で広く検索できます。[仕組みと制約](docs/go-scopes.md)・[containerd、etcd、Traefik の評価](docs/go-repository-evaluation.md)
 
-Go の検索拡張に伴い索引キーを `tree-sitter-v28` に更新しました。初回利用時に再構築されます。旧索引は GC まで残ります。[検索時間と11世代の容量比較](docs/return-resolution-evaluation.md)
+同じファイルのパッケージ直下にある `type Alias = Job` は、`ref Job.Run` で別名型の変数からの呼び出しも検索できます。`type Values[K comparable, V any] = map[K][]V` のような別名では型引数を置換します。`type Different Job` は別の型として扱います。別ファイルや関数内で宣言された別名の展開は対象外です。
+
+型別名への対応に伴い索引キーを `tree-sitter-v64` に更新しました。初回利用時に再構築されます。旧索引は GC まで残ります。[検索時間と11世代の容量比較](docs/return-resolution-evaluation.md)
 
 ### Rust の修飾名検索（実験的）
 

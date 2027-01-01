@@ -1,7 +1,7 @@
 //! File-relative Rust names. Never bind a blob to a checkout path.
 use crate::type_resolution::{
-    INTERNAL, MAX_STEPS, Returns, base, defer, explicit_args, named_type, project_argument,
-    result_type,
+    Aliases, INTERNAL, MAX_STEPS, Returns, base, defer, explicit_args, named_type,
+    project_argument, result_type,
 };
 use anyhow::Result;
 use std::{
@@ -27,9 +27,7 @@ pub(crate) const TRY: &str = "%try";
 
 pub(crate) fn project(owner: &str, op: &str) -> Option<String> {
     if op == "%await" {
-        return (base(owner) == "%future")
-            .then(|| project_argument(owner, 1, 0))
-            .flatten();
+        return crate::type_resolution::await_output(owner, "%future");
     }
     if base(owner) == "!tuple" {
         let (arity, index) = op.strip_prefix("%tuple")?.split_once('.')?;
@@ -54,55 +52,6 @@ fn projection(owner: &str, op: &str) -> Option<String> {
         defer(owner, op, &[])
     } else {
         project(owner, op)
-    }
-}
-
-#[derive(Default)]
-struct Aliases(HashMap<String, Option<(usize, String)>>);
-
-impl Aliases {
-    fn expand(&self, ty: String) -> Option<String> {
-        if self.0.is_empty() {
-            return Some(ty);
-        }
-        self.expand_inner(&ty, 0, &mut 128)
-    }
-
-    fn expand_inner(&self, ty: &str, depth: usize, budget: &mut usize) -> Option<String> {
-        *budget = budget.checked_sub(1)?;
-        if depth > MAX_STEPS || ty.len() > 16384 {
-            return None;
-        }
-        let name = base(ty);
-        let args = crate::type_resolution::arguments(ty);
-        if let Some(alias) = self.0.get(name) {
-            let (arity, template) = alias.as_ref()?;
-            // A bare generic alias can name an associated function even
-            // when its arguments cannot be inferred at the call site.
-            if !args.is_empty() && args.len() != *arity {
-                return None;
-            }
-            let next = crate::type_resolution::substitute(template, &args, None);
-            if next == "?" {
-                return None;
-            }
-            return self.expand_inner(&next, depth + 1, budget);
-        }
-        if args.is_empty() {
-            return Some(ty.into());
-        }
-        let mut out = format!("{name}<");
-        for (i, arg) in args.into_iter().enumerate() {
-            if i != 0 {
-                out.push(',');
-            }
-            out.push_str(&self.expand_inner(arg, depth + 1, budget)?);
-            if out.len() >= 16384 {
-                return None;
-            }
-        }
-        out.push('>');
-        Some(out)
     }
 }
 
@@ -185,10 +134,8 @@ impl<'a> Analysis<'a> {
     }
 
     fn call_args(&self, node: Node, scope: &Scope) -> Vec<String> {
-        explicit_args(node, |n| self.type_path(n, scope))
-            .into_iter()
-            .map(|ty| self.aliases.expand(ty).unwrap_or_else(|| "?".into()))
-            .collect()
+        self.aliases
+            .expand_args(explicit_args(node, |n| self.type_path(n, scope)))
     }
 
     // Keep declaration keys independent of the receiver projection markers.
@@ -326,10 +273,7 @@ impl<'a> Analysis<'a> {
             let slots: Vec<_> = params.iter().map(String::as_str).collect();
             let template = named_type(rhs, &slots, 0, &|n| self.type_path(n, scope));
             self.aliases
-                .0
-                .entry(join(&scope.module, name))
-                .and_modify(|old| *old = None)
-                .or_insert_with(|| template.map(|t| (slots.len(), t)));
+                .insert(join(&scope.module, name), slots.len(), template);
         }
     }
 
@@ -523,7 +467,7 @@ impl<'a> Analysis<'a> {
 
     fn alias_call(&self, path: &str) -> Option<String> {
         let (owner, method) = path.rsplit_once("::")?;
-        if !self.aliases.0.contains_key(owner) {
+        if !self.aliases.contains(owner) {
             return None;
         }
         let target = self.aliases.expand(owner.into())?;
@@ -1050,7 +994,7 @@ impl<'a> Analysis<'a> {
                         && let Some(ty) = parent.and_then(|n| n.child_by_field_name("type"))
                         && let Some(original) = self.path(ty, scope)
                         && original != *prefix
-                        && self.aliases.0.contains_key(&original)
+                        && self.aliases.contains(&original)
                     {
                         self.definitions
                             .entry(join(&original, self.text(name)))
@@ -1124,7 +1068,7 @@ impl<'a> Analysis<'a> {
                         .unwrap_or(f);
                     // A qualified alias call is searchable by either spelling.
                     // A sibling alias of the same nominal type is not a match.
-                    if !self.aliases.0.is_empty()
+                    if !self.aliases.is_empty()
                         && f.kind() == "scoped_identifier"
                         && let Some(original) = self.path(f, scope)
                         && target.as_ref().is_some_and(|t| *t != original)
@@ -1139,14 +1083,14 @@ impl<'a> Analysis<'a> {
             _ => scope,
         };
         // A method or impl parameter can shadow a module-level alias.
-        if !self.aliases.0.is_empty()
+        if !self.aliases.is_empty()
             && matches!(node.kind(), "function_item" | "impl_item")
             && let Some(params) = field("type_parameters")
         {
             for param in params.named_children(&mut params.walk()) {
                 if let Some(id) = param.child_by_field_name("name") {
                     let name = self.text(id);
-                    if self.aliases.0.contains_key(&join(&scope.module, name)) {
+                    if self.aliases.contains(&join(&scope.module, name)) {
                         Rc::make_mut(&mut scope.imports).insert(name, "?".into());
                     }
                 }
@@ -1217,7 +1161,7 @@ impl<'a> Analysis<'a> {
                 result.definitions.entry(key).or_insert_with(|| vec![line]);
             }
         }
-        for alias in result.aliases.0.keys() {
+        for alias in result.aliases.names() {
             if let Some(target) = result.aliases.expand(alias.clone()) {
                 let owner = base(&target);
                 if !owner.starts_with(['%', '!', '?']) && result.definitions.contains_key(owner) {

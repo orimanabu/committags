@@ -263,10 +263,10 @@ func use(j Job, a Alias, e Embedded, h Holder) {
         |c| {
             c.check("def", "jobs.Job.Run", "jobs.go:3\n");
             c.gap(
-                "type aliases and method values",
+                "method values",
                 "ref",
                 "jobs.Job.Run",
-                "jobs.go:9\njobs.go:11\njobs.go:12\njobs.go:13\n",
+                "jobs.go:9\njobs.go:10\njobs.go:11\njobs.go:12\njobs.go:13\n",
                 "jobs.go:9\njobs.go:10\njobs.go:11\njobs.go:12\njobs.go:13\njobs.go:14\n",
             );
         },
@@ -8154,4 +8154,53 @@ fn rust_alias_only_edits_retarget_unchanged_awaited_calls() {
             }
         }
     }
+}
+
+#[test]
+fn go_file_alias_templates_and_shadowing() {
+    fixture(
+        &[(
+            "jobs.go",
+            r#"package jobs
+type Job struct{}
+func (Job) Run() {}
+func makeJob() Alias { return Job{} }
+type Alias = Later
+type Later = Job
+type Values[K comparable, V any] = map[K][]V
+type Different Job
+func use(items Values[string, Alias], d Different) {
+    items["a"][0].Run()
+    makeJob().Run()
+    d.Run()
+    Alias{}.Run()
+}
+func shadow[Alias any](x Alias) { x.Run() }
+type A = B
+type B = A
+func cycle(x A) { x.Run() }
+func block() {
+    {
+        type Alias struct{}
+        var v Alias
+        v.Run()
+    }
+    var v Alias
+    v.Run()
+}
+type Holder struct { Alias }
+func embedded(h Holder) {
+    h.Alias.Run()
+    h.Job.Run()
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "jobs.Job.Run",
+                "jobs.go:10\njobs.go:11\njobs.go:13\njobs.go:26\njobs.go:30\n",
+            );
+        },
+    );
 }
