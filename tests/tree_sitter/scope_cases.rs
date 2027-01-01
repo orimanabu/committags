@@ -4550,3 +4550,118 @@ class Caller { void f(Use u){ u.make().run(); } }
         },
     );
 }
+
+#[test]
+fn java_overloads_filter_individual_calls_with_missing_external_parent() {
+    fixture(
+        &[(
+            "Checks.java",
+            r#"package p;
+class Checks extends External {
+    static void equal(StackTraceElement a, java.lang.StackTraceElement b) {}
+    static void many(String key, Object... values) {}
+    static void mixed(String key) {}
+    static void mixed(int a, int b) {}
+    int value;
+    int value(int n) { return n; }
+}
+class Use extends Checks {
+    void test(StackTraceElement a, StackTraceElement b, String s) {
+        equal(1, b);
+        equal("bad", b);
+        equal(a, false);
+        equal(Use.class, b);
+        equal(a, b, s);
+        equal(a, b);
+        equal(null, b);
+        equal(1, b); equal(a,b);
+        java.util.function.BiConsumer<StackTraceElement,StackTraceElement> f = Checks::equal;
+        many();
+        many("key");
+        many("key", 1, true);
+        mixed("ok");
+        mixed(1, 2);
+        mixed(1);
+        this.value = value();
+        equal(s, b);
+    }
+}
+"#,
+        )],
+        |c| {
+            c.gap(
+                "A String variable is not classified as a literal argument",
+                "ref",
+                "p.Checks.equal",
+                "Checks.java:17\nChecks.java:18\nChecks.java:19\nChecks.java:20\nChecks.java:28\n",
+                "Checks.java:17\nChecks.java:18\nChecks.java:19\nChecks.java:20\n",
+            );
+            c.check("ref", "p.Checks.many", "Checks.java:22\nChecks.java:23\n");
+            c.check("ref", "p.Checks.mixed", "Checks.java:24\nChecks.java:25\n");
+            c.check("ref", "p.Checks.value", "Checks.java:27\n");
+        },
+    );
+}
+
+#[test]
+fn java_overloads_keep_boxing_widening_and_unknown_parameters() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package p;
+class Types<T> extends External {
+    void any(Object a, Number b, CharSequence c, T d) {}
+    <U> void generic(U u, Boolean b, Integer n, double d) {}
+    void array(String[] a) {}
+    void test(String[] values) {
+        any(true, 1, "x", Types.class);
+        generic("x", true, 2, 3);
+        generic(1, "x", 2, 3);
+        array("x");
+        array(null);
+        array(values);
+    }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "p.Types.any", "Types.java:7\n");
+            c.check("ref", "p.Types.generic", "Types.java:8\n");
+            c.check("ref", "p.Types.array", "Types.java:11\nTypes.java:12\n");
+        },
+    );
+}
+
+#[test]
+fn java_overloads_recheck_unchanged_calls_after_parent_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("Use.java"),"package p; class Use extends Base { void f(){\n check(1);\n check(1, 2);\n check(null);\n} }").unwrap();
+    for i in 0..35 {
+        fs::write(root.join(format!("F{i}.java")), format!("class F{i} {{}}")).unwrap();
+    }
+    let versions = [
+        ("Object a", "Use.java:2\nUse.java:4\n"),
+        ("int a, int b", "Use.java:3\n"),
+        ("StackTraceElement a", "Use.java:4\n"),
+    ];
+    for (params, hits) in versions {
+        fs::write(
+            root.join("Base.java"),
+            format!("package p; class Base extends External {{ void check({params}) {{}} }}"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let query = |rev: &str| cli(root, z, &["ref", "p.Base.check", "--rev", rev]).0;
+            assert_eq!(query("HEAD"), hits);
+            if params == "StackTraceElement a" {
+                assert_eq!(query("HEAD~1"), versions[1].1);
+                cli(root, z, &["cache", "gc", "--keep", "1"]);
+                assert_eq!(query("HEAD~2"), versions[0].1);
+                assert_eq!(query("HEAD"), hits);
+            }
+        }
+    }
+}

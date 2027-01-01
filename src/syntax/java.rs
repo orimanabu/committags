@@ -350,7 +350,39 @@ impl<'a> File<'a> {
 
     // Unknown arguments remain compatible with any parameter. Encode only
     // disjoint literal categories, never arbitrary class names or expressions.
+    // S, C, N and B are literal families. R cannot accept any of them.
+    // Keep unknowns open, including Object, interfaces and type variables.
+    fn parameter_shape(&self, arg: Node) -> char {
+        let Some(ty) = arg.child_by_field_name("type") else {
+            return '?';
+        };
+        if ty.kind() == "array_type" || arg.child_by_field_name("dimensions").is_some() {
+            return 'R';
+        }
+        let raw = erased(self.text(ty)).trim();
+        if self.parameters.iter().any(|(name, _)| *name == raw) {
+            return '?';
+        }
+        let name = self.imports.get(raw).copied().unwrap_or(raw);
+        match name.strip_prefix("java.lang.").unwrap_or(name) {
+            "String" => 'S',
+            "Class" => 'C',
+            "int" | "long" | "float" | "double" | "short" | "byte" | "Number" | "Integer"
+            | "Long" | "Double" | "Float" | "Short" | "Byte" => 'N',
+            "boolean" | "Boolean" => 'B',
+            // These classes are unrelated to the recognized literal types,
+            // even after boxing. Character literals and null remain unknown.
+            "StackTraceElement" | "Throwable" | "Exception" | "RuntimeException" | "Error"
+            | "Thread" | "StringBuffer" | "StringBuilder" | "Character" | "Void"
+            | "ClassLoader" | "Enum" | "Record" => 'R',
+            _ => '?',
+        }
+    }
+
     fn shape(&self, list: Node, declaration: bool) -> String {
+        if !declaration && list.has_error() {
+            return String::new();
+        }
         let mut shape = String::from("!");
         for arg in list.named_children(&mut list.walk()) {
             // Annotated varargs can appear as ERROR nodes. Preserve known
@@ -370,17 +402,7 @@ impl<'a> File<'a> {
                     shape.push('*');
                     break;
                 }
-                let raw = arg
-                    .child_by_field_name("type")
-                    .map(|n| erased(self.text(n)))
-                    .unwrap_or("");
-                match raw {
-                    "String" | "java.lang.String" => 'S',
-                    "Class" | "java.lang.Class" => 'C',
-                    "int" | "long" | "float" | "double" | "short" | "byte" => 'N',
-                    "boolean" => 'B',
-                    _ => '?',
-                }
+                self.parameter_shape(arg)
             } else {
                 match arg.kind() {
                     "string_literal" => 'S',

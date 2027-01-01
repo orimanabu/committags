@@ -27,6 +27,14 @@ struct Resolver<'a> {
     parents: HashMap<String, Vec<(String, bool)>>,
 }
 
+// An empty result alone cannot distinguish a missing dependency from a
+// rejected overload. Only mismatches on the requested declarations count.
+struct Dispatch<'a> {
+    allowed: &'a HashSet<String>,
+    rejected: bool,
+    truncated: bool,
+}
+
 fn compatible(params: &str, args: &str) -> bool {
     let fixed = params.trim_end_matches('*');
     (args.len() == fixed.len() || (params.ends_with('*') && args.len() >= fixed.len()))
@@ -72,15 +80,23 @@ impl Resolver<'_> {
         method: &str,
         seen: &mut HashSet<String>,
         depth: usize,
-        declaration: bool,
+        mut dispatch: Option<&mut Dispatch<'_>>,
     ) -> Result<HashSet<String>> {
-        if depth >= 64 || seen.len() >= 256 || !seen.insert(owner.into()) {
+        if depth >= 64 || seen.len() >= 256 {
+            if let Some(state) = dispatch {
+                state.truncated = true;
+            }
+            return Ok(HashSet::new());
+        }
+        if !seen.insert(owner.into()) {
             return Ok(HashSet::new());
         }
         let (name, shape) = method
             .split_once('!')
             .map_or((method, None), |(name, args)| (name, Some(args)));
-        if !declaration && let Some(result) = library_result(owner, name) {
+        if dispatch.is_none()
+            && let Some(result) = library_result(owner, name)
+        {
             return Ok(HashSet::from([result]));
         }
         let args = arguments(owner);
@@ -111,19 +127,24 @@ impl Resolver<'_> {
                 result.strip_prefix('!').and_then(|s| s.split_once(':'))
             {
                 if shape.is_some_and(|args| !compatible(params, args)) {
+                    if let Some(state) = dispatch.as_deref_mut()
+                        && state.allowed.contains(erased(owner))
+                    {
+                        state.rejected = true;
+                    }
                     continue;
                 }
                 ty
             } else {
                 result
             };
-            results.insert(if declaration {
+            results.insert(if dispatch.is_some() {
                 erased(owner).to_owned()
             } else {
                 let resolved = self.normalize(row.get(1)?, instantiate(ty, &args))?;
                 // Only consult a direct slot bound once. Never expand recursive bounds.
                 if resolved == "?" && ty.starts_with('@') && !name.starts_with('@') {
-                    let bounds = self.returns(owner, ty, &mut HashSet::new(), depth + 1, false)?;
+                    let bounds = self.returns(owner, ty, &mut HashSet::new(), depth + 1, None)?;
                     if bounds.len() == 1 {
                         bounds.into_iter().next().unwrap()
                     } else {
@@ -142,7 +163,13 @@ impl Resolver<'_> {
         {
             for (_, parent, interface) in self.edges(Direction::Signatures, erased(owner))? {
                 let bound = instantiate(&parent, &args);
-                results.extend(self.returns(&bound, method, seen, depth + 1, declaration)?);
+                results.extend(self.returns(
+                    &bound,
+                    method,
+                    seen,
+                    depth + 1,
+                    dispatch.as_deref_mut(),
+                )?);
                 if !argument && !interface && !results.is_empty() {
                     break;
                 }
@@ -161,7 +188,7 @@ impl Resolver<'_> {
         let mut seen = HashSet::new();
         let mut defaults = HashSet::new();
         while seen.len() < 64 && seen.insert(erased(&current).to_owned()) {
-            let lookup = |key: &str| self.returns(&current, key, &mut HashSet::new(), 0, false);
+            let lookup = |key: &str| self.returns(&current, key, &mut HashSet::new(), 0, None);
             let types = lookup(sam)?;
             if !types.is_empty() {
                 // Conservatively reject a possible override of the same name
@@ -232,7 +259,7 @@ impl Resolver<'_> {
                     let results = if method.starts_with("%sam:") {
                         self.sam_types(&current, method)?
                     } else {
-                        self.returns(&current, method, &mut HashSet::new(), 0, false)?
+                        self.returns(&current, method, &mut HashSet::new(), 0, None)?
                     };
                     // Type.Member can also name a nested type. Prefer a declared field.
                     let result = if let Some(sam) = sam {
@@ -323,9 +350,17 @@ impl Resolver<'_> {
                 let mut matched = default;
                 if !shape.is_empty() && descendants.contains(&result) {
                     let method = format!("{}{shape}", self.member);
-                    let roots = self.returns(&result, &method, &mut HashSet::new(), 0, true)?;
+                    let mut state = Dispatch {
+                        allowed,
+                        rejected: false,
+                        truncated: false,
+                    };
+                    let roots =
+                        self.returns(&result, &method, &mut HashSet::new(), 0, Some(&mut state))?;
                     if !roots.is_empty() {
                         matched = roots.iter().any(|r| allowed.contains(r));
+                    } else if state.rejected && !state.truncated {
+                        matched = false;
                     }
                 }
                 dispatch.insert(key, matched);

@@ -87,6 +87,7 @@ cargo test --locked --example rust_scopes
 | メソッドチェーン | `builders_and_bounded_chains`、`jdk_containers_and_returned_generics` | Builder、8 段と 9 段、var、Map.Entry、List、Optional、Iterator、入れ子の型引数、同名の独自クラスとワイルドカードの除外 |
 | ジェネリクス | `generic_returns_and_known_gaps_method_scope` | 複数引数、record、入れ子、raw 型とワイルドカード、メソッド型変数による隠蔽と推論の制約 |
 | 継承時の型引数 | `generic_inheritance_remaps_slots_and_stops_at_overrides`、`generic_self_typed_builder_and_recursive_parent` | 型引数の順序変更、インターフェース経由、super、オーバーライド、自己参照する型境界、循環の打ち切り |
+| Java v39 | `java_overloads_filter_individual_calls_with_missing_external_parent`、`java_overloads_keep_boxing_widening_and_unknown_parameters`、`java_overloads_recheck_unchanged_calls_after_parent_edits` | 引数個数、リテラル、可変長引数、ボクシング、同一行の複数候補、親だけの変更と GC、変数の型による除外は未対応 |
 | Java v37 | `java_lambda_argument_slots_respect_arity_and_ambiguity`、`java_inherited_sam_rejects_default_overrides_multiple_parents_and_cycles`、`java_inherited_sam_tracks_parent_only_changes` | 複数のラムダ、引数位置、曖昧なオーバーロード、可変長引数の除外、単一継承・型引数・default・循環、親だけの履歴変更 |
 | Java v36 | `java_receiver_chain_limit_keeps_simple_names`、`java_argument_lambdas_resolve_casts_and_reject_ambiguous_overloads`、`java_lambda_parameter_types_follow_the_selected_revision` | 32段と33段の境界、単純名、キャスト、継承、引数数と位置、曖昧な候補、入れ子、宣言だけの履歴変更 |
 | Java v35 | `java_static_fields_enum_constants_and_imports_respect_shadowing`、`java_mixed_field_chains_follow_generic_types_across_snapshots`、`java_field_receivers_keep_external_imports_and_super_distinct` | static フィールド、enum、static import、同名変数、継承した型引数、履歴差分、外部型と同名の型 |
