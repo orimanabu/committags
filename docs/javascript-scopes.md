@@ -124,3 +124,13 @@ import とクラス名の収集後に、ファイル直下の `const x = new Cla
 | Texture.dispose | 9 | 13 |
 
 Object3D.js:1116 の children[i].traverse() は Array<Object3D> と注釈された this.children を経由して検出した。同ファイル472行の this.position.copy() はプロパティ記述子の Vector3 の注釈から検出した。WebGLRenderer.render の参照は引き続き0件。
+
+## v45 時点の残課題と優先順
+
+[three.js の評価対象](javascript-three-v42.md) で追加調査した。以下の件数は構文の候補数で、改善する参照数の予測ではない。
+
+1. JS8 はコンストラクタ直下の `this.field = new Type()` から JSDoc のないフィールドの型を補う。src/ で直前にブロックコメントがなく同じファイルに呼び出しがある候補は32件。型注釈とローカル変数の隠蔽を優先する。
+2. JS7 は継承元の検索を計測する。通常版の ref を7回実行した中央値は EventDispatcher.dispatchEvent が96.5 ms、BufferGeometry.setAttribute が52.5 ms、Vector3.copy が8.3 ms。SQL と継承経路の内訳を確認する。
+3. JS9 は import されていない JSDoc 型名を一意に解決できる場合に補う。build/ の重複定義に注意する。
+4. JS10 は JSDoc の Union 型を扱う。CubeCamera.js の Renderer と WebGLRenderer の組は render 呼び出しが6行ある。src/ で縦棒を含む @param は462行。
+5. JS11 の別インスタンスのフィールドと JS12 の戻り値推論は検索時間と容量を見て判断する。JS13 の HTML 内スクリプト解析は後回しにする。new THREE.WebGLRenderer( を含むファイルは HTML 524件、JS 14件だった。
