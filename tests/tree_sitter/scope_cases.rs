@@ -146,10 +146,10 @@ fn use_job(w: Wrapper, pair: (Job, Job)) {
                 "lib.rs:15\nlib.rs:16\nlib.rs:18\nlib.rs:19\nlib.rs:21\n",
             );
             c.gap(
-                "Deref, tuple bindings and function values",
+                "Deref and function values",
                 "ref",
                 "Job::run",
-                "lib.rs:21\n",
+                "lib.rs:18\nlib.rs:21\n",
                 "lib.rs:16\nlib.rs:18\nlib.rs:19\nlib.rs:21\n",
             );
             c.check("ref", "Other::run", "lib.rs:15\n");
@@ -7340,7 +7340,7 @@ fn rust_identity_factory_rechecks_unchanged_callers_across_revisions() {
 }
 
 #[test]
-fn rust_known_gap_trait_method_on_unrelated_standard_type() {
+fn rust_trait_method_on_unrelated_standard_type() {
     fixture(
         &[
             (
@@ -7353,13 +7353,8 @@ fn rust_known_gap_trait_method_on_unrelated_standard_type() {
             ),
         ],
         |c| {
-            c.gap(
-                "a short method key conflates an explicit standard import with a local type",
-                "ref",
-                "Metadata::rdev",
-                "client.rs:2\n",
-                "",
-            )
+            c.check("ref", "Metadata::rdev", "");
+            c.check("ref", "rdev", "client.rs:2\n");
         },
     );
 }
@@ -7605,4 +7600,258 @@ fn rust_conversion_only_delta_rechecks_bare_receivers() {
             }
         }
     }
+}
+
+#[test]
+fn rust_short_queries_isolate_fixture_only_definitions() {
+    fixture(
+        &[
+            ("src/lib.rs", "fn unrelated(){Text::from(1);}"),
+            (
+                "tests/compile-fail/case.rs",
+                "struct Text; impl Text {fn from(_:u8){}}\nfn f(){Text::from(1);}",
+            ),
+            ("other/fixtures/sample.rs", "fn other(){Text::from(1);}"),
+            ("tests/compile-fail/sibling.rs", "fn test(){Text::from(1);}"),
+        ],
+        |c| {
+            c.check("ref", "Text::from", "tests/compile-fail/case.rs:2\n");
+            c.check(
+                "ref",
+                "from",
+                "other/fixtures/sample.rs:1\nsrc/lib.rs:1\ntests/compile-fail/case.rs:2\ntests/compile-fail/sibling.rs:1\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn rust_nested_pattern_projections_preserve_positions_and_scope() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job { fn run(&self){} }
+struct ErrTy; impl ErrTy { fn run(&self){} }
+fn f(pair: (ErrTy,Job), v: Option<(ErrTy,Job)>, result: Result<Job,ErrTy>, x: ErrTy) {
+    let (_, first) = pair;
+    first.run();
+    let (a,(b,_)) = (first,(x,first));
+    a.run();
+    b.run();
+    if let Some((_, x)) = v { x.run(); }
+    else { x.run(); }
+    x.run();
+    match result {
+        Ok(x) => x.run(),
+        Err(x) => x.run(),
+    }
+    x.run();
+    while let Some((_,ref x)) = v { x.run(); break; }
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "Job::run",
+                "lib.rs:5\nlib.rs:7\nlib.rs:9\nlib.rs:13\nlib.rs:17\n",
+            );
+            c.check(
+                "ref",
+                "ErrTy::run",
+                "lib.rs:8\nlib.rs:10\nlib.rs:11\nlib.rs:14\nlib.rs:16\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn rust_tuple_return_projection_across_modules() {
+    fixture(
+        &[
+            ("lib.rs", "mod model; mod client;"),
+            (
+                "model.rs",
+                "pub struct Job; impl Job {pub fn run(&self){}} pub fn pair()->(usize,Option<Job>){todo!()}",
+            ),
+            (
+                "client.rs",
+                "fn f(){ let (_, value)=crate::model::pair(); if let Some(x)=value { x.run(); }}",
+            ),
+        ],
+        |c| c.check("ref", "crate::model::Job::run", "client.rs:1\n"),
+    );
+}
+
+#[test]
+fn rust_closure_adapters_project_elements_and_shadow_outer_types() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job {fn run(&self){}}
+struct Other; impl Other {fn run(&self){}}
+fn f(v: Vec<(Other, Job)>, job: Other, o: Option<Job>, r: Result<Job,Other>) {
+    v.iter().for_each(|(_, job)| job.run());
+    o.map(|job| job.run());
+    r.map_err(|err| err.run());
+    r.and_then(|value| value.run());
+    unknown(|job| job.run());
+    job.run();
+    unknown(|x: &Job| x.run());
+    custom.map(|job| job.run());
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "Job::run",
+                "lib.rs:4\nlib.rs:5\nlib.rs:7\nlib.rs:10\n",
+            );
+            c.check("ref", "Other::run", "lib.rs:6\nlib.rs:9\n");
+        },
+    );
+}
+
+#[test]
+fn rust_entity_callbacks_distinguish_weak_handles_from_values() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"use gpui::{Context, Entity};
+struct Workspace; impl Workspace {fn project(&self){}}
+fn f(cx: &mut Context<Workspace>, entity: Entity<Workspace>) {
+    cx.spawn_in(window, async move |ws, cx| {
+        ws.project();
+        ws.update_in(cx, |ws, window, cx| ws.project());
+        ws.update(cx, |w, cx| w.project());
+    });
+    entity.read_with(cx, |ws, cx| ws.project());
+    unknown.update(cx, |entity, cx| entity.project());
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "Workspace::project",
+                "lib.rs:6\nlib.rs:7\nlib.rs:9\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn rust_local_callback_signatures_substitute_receiver_types() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job {fn run(&self){}}
+struct Store<T>(T);
+impl<T> Store<T> { fn update(&self, callback: impl FnOnce(&T)) {} }
+fn visit(callback: impl FnMut(&Job)) {}
+fn f(s: Store<Job>) {
+    s.update(|x| x.run());
+    visit(|j| j.run());
+}
+"#,
+        )],
+        |c| c.check("ref", "Job::run", "lib.rs:6\nlib.rs:7\n"),
+    );
+}
+
+#[test]
+fn rust_constructor_patterns_and_for_bindings_are_branch_local() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct A; impl A {fn run(&self){}}
+struct B; impl B {fn run(&self){}}
+fn f(a: A, b: B, pairs: Vec<(A,B)>) {
+    let v = Some(a);
+    if let Some(b) = v { b.run(); }
+    for (b, _) in pairs { b.run(); }
+    b.run();
+    for b in unknown { b.run(); }
+    let (b, _) = unknown;
+    b.run();
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "A::run", "lib.rs:5\nlib.rs:6\n");
+            c.check("ref", "B::run", "lib.rs:7\n");
+        },
+    );
+}
+
+#[test]
+fn rust_weak_handle_callback_and_cloned_handle() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"use gpui::{Entity,WeakEntity};
+use ui::prelude::*;
+struct Workspace; impl Workspace { fn project(&self) {} }
+fn f(cx: &mut Context<Workspace>) {
+    cx.spawn_in(window, async move |workspace, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            let handle = workspace.weak_handle();
+            let workspace = handle.clone();
+            workspace.update(cx, |workspace, cx| workspace.project());
+        });
+    });
+}
+"#,
+        )],
+        |c| c.check("ref", "Workspace::project", "lib.rs:9\n"),
+    );
+}
+
+#[test]
+fn rust_fixture_filter_rechecks_definition_paths_on_revision_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir(root.join("fixtures")).unwrap();
+    fs::write(root.join("caller.rs"), "fn f(v: Data){v.check();}").unwrap();
+    fs::write(
+        root.join("data.rs"),
+        "struct Data; impl Data {fn check(&self){}}",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &["ref", "Data::check"]).0, "caller.rs:1\n");
+    }
+    fs::rename(root.join("data.rs"), root.join("fixtures/data.rs")).unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (hits, log) = cli(root, z, &["ref", "Data::check"]);
+        assert!(log.contains("parsed=0"), "{log}");
+        assert_eq!(hits, "");
+        assert_eq!(
+            cli(root, z, &["ref", "Data::check", "--rev", "HEAD~1"]).0,
+            "caller.rs:1\n"
+        );
+    }
+}
+
+#[test]
+fn rust_unrelated_closures_and_pattern_variants_do_not_guess() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job { fn run(&self){} }
+struct Entity<T>(T);
+enum Option<T>{ Some(T) }
+fn f(e: Entity<Job>, v: Option<Job>, job: Job) {
+    e.update(cx, |job, cx| job.run());
+    if let Some(job) = v { job.run(); }
+    job.run();
+}
+"#,
+        )],
+        |c| c.check("ref", "Job::run", "lib.rs:7\n"),
+    );
 }

@@ -1,0 +1,792 @@
+time servo def new 1178 12.18 15.54
+time servo ref new 9721 27.67 29.9
+pool servo static 2485 10695
+time servo def Dom::from_ref 1 13.79 12.45
+score servo static def Dom::from_ref 1 1 - components/script_bindings/root.rs:198
+time servo ref Dom::from_ref 576 16.39 16.97
+score servo static ref Dom::from_ref 534 534 - components/script/dom/abort/abortcontroller.rs:33
+time servo def DomRoot::from_ref 1 12.94 12.62
+score servo static def DomRoot::from_ref 1 1 - components/script_bindings/root.rs:328
+time servo ref DomRoot::from_ref 487 13.4 17.16
+score servo static ref DomRoot::from_ref 479 479 - components/script/dom/audio/audiobuffersourcenode.rs:178
+time servo def DomRefCell::new 1 11.81 14.9
+score servo static def DomRefCell::new 1 1 - components/script_bindings/cell.rs:188
+time servo ref DomRefCell::new 306 14.8 21.01
+score servo static ref DomRefCell::new 302 302 - components/script/dom/animations/animationeffect.rs:76
+time servo def Reflector::new 1 11.38 13.51
+score servo static def Reflector::new 1 1 - components/script_bindings/reflector.rs:106
+time servo ref Reflector::new 274 13.25 15.88
+score servo static ref Reflector::new 274 274 - components/script/dom/abort/abortcontroller.rs:32
+time servo def Trusted::new 1 13.54 15.11
+score servo static def Trusted::new 1 1 - components/script_bindings/refcounted.rs:88
+time servo ref Trusted::new 258 14.73 13.84
+score servo static ref Trusted::new 257 257 - components/script/css/stylesheet_loader.rs:482
+time servo def DOMString::from_static 2 11.96 12.78
+score servo static def DOMString::from_static 2 2 - components/script_bindings/domstring.rs:486
+time servo ref DOMString::from_static 266 13.86 13.92
+score servo static ref DOMString::from_static 251 251 - components/script/dom/abort/abortsignal.rs:407
+time servo def DOMString::from 1 12.13 15.03
+score servo static def DOMString::from 1 11 components/script/dom/execcommand/basecommand.rs:73 support/crown/tests/compile-fail/manual_domstring_static.rs:19
+time servo ref DOMString::from 1 12.17 17.77
+score servo static ref DOMString::from 1 242 components/script/dom/attributes/domstringmap.rs:185 support/crown/tests/compile-fail/manual_domstring_static.rs:27
+time servo def String::from 0 13.29 11.39
+score servo static def String::from 0 5 components/script_bindings/domstring.rs:1343 -
+time servo ref String::from 0 12.01 15.92
+score servo static ref String::from 0 222 components/constellation/constellation.rs:1590 -
+time servo def Atom::from 0 9.84 10.2
+score servo static def Atom::from 0 1 components/script_bindings/domstring.rs:1312 -
+time servo ref Atom::from 0 9.54 12.19
+score servo static ref Atom::from 0 186 components/fonts/platform/freetype/android/font_list.rs:434 -
+time servo def ServoUrl::parse 1 5.74 7.39
+score servo static def ServoUrl::parse 1 1 - components/url/lib.rs:70
+time servo ref ServoUrl::parse 182 7.63 8.95
+score servo static ref ServoUrl::parse 182 182 - components/metrics/lib.rs:313
+pool servo self 4162 10323
+time servo def WebGLRenderingContext::webgl_error 1 9.02 7.37
+score servo self def WebGLRenderingContext::webgl_error 1 1 - components/script/dom/webgl/webglrenderingcontext.rs:613
+time servo ref WebGLRenderingContext::webgl_error 215 11.76 14.58
+score servo self ref WebGLRenderingContext::webgl_error 213 213 - components/script/dom/webgl/webglrenderingcontext.rs:1128
+time servo def WebGLRenderingContext::send_command 1 10.49 12.11
+score servo self def WebGLRenderingContext::send_command 1 1 - components/script/dom/webgl/webglrenderingcontext.rs:604
+time servo ref WebGLRenderingContext::send_command 130 15.5 16.19
+score servo self ref WebGLRenderingContext::send_command 106 106 - components/script/dom/webgl/webglrenderingcontext.rs:1184
+time servo def LayoutDom::unsafe_get 1 10.37 9.57
+score servo self def LayoutDom::unsafe_get 1 1 - components/script/dom/bindings/root.rs:72
+time servo ref LayoutDom::unsafe_get 74 12.14 14.17
+score servo self ref LayoutDom::unsafe_get 72 72 - components/script/dom/characterdata/characterdata.rs:353
+time servo def HTMLInputElement::input_type 1 14.27 7.39
+score servo self def HTMLInputElement::input_type 1 1 - components/script/dom/html/form_controls/htmlinputelement.rs:301
+time servo ref HTMLInputElement::input_type 62 19.28 27.57
+score servo self ref HTMLInputElement::input_type 61 61 - components/script/dom/html/form_controls/htmlinputelement.rs:1036
+time servo def Document::window 1 12.83 12.61
+score servo self def Document::window 1 1 - components/script/dom/document/document.rs:1161
+time servo ref Document::window 87 8.55 13.35
+score servo self ref Document::window 56 56 - components/script/dom/document/document.rs:1215
+time servo def Handler::webview_id 1 9.88 7.82
+score servo self def Handler::webview_id 1 1 - components/webdriver_server/lib.rs:494
+time servo ref Handler::webview_id 53 11.37 9.35
+score servo self ref Handler::webview_id 53 53 - components/webdriver_server/lib.rs:1006
+time servo def Window::Document 1 9.48 6.61
+score servo self def Window::Document 1 1 - components/script/dom/window/window.rs:1652
+time servo ref Window::Document 76 12.35 13.44
+score servo self ref Window::Document 47 47 - components/script/dom/window/window.rs:1006
+time servo def ServoInner::get_webview_handle 1 8.52 11.61
+score servo self def ServoInner::get_webview_handle 1 1 - components/servo/servo.rs:316
+time servo ref ServoInner::get_webview_handle 45 10.72 12.47
+score servo self ref ServoInner::get_webview_handle 45 45 - components/servo/servo.rs:1000
+time servo def WebGLRenderingContext::validate_ownership 1 10.39 10.5
+score servo self def WebGLRenderingContext::validate_ownership 1 1 - components/script/dom/webgl/webglrenderingcontext.rs:723
+time servo ref WebGLRenderingContext::validate_ownership 45 8.36 7.97
+score servo self ref WebGLRenderingContext::validate_ownership 45 45 - components/script/dom/webgl/webglrenderingcontext.rs:1593
+time servo def Element::get_nullable_string_attribute 1 7.15 8.87
+score servo self def Element::get_nullable_string_attribute 1 1 - components/script/dom/element/attributes/accessors.rs:236
+time servo ref Element::get_nullable_string_attribute 44 8.99 14.62
+score servo self ref Element::get_nullable_string_attribute 44 44 - components/script/dom/element/element.rs:4899
+pool servo param 1347 3465
+time servo def DOMString::str 1 13.0 12.3
+score servo param def DOMString::str 1 1 - components/script_bindings/domstring.rs:498
+time servo ref DOMString::str 148 13.77 15.47
+score servo param ref DOMString::str 121 126 components/script/dom/execcommand/commands/backcolor.rs:28 components/script/dom/attributes/domstringmap.rs:75
+time servo def DOMString::traced 1 9.24 10.55
+score servo param def DOMString::traced 1 1 - components/script_bindings/domstring.rs:491
+time servo ref DOMString::traced 145 12.06 13.77
+score servo param ref DOMString::traced 104 104 - components/script/dom/audio/audiotrack.rs:39
+time servo def ClientRequest::reply_final 1 9.13 7.47
+score servo param def ClientRequest::reply_final 1 1 - components/devtools/protocol.rs:191
+time servo ref ClientRequest::reply_final 113 8.11 8.32
+score servo param ref ClientRequest::reply_final 89 89 - components/devtools/actors/breakpoint.rs:105
+score servo param def Document::window 1 1 - components/script/dom/document/document.rs:1161
+score servo param ref Document::window 30 31 components/script/dom/window/useractivation.rs:56 components/script/dom/document/document.rs:7826
+time servo def DOMString::clone 1 7.56 8.04
+score servo param def DOMString::clone 1 1 - components/script_bindings/domstring.rs:417
+time servo ref DOMString::clone 23 7.69 9.12
+score servo param ref DOMString::clone 15 30 components/script/dom/attributes/domstringmap.rs:171 components/script/dom/console.rs:1355
+time servo def DocumentCollection::find_document 1 8.02 8.15
+score servo param def DocumentCollection::find_document 1 1 - components/script/event_loop/document_collection.rs:38
+time servo ref DocumentCollection::find_document 32 10.02 11.2
+score servo param ref DocumentCollection::find_document 30 30 - components/script/event_loop/devtools.rs:1023
+score servo param def Window::Document 1 1 - components/script/dom/window/window.rs:1652
+score servo param ref Window::Document 28 29 components/script/dom/document/animation_manager.rs:312 components/script/dom/audio/audiocontext.rs:107
+time servo def RootedPromise::to_traced 1 12.19 14.76
+score servo param def RootedPromise::to_traced 1 2 components/script/dom/promise/promise.rs:67 components/script/dom/promise/promise.rs:84
+time servo ref RootedPromise::to_traced 28 11.3 17.92
+score servo param ref RootedPromise::to_traced 27 27 - components/script/dom/audio/baseaudiocontext.rs:198
+time servo def Selection::Collapse 1 11.27 11.21
+score servo param def Selection::Collapse 1 1 - components/script/dom/selection.rs:1079
+time servo ref Selection::Collapse 35 13.85 8.56
+score servo param ref Selection::Collapse 26 26 - components/script/dom/execcommand/commands/delete.rs:132
+time servo def Connection::execute 1 8.99 6.94
+score servo param def Connection::execute 1 1 - components/vedro/sql/lib.rs:103
+time servo ref Connection::execute 31 7.68 10.22
+score servo param ref Connection::execute 24 24 - components/storage/indexeddb/engines/sqlite.rs:235
+pool servo chain 47 288
+time servo def WebViewBuilder::delegate 1 7.07 9.68
+score servo chain def WebViewBuilder::delegate 1 1 - components/servo/webview.rs:1233
+time servo ref WebViewBuilder::delegate 77 6.96 9.18
+score servo chain ref WebViewBuilder::delegate 76 76 - components/servo/tests/accessibility.rs:1005
+time servo def RequestBuilder::method 1 8.22 9.42
+score servo chain def RequestBuilder::method 1 1 - components/shared/net/request.rs:636
+time servo ref RequestBuilder::method 52 13.83 11.68
+score servo chain ref RequestBuilder::method 52 52 - components/net/http_loader.rs:2635
+time servo def TracedDOMString::root 1 9.32 9.07
+score servo chain def TracedDOMString::root 1 1 - components/script_bindings/domstring.rs:561
+time servo ref TracedDOMString::root 32 13.86 13.66
+score servo chain ref TracedDOMString::root 32 32 - components/script/dom/css/csskeyframesrule.rs:195
+time servo def RequestBuilder::origin 1 14.05 19.78
+score servo chain def RequestBuilder::origin 1 1 - components/shared/net/request.rs:705
+time servo ref RequestBuilder::origin 25 18.47 24.2
+score servo chain ref RequestBuilder::origin 25 25 - components/net/tests/data_loader.rs:30
+score servo chain def DOMString::traced 1 1 - components/script_bindings/domstring.rs:491
+score servo chain ref DOMString::traced 12 22 components/script/dom/datatransfer/datatransfer.rs:60 components/script/dom/event/beforeunloadevent.rs:31
+time servo def RequestBuilder::pipeline_id 1 20.6 20.96
+score servo chain def RequestBuilder::pipeline_id 1 1 - components/shared/net/request.rs:722
+time servo ref RequestBuilder::pipeline_id 8 28.45 23.24
+score servo chain ref RequestBuilder::pipeline_id 8 8 - components/net/tests/http_cache.rs:130
+time servo def BoxFragment::with_baselines 1 20.67 15.06
+score servo chain def BoxFragment::with_baselines 1 1 - components/layout/fragment_tree/box_fragment.rs:292
+time servo ref BoxFragment::with_baselines 6 14.35 13.01
+score servo chain ref BoxFragment::with_baselines 6 6 - components/layout/flow/mod.rs:1487
+time servo def RequestBuilder::destination 1 16.99 17.95
+score servo chain def RequestBuilder::destination 1 1 - components/shared/net/request.rs:660
+time servo ref RequestBuilder::destination 6 15.82 17.37
+score servo chain ref RequestBuilder::destination 6 6 - components/fonts/font_context.rs:1379
+time servo def RequestBuilder::policy_container 1 17.84 15.25
+score servo chain def RequestBuilder::policy_container 1 1 - components/shared/net/request.rs:762
+time servo ref RequestBuilder::policy_container 5 18.56 17.56
+score servo chain ref RequestBuilder::policy_container 5 5 - components/net/tests/fetch.rs:1376
+time servo def WebViewBuilder::url 1 13.63 13.6
+score servo chain def WebViewBuilder::url 1 1 - components/servo/webview.rs:1239
+time servo ref WebViewBuilder::url 6 17.77 21.48
+score servo chain ref WebViewBuilder::url 5 5 - components/servo/examples/winit_minimal.rs:96
+time zellij def new 320 13.37 14.2
+time zellij ref new 12599 38.06 32.12
+pool zellij static 1067 10492
+time zellij def Text::from 0 16.38 18.74
+score zellij static def Text::from 0 4 zellij-tile/src/ui_components/text.rs:32 -
+time zellij ref Text::from 0 10.43 14.51
+score zellij static ref Text::from 0 578 default-plugins/about/src/active_component.rs:219 -
+time zellij def Position::new 1 16.37 12.61
+score zellij static def Position::new 1 1 - zellij-utils/src/position.rs:10
+time zellij ref Position::new 754 16.27 22.33
+score zellij static ref Position::new 543 543 - zellij-client/src/input_handler.rs:76
+time zellij def NewPanePlacement::default 1 13.35 10.93
+score zellij static def NewPanePlacement::default 1 1 - zellij-utils/src/data.rs:4987
+time zellij ref NewPanePlacement::default 310 17.41 19.91
+score zellij static ref NewPanePlacement::default 310 310 - zellij-server/src/plugins/zellij_exports.rs:2676
+time zellij def KittyImageStore::default 1 12.62 16.02
+score zellij static def KittyImageStore::default 1 1 - zellij-server/src/panes/kitty_graphics/store.rs:46
+time zellij ref KittyImageStore::default 260 21.76 18.14
+score zellij static ref KittyImageStore::default 260 260 - src/tests/e2e/remote_runner.rs:182
+time zellij def TestRunner::new 1 12.35 14.06
+score zellij static def TestRunner::new 1 1 - zellij-integration-tests/src/runner.rs:41
+time zellij ref TestRunner::new 242 16.63 19.47
+score zellij static ref TestRunner::new 241 241 - zellij-integration-tests/src/harness.rs:10
+time zellij def LinkHandler::new 1 19.66 24.5
+score zellij static def LinkHandler::new 1 1 - zellij-server/src/panes/link_handler.rs:19
+time zellij ref LinkHandler::new 231 17.48 23.52
+score zellij static ref LinkHandler::new 230 230 - src/tests/e2e/remote_runner.rs:179
+time zellij def Layout::from_kdl 1 22.27 18.63
+score zellij static def Layout::from_kdl 1 1 - zellij-utils/src/kdl/mod.rs:6172
+time zellij ref Layout::from_kdl 232 13.67 16.62
+score zellij static ref Layout::from_kdl 228 228 - zellij-server/src/plugins/zellij_exports.rs:2365
+time zellij def NotificationEnd::new 1 16.84 16.68
+score zellij static def NotificationEnd::new 1 1 - zellij-server/src/route.rs:168
+time zellij ref NotificationEnd::new 225 17.45 17.59
+score zellij static ref NotificationEnd::new 223 223 - zellij-server/src/plugins/zellij_exports.rs:2679
+time zellij def KeyWithModifier::new 1 14.32 17.05
+score zellij static def KeyWithModifier::new 1 1 - zellij-utils/src/data.rs:448
+time zellij ref KeyWithModifier::new 919 22.49 26.35
+score zellij static ref KeyWithModifier::new 213 213 - default-plugins/bars/src/click_actions.rs:196
+time zellij def Harness::new 3 19.42 19.98
+score zellij static def Harness::new 3 3 - zellij-server/src/output/unit/output_tests.rs:2417
+time zellij ref Harness::new 207 39.38 23.07
+score zellij static ref Harness::new 207 207 - zellij-server/src/output/unit/output_tests.rs:2542
+pool zellij self 3532 8414
+time zellij def Tab::set_force_render 1 22.5 19.2
+score zellij self def Tab::set_force_render 1 1 - zellij-server/src/tab/mod.rs:6122
+time zellij ref Tab::set_force_render 73 21.99 23.83
+score zellij self ref Tab::set_force_render 61 61 - zellij-server/src/tab/mod.rs:10031
+time zellij def Screen::get_active_tab 1 13.95 23.8
+score zellij self def Screen::get_active_tab 1 1 - zellij-server/src/screen.rs:6253
+time zellij ref Screen::get_active_tab 88 17.25 20.93
+score zellij self ref Screen::get_active_tab 56 56 - zellij-server/src/screen.rs:10111
+time zellij def TerminalPane::set_should_render 1 26.92 19.09
+score zellij self def TerminalPane::set_should_render 1 1 - zellij-server/src/panes/terminal_pane.rs:538
+time zellij ref TerminalPane::set_should_render 48 24.59 26.17
+score zellij self ref TerminalPane::set_should_render 47 47 - zellij-server/src/panes/terminal_pane.rs:1067
+time zellij def Screen::render 2 18.57 26.64
+score zellij self def Screen::render 2 2 - default-plugins/prompt/src/ui.rs:305
+time zellij ref Screen::render 235 17.19 25.34
+score zellij self ref Screen::render 46 46 - zellij-server/src/screen.rs:10216
+time zellij def Screen::log_and_report_session_state 1 29.54 19.66
+score zellij self def Screen::log_and_report_session_state 1 1 - zellij-server/src/screen.rs:7562
+time zellij ref Screen::log_and_report_session_state 164 29.66 23.59
+score zellij self ref Screen::log_and_report_session_state 42 42 - zellij-server/src/screen.rs:10172
+time zellij def State::show_error 1 24.42 36.06
+score zellij self def State::show_error 1 1 - default-plugins/session-manager/src/main.rs:2274
+time zellij ref State::show_error 34 17.94 19.91
+score zellij self ref State::show_error 34 34 - default-plugins/session-manager/src/main.rs:1431
+time zellij def Tab::dissolve_stack_lists_for_classic_mutation 1 21.68 16.57
+score zellij self def Tab::dissolve_stack_lists_for_classic_mutation 1 1 - zellij-server/src/tab/mod.rs:2071
+time zellij ref Tab::dissolve_stack_lists_for_classic_mutation 34 32.12 23.87
+score zellij self ref Tab::dissolve_stack_lists_for_classic_mutation 32 32 - zellij-server/src/tab/mod.rs:10024
+time zellij def Tab::get_pane_with_id_mut 1 20.71 18.48
+score zellij self def Tab::get_pane_with_id_mut 1 1 - zellij-server/src/tab/mod.rs:4753
+time zellij ref Tab::get_pane_with_id_mut 45 22.57 22.03
+score zellij self ref Tab::get_pane_with_id_mut 29 29 - zellij-server/src/tab/mod.rs:10002
+time zellij def TiledPaneGrid::get_pane_geom 1 18.74 19.52
+score zellij self def TiledPaneGrid::get_pane_geom 1 1 - zellij-server/src/panes/tiled_panes/tiled_pane_grid.rs:58
+time zellij ref TiledPaneGrid::get_pane_geom 30 19.99 22.86
+score zellij self ref TiledPaneGrid::get_pane_geom 27 27 - zellij-server/src/panes/tiled_panes/tiled_pane_grid.rs:116
+time zellij def Screen::get_active_tab_mut 1 21.23 16.31
+score zellij self def Screen::get_active_tab_mut 1 1 - zellij-server/src/screen.rs:6310
+time zellij ref Screen::get_active_tab_mut 104 19.14 23.84
+score zellij self ref Screen::get_active_tab_mut 26 26 - zellij-server/src/screen.rs:10136
+pool zellij param 745 2796
+time zellij def TestSession::send_stdin 1 21.26 22.03
+score zellij param def TestSession::send_stdin 1 1 - zellij-integration-tests/src/runner.rs:771
+time zellij ref TestSession::send_stdin 912 22.55 27.04
+score zellij param ref TestSession::send_stdin 258 258 - zellij-integration-tests/src/harness.rs:28
+time zellij def TestSession::wait_until 1 21.96 15.56
+score zellij param def TestSession::wait_until 1 1 - zellij-integration-tests/src/runner.rs:790
+time zellij ref TestSession::wait_until 835 21.64 23.12
+score zellij param ref TestSession::wait_until 203 203 - zellij-integration-tests/src/harness.rs:16
+time zellij def ThreadSenders::send_to_screen 1 15.19 17.91
+score zellij param def ThreadSenders::send_to_screen 1 1 - zellij-server/src/thread_bus.rs:44
+time zellij ref ThreadSenders::send_to_screen 196 16.94 23.56
+score zellij param ref ThreadSenders::send_to_screen 188 188 - zellij-server/src/lib.rs:6664
+time zellij def KeyWithModifier::has_no_modifiers 1 19.27 18.53
+score zellij param def KeyWithModifier::has_no_modifiers 1 1 - zellij-utils/src/data.rs:697
+time zellij ref KeyWithModifier::has_no_modifiers 168 21.12 19.47
+score zellij param ref KeyWithModifier::has_no_modifiers 167 167 - default-plugins/about/src/main.rs:453
+time zellij def GridSnapshot::lines 1 22.28 24.69
+score zellij param def GridSnapshot::lines 1 1 - zellij-integration-tests/src/client_screen.rs:466
+time zellij ref GridSnapshot::lines 95 20.34 19.24
+score zellij param ref GridSnapshot::lines 74 74 - zellij-integration-tests/src/inbox.rs:102
+time zellij def WidgetState::flag 1 25.85 21.14
+score zellij param def WidgetState::flag 1 1 - zellij-server/src/ui/components/widget_common.rs:29
+time zellij ref WidgetState::flag 49 25.16 17.28
+score zellij param ref WidgetState::flag 49 49 - zellij-server/src/ui/components/button.rs:22
+time zellij def KeyWithModifier::has_modifiers 1 17.01 22.5
+score zellij param def KeyWithModifier::has_modifiers 1 1 - zellij-utils/src/data.rs:700
+time zellij ref KeyWithModifier::has_modifiers 39 37.84 36.37
+score zellij param ref KeyWithModifier::has_modifiers 39 39 - default-plugins/about/src/main.rs:521
+time zellij def TestSession::expect_pty_spawn 1 17.69 19.93
+score zellij param def TestSession::expect_pty_spawn 1 1 - zellij-integration-tests/src/runner.rs:763
+time zellij ref TestSession::expect_pty_spawn 87 27.25 32.47
+score zellij param ref TestSession::expect_pty_spawn 33 33 - zellij-integration-tests/src/harness.rs:14
+time zellij def Rng::below 4 24.17 30.82
+score zellij param def Rng::below 4 4 - zellij-server/examples/vt_throughput.rs:61
+time zellij ref Rng::below 34 25.05 27.28
+score zellij param ref Rng::below 31 31 - zellij-server/examples/vt_throughput.rs:101
+time zellij def Canvas::fill 1 16.91 21.99
+score zellij param def Canvas::fill 1 1 - zellij-terminal/src/render/sprites.rs:65
+time zellij ref Canvas::fill 27 26.38 24.09
+score zellij param ref Canvas::fill 27 27 - zellij-terminal/src/render/sprites.rs:142
+pool zellij chain 242 1467
+time zellij def Text::color_range 1 19.38 16.87
+score zellij chain def Text::color_range 1 1 - zellij-tile/src/ui_components/text.rs:334
+time zellij ref Text::color_range 239 20.18 20.87
+score zellij chain ref Text::color_range 183 186 default-plugins/bars/src/painting.rs:240 default-plugins/about/src/main.rs:569
+time zellij def TestRunner::with_config 1 13.53 17.39
+score zellij chain def TestRunner::with_config 1 1 - zellij-integration-tests/src/runner.rs:73
+time zellij ref TestRunner::with_config 173 19.41 18.2
+score zellij chain ref TestRunner::with_config 146 146 - zellij-integration-tests/src/inbox.rs:58
+time zellij def Text::color_all 1 15.92 14.91
+score zellij chain def Text::color_all 1 1 - zellij-tile/src/ui_components/text.rs:360
+time zellij ref Text::color_all 65 19.2 20.77
+score zellij chain ref Text::color_all 57 57 - default-plugins/bars/src/compact_bar/line.rs:611
+time zellij def Text::dim_all 1 15.4 18.78
+score zellij chain def Text::dim_all 1 1 - zellij-tile/src/ui_components/text.rs:137
+time zellij ref Text::dim_all 60 22.29 12.76
+score zellij chain ref Text::dim_all 52 52 - default-plugins/configuration/src/keys_screen.rs:1005
+time zellij def PaintStyle::fg 1 15.72 15.61
+score zellij chain def PaintStyle::fg 1 1 - default-plugins/bars/src/painting.rs:43
+time zellij ref PaintStyle::fg 51 10.82 13.08
+score zellij chain ref PaintStyle::fg 51 51 - default-plugins/bars/src/compact_bar/line.rs:397
+time zellij def KeyWithModifier::with_ctrl_modifier 1 11.21 9.98
+score zellij chain def KeyWithModifier::with_ctrl_modifier 1 1 - zellij-utils/src/data.rs:468
+time zellij ref KeyWithModifier::with_ctrl_modifier 50 10.78 10.97
+score zellij chain ref KeyWithModifier::with_ctrl_modifier 49 49 - default-plugins/bars/src/click_actions.rs:196
+time zellij def Scene::with 1 9.42 8.63
+score zellij chain def Scene::with 1 1 - default-plugins/bars/src/render_tests/fixtures.rs:267
+time zellij ref Scene::with 42 13.21 13.68
+score zellij chain ref Scene::with 42 42 - default-plugins/bars/src/render_tests/compact_bar.rs:188
+time zellij def TestRunner::skip_concurrency_slot 1 11.49 11.64
+score zellij chain def TestRunner::skip_concurrency_slot 1 1 - zellij-integration-tests/src/runner.rs:111
+time zellij ref TestRunner::skip_concurrency_slot 35 12.71 12.02
+score zellij chain ref TestRunner::skip_concurrency_slot 33 33 - zellij-integration-tests/tests/app_panel.rs:1016
+time zellij def Text::color_substring 1 7.91 12.31
+score zellij chain def Text::color_substring 1 1 - zellij-tile/src/ui_components/text.rs:353
+time zellij ref Text::color_substring 43 9.08 10.92
+score zellij chain ref Text::color_substring 31 31 - default-plugins/about/src/onboarding.rs:153
+time zellij def KeyWithModifier::with_alt_modifier 1 11.02 10.96
+score zellij chain def KeyWithModifier::with_alt_modifier 1 1 - zellij-utils/src/data.rs:464
+time zellij ref KeyWithModifier::with_alt_modifier 29 11.01 12.89
+score zellij chain ref KeyWithModifier::with_alt_modifier 29 29 - default-plugins/bars/src/status_bar/one_line_ui.rs:1915
+time zed def new 1244 8.56 11.88
+time zed ref new 40656 45.56 42.09
+pool zed static 2639 35267
+time zed def FakeFs::new 1 12.83 12.63
+score zed static def FakeFs::new 1 1 - crates/fs/src/fs.rs:2112
+time zed ref FakeFs::new 2107 15.06 16.67
+score zed static ref FakeFs::new 1940 1940 - crates/acp_thread/src/acp_thread.rs:10461
+time zed def Project::test 1 12.22 11.63
+score zed static def Project::test 1 1 - crates/project/src/project.rs:2194
+time zed ref Project::test 2061 14.41 16.83
+score zed static ref Project::test 1876 1876 - crates/acp_thread/src/acp_thread.rs:10461
+time zed def Point::new 2 11.03 12.75
+score zed static def Point::new 2 2 - crates/rope/src/point.rs:26
+time zed ref Point::new 2567 15.88 16.98
+score zed static ref Point::new 1673 1673 - crates/acp_thread/src/acp_thread.rs:2027
+time zed def Label::new 1 13.23 12.95
+score zed static def Label::new 1 1 - crates/ui/src/components/label/label.rs:53
+time zed ref Label::new 1193 13.95 19.04
+score zed static ref Label::new 1088 1088 - crates/acp_tools/src/acp_tools.rs:458
+time zed def PathBuf::from 0 13.73 11.84
+score zed static def PathBuf::from 0 3 crates/fs/src/fs.rs:98 -
+time zed ref PathBuf::from 0 13.31 16.24
+score zed static ref PathBuf::from 0 1027 crates/acp_thread/src/acp_thread.rs:11858 -
+time zed def MultiWorkspace::test_new 1 12.21 10.85
+score zed static def MultiWorkspace::test_new 1 1 - crates/workspace/src/multi_workspace.rs:1753
+time zed ref MultiWorkspace::test_new 869 13.43 18.02
+score zed static ref MultiWorkspace::test_new 842 842 - crates/agent_ui/src/agent_diff.rs:1918
+time zed def Icon::new 1 11.85 11.22
+score zed static def Icon::new 1 1 - crates/ui/src/components/icon.rs:159
+time zed ref Icon::new 587 13.94 16.52
+score zed static ref Icon::new 553 553 - crates/acp_tools/src/acp_tools.rs:447
+time zed def Arc::from 0 10.35 10.5
+score zed static def Arc::from 0 4 crates/path/src/abs_path.rs:113 -
+time zed ref Arc::from 0 14.6 11.59
+score zed static ref Arc::from 0 486 crates/acp_thread/src/acp_thread.rs:24119 -
+time zed def Buffer::local 1 12.14 12.81
+score zed static def Buffer::local 1 1 - crates/language/src/buffer.rs:977
+time zed ref Buffer::local 493 13.3 15.39
+score zed static ref Buffer::local 435 435 - crates/acp_thread/src/acp_thread.rs:18504
+time zed def SharedString::from 0 12.95 12.66
+score zed static def SharedString::from 0 7 crates/dap/src/adapters.rs:87 -
+time zed ref SharedString::from 0 12.97 17.53
+score zed static ref SharedString::from 0 426 crates/acp_thread/src/acp_thread.rs:118 -
+pool zed self 5418 13471
+time zed def Editor::change_selections 2 12.92 15.55
+score zed self def Editor::change_selections 2 2 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:2797
+time zed ref Editor::change_selections 263 14.99 17.85
+score zed self ref Editor::change_selections 180 180 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:10477
+time zed def Vim::update_editor 1 12.19 11.87
+score zed self def Vim::update_editor 1 1 - crates/vim/src/vim.rs:1646
+time zed ref Vim::update_editor 131 13.71 12.69
+score zed self ref Vim::update_editor 126 126 - crates/vim/src/change_list.rs:34
+time zed def Editor::hide_mouse_cursor 1 10.0 12.31
+score zed self def Editor::hide_mouse_cursor 1 1 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:2022
+time zed ref Editor::hide_mouse_cursor 106 11.11 11.39
+score zed self ref Editor::hide_mouse_cursor 106 106 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:10104
+time zed def Editor::buffer 2 12.3 11.51
+score zed self def Editor::buffer 2 2 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:2180
+time zed ref Editor::buffer 188 14.66 14.88
+score zed self ref Editor::buffer 98 98 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:13539
+time zed def Entity::read 1 13.58 11.17
+score zed self def Entity::read 1 1 - tooling/lints/test_fixture/gpui/src/lib.rs:58
+time zed ref Entity::read 0 13.85 18.74
+score zed self ref Entity::read 0 89 crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:19262 -
+time zed def Editor::display_snapshot 1 11.99 11.57
+score zed self def Editor::display_snapshot 1 1 - crates/editor/src/editor.rs:2743
+time zed ref Editor::display_snapshot 115 11.84 15.8
+score zed self ref Editor::display_snapshot 84 84 - crates/editor/src/bookmarks.rs:134
+time zed def Editor::read_only 2 15.15 11.95
+score zed self def Editor::read_only 2 2 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:2406
+time zed ref Editor::read_only 87 13.13 14.78
+score zed self ref Editor::read_only 84 84 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:10606
+time zed def Editor::transact 2 12.63 12.26
+score zed self def Editor::transact 2 2 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:15195
+time zed ref Editor::transact 86 12.72 13.01
+score zed self ref Editor::transact 84 84 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:10084
+time zed def Entity::update 1 15.0 14.91
+score zed self def Entity::update 1 1 - tooling/lints/test_fixture/gpui/src/lib.rs:50
+time zed ref Entity::update 1 21.26 19.85
+score zed self ref Entity::update 0 74 crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:19423 -
+time zed def VsCodeSettings::read_bool 1 11.74 12.4
+score zed self def VsCodeSettings::read_bool 1 1 - crates/settings/src/vscode_import.rs:111
+time zed ref VsCodeSettings::read_bool 61 12.93 12.18
+score zed self ref VsCodeSettings::read_bool 61 61 - crates/settings/src/vscode_import.rs:1088
+pool zed param 1516 5515
+time zed def App::theme 1 17.86 15.01
+score zed param def App::theme 1 1 - crates/theme/src/theme.rs:154
+time zed ref App::theme 572 19.48 16.18
+score zed param ref App::theme 564 583 crates/debugger_ui/src/session/running/console.rs:225 crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:21178
+time zed def DisplaySnapshot::buffer_snapshot 1 8.92 8.23
+score zed param def DisplaySnapshot::buffer_snapshot 1 1 - crates/editor/src/display_map.rs:1627
+time zed ref DisplaySnapshot::buffer_snapshot 211 12.16 12.31
+score zed param ref DisplaySnapshot::buffer_snapshot 181 181 - crates/editor/src/columnar_selection.rs:2343
+time zed def Workspace::project 1 7.63 7.25
+score zed param def Workspace::project 1 1 - crates/workspace/src/workspace.rs:3057
+time zed ref Workspace::project 183 9.31 11.34
+score zed param ref Workspace::project 116 124 crates/editor/src/bookmarks.rs:380 crates/activity_indicator/src/activity_indicator.rs:96
+time zed def AnyProtoClient::add_entity_request_handler 1 9.0 9.42
+score zed param def AnyProtoClient::add_entity_request_handler 1 1 - crates/rpc/src/proto_client.rs:488
+time zed ref AnyProtoClient::add_entity_request_handler 123 11.49 12.45
+score zed param ref AnyProtoClient::add_entity_request_handler 115 115 - crates/project/src/agent_server_store.rs:291
+time zed def DisplaySnapshot::clip_point 1 12.02 10.66
+score zed param def DisplaySnapshot::clip_point 1 1 - crates/editor/src/display_map.rs:2148
+time zed ref DisplaySnapshot::clip_point 66 16.54 15.79
+score zed param ref DisplaySnapshot::clip_point 63 63 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:3228
+time zed def Workspace::register_action 1 13.21 11.69
+score zed param def Workspace::register_action 1 1 - crates/workspace/src/workspace.rs:9005
+time zed ref Workspace::register_action 200 13.14 15.55
+score zed param ref Workspace::register_action 58 58 - crates/agent_ui/src/agent_configuration/manage_profiles_modal.rs:123
+time zed def Workspace::weak_handle 1 12.18 13.64
+score zed param def Workspace::weak_handle 1 1 - crates/workspace/src/workspace.rs:2599
+time zed ref Workspace::weak_handle 62 13.07 13.43
+score zed param ref Workspace::weak_handle 58 58 - crates/agent_ui/src/agent_diff.rs:1813
+time zed def DisplayPoint::row 1 13.91 12.31
+score zed param def DisplayPoint::row 1 1 - crates/editor/src/display_map.rs:2649
+time zed ref DisplayPoint::row 90 16.76 16.68
+score zed param ref DisplayPoint::row 53 53 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:18637
+time zed def DisplayPoint::to_point 1 13.48 12.43
+score zed param def DisplayPoint::to_point 1 1 - crates/editor/src/display_map.rs:2665
+time zed ref DisplayPoint::to_point 80 13.99 13.7
+score zed param ref DisplayPoint::to_point 45 48 crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:2980 crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:3073
+score zed param def Editor::buffer 2 2 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:2180
+score zed param ref Editor::buffer 36 48 crates/editor/src/emmet_ext.rs:374 crates/agent_ui/src/agent_diff.rs:1513
+pool zed chain 393 3886
+time zed def Label::size 1 12.39 13.5
+score zed chain def Label::size 1 1 - crates/ui/src/components/label/label.rs:147
+time zed ref Label::size 442 15.7 18.66
+score zed chain ref Label::size 442 442 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:7903
+time zed def Icon::size 1 14.0 13.04
+score zed chain def Icon::size 1 1 - crates/ui/src/components/icon.rs:212
+time zed ref Icon::size 342 16.41 17.93
+score zed chain ref Icon::size 342 349 crates/agent_ui/src/ui/mention_crease.rs:124 crates/activity_indicator/src/activity_indicator.rs:766
+time zed def Label::color 1 12.92 13.31
+score zed chain def Label::color 1 1 - crates/ui/src/components/label/label.rs:190
+time zed ref Label::color 257 17.65 17.01
+score zed chain ref Label::color 257 257 - crates/agent/src/tools/evals/fixtures/disable_cursor_blinking/before.rs:8197
+time zed def IconButton::icon_size 1 12.97 11.11
+score zed chain def IconButton::icon_size 1 1 - crates/ui/src/components/button/icon_button.rs:85
+time zed ref IconButton::icon_size 198 14.43 17.2
+score zed chain ref IconButton::icon_size 198 198 - crates/acp_tools/src/acp_tools.rs:737
+time zed def Icon::color 1 14.25 12.77
+score zed chain def Icon::color 1 1 - crates/ui/src/components/icon.rs:207
+time zed ref Icon::color 155 15.15 17.71
+score zed chain ref Icon::color 155 170 crates/agent_ui/src/agent_panel.rs:6212 crates/acp_tools/src/acp_tools.rs:448
+time zed def Buffer::with_language 1 13.38 13.01
+score zed chain def Buffer::with_language 1 1 - crates/language/src/buffer.rs:1117
+time zed ref Buffer::with_language 91 13.84 17.61
+score zed chain ref Buffer::with_language 91 126 crates/edit_prediction_context/src/edit_prediction_context_tests.rs:292 crates/benchmarks/benches/editor_render.rs:400
+time zed def Button::label_size 1 14.07 15.59
+score zed chain def Button::label_size 1 1 - crates/ui/src/components/button/button.rs:176
+time zed ref Button::label_size 86 10.75 13.5
+score zed chain ref Button::label_size 86 86 - crates/activity_indicator/src/activity_indicator.rs:760
+time zed def Button::style 1 10.16 10.13
+score zed chain def Button::style 1 1 - crates/ui/src/components/button/button.rs:383
+time zed ref Button::style 85 13.85 15.58
+score zed chain ref Button::style 82 83 crates/settings_ui/src/settings_ui.rs:532 crates/agent_ui/src/agent_configuration/configure_context_server_modal.rs:1050
+time zed def ListItem::inset 1 10.55 9.76
+score zed chain def ListItem::inset 1 1 - crates/ui/src/components/list/list_item.rs:198
+time zed ref ListItem::inset 64 13.16 13.33
+score zed chain ref ListItem::inset 63 63 - crates/agent_ui/src/agent_configuration/tool_picker.rs:377
+time zed def Button::key_binding 1 12.54 14.34
+score zed chain def Button::key_binding 1 1 - crates/ui/src/components/button/button.rs:210
+time zed ref Button::key_binding 59 14.3 15.68
+score zed chain ref Button::key_binding 59 59 - crates/agent_ui/src/agent_configuration/configure_context_server_modal.rs:919
+time coreutils def new 173 9.48 12.44
+time coreutils ref new 6055 17.36 18.1
+pool coreutils static 347 3215
+time coreutils def TestScenario::new 1 11.96 11.32
+score coreutils static def TestScenario::new 1 1 - tests/uutests/src/lib/util.rs:1552
+time coreutils ref TestScenario::new 1501 12.8 12.88
+score coreutils static ref TestScenario::new 1499 1499 - tests/by-util/test_b2sum.rs:115
+time coreutils def USimpleError::new 1 9.9 9.69
+score coreutils static def USimpleError::new 1 1 - src/uucore/src/lib/mods/error.rs:318
+time coreutils ref USimpleError::new 253 10.2 12.52
+score coreutils static ref USimpleError::new 235 235 - src/uu/arch/src/arch.rs:17
+time coreutils def UUsageError::new 1 11.87 14.22
+score coreutils static def UUsageError::new 1 1 - src/uucore/src/lib/mods/error.rs:355
+time coreutils ref UUsageError::new 81 12.11 15.86
+score coreutils static ref UUsageError::new 77 77 - src/uu/base32/src/base_common.rs:58
+time coreutils def DirFd::open 1 11.76 12.15
+score coreutils static def DirFd::open 1 1 - src/uucore/src/lib/features/safe_traversal.rs:260
+time coreutils ref DirFd::open 51 12.67 14.02
+score coreutils static ref DirFd::open 50 50 - src/uu/chmod/src/chmod.rs:705
+time coreutils def Flag::new 1 11.37 12.08
+score coreutils static def Flag::new 1 1 - src/uu/stty/src/stty.rs:79
+time coreutils ref Flag::new 49 10.34 9.48
+score coreutils static ref Flag::new 49 49 - src/uu/stty/src/flags.rs:106
+time coreutils def ShortcutValueParser::new 1 11.48 10.52
+score coreutils static def ShortcutValueParser::new 1 1 - src/uucore/src/lib/features/parser/shortcut_value_parser.rs:26
+time coreutils ref ShortcutValueParser::new 36 12.86 13.64
+score coreutils static ref ShortcutValueParser::new 36 37 src/uu/ls/src/ls.rs:160 src/uu/cp/src/cp.rs:691
+time coreutils def Value::from 0 11.5 10.11
+score coreutils static def Value::from 0 11 src/uu/uptime/src/json.rs:19 -
+time coreutils ref Value::from 0 11.77 13.42
+score coreutils static ref Value::from 0 33 src/uu/checksum_common/src/json.rs:76 -
+time coreutils def FileInformation::from_path 1 9.54 13.66
+score coreutils static def FileInformation::from_path 1 1 - src/uucore/src/lib/features/fs.rs:100
+time coreutils ref FileInformation::from_path 33 12.0 14.3
+score coreutils static ref FileInformation::from_path 32 32 - src/uu/chmod/src/chmod.rs:645
+time coreutils def RandomFile::new 1 10.66 12.43
+score coreutils static def RandomFile::new 1 1 - tests/by-util/test_split.rs:89
+time coreutils ref RandomFile::new 31 10.69 13.21
+score coreutils static ref RandomFile::new 31 31 - tests/by-util/test_split.rs:1475
+time coreutils def Target::new 2 9.06 12.23
+score coreutils static def Target::new 2 2 - tests/by-util/test_env.rs:38
+time coreutils ref Target::new 31 9.7 10.07
+score coreutils static ref Target::new 31 31 - tests/by-util/test_env.rs:1204
+pool coreutils self 423 882
+time coreutils def Parser::arg 1 10.57 9.63
+score coreutils self def Parser::arg 1 1 - src/uu/test/src/parser.rs:208
+time coreutils ref Parser::arg 44 11.73 12.81
+score coreutils self ref Parser::arg 44 44 - src/uu/test/src/parser.rs:232
+time coreutils def AtPath::plus 1 12.2 12.29
+score coreutils self def AtPath::plus 1 1 - tests/uutests/src/lib/util.rs:1201
+time coreutils ref AtPath::plus 46 12.34 14.18
+score coreutils self ref AtPath::plus 36 36 - tests/uutests/src/lib/util.rs:1207
+time coreutils def StyleManager::has_indicator_style 1 11.66 11.75
+score coreutils self def StyleManager::has_indicator_style 1 1 - src/uu/ls/src/colors.rs:291
+time coreutils ref StyleManager::has_indicator_style 30 12.69 14.32
+score coreutils self ref StyleManager::has_indicator_style 30 30 - src/uu/ls/src/colors.rs:297
+time coreutils def SplitIterator::skip_one 1 10.52 12.9
+score coreutils self def SplitIterator::skip_one 1 1 - src/uu/env/src/split_iterator.rs:66
+time coreutils ref SplitIterator::skip_one 18 12.1 14.14
+score coreutils self ref SplitIterator::skip_one 18 18 - src/uu/env/src/split_iterator.rs:116
+time coreutils def Chmoder::report_failure 1 10.77 11.78
+score coreutils self def Chmoder::report_failure 1 1 - src/uu/chmod/src/chmod.rs:477
+time coreutils ref Chmoder::report_failure 13 11.47 15.05
+score coreutils self ref Chmoder::report_failure 13 13 - src/uu/chmod/src/chmod.rs:1064
+time coreutils def SplitIterator::get_current_char 1 12.12 12.65
+score coreutils self def SplitIterator::get_current_char 1 1 - src/uu/env/src/split_iterator.rs:77
+time coreutils ref SplitIterator::get_current_char 9 13.62 11.36
+score coreutils self ref SplitIterator::get_current_char 9 9 - src/uu/env/src/split_iterator.rs:143
+time coreutils def SplitWriter::writeln 1 10.31 9.16
+score coreutils self def SplitWriter::writeln 1 1 - src/uu/csplit/src/csplit.rs:308
+time coreutils ref SplitWriter::writeln 11 12.94 10.54
+score coreutils self ref SplitWriter::writeln 9 9 - src/uu/csplit/src/csplit.rs:404
+time coreutils def StyleManager::reset 1 12.89 13.64
+score coreutils self def StyleManager::reset 1 1 - src/uu/ls/src/colors.rs:196
+time coreutils ref StyleManager::reset 8 10.73 13.22
+score coreutils self ref StyleManager::reset 8 8 - src/uu/ls/src/colors.rs:121
+time coreutils def Chmoder::report_not_accessed 1 11.91 11.74
+score coreutils self def Chmoder::report_not_accessed 1 1 - src/uu/chmod/src/chmod.rs:494
+time coreutils ref Chmoder::report_not_accessed 7 10.01 11.34
+score coreutils self ref Chmoder::report_not_accessed 7 7 - src/uu/chmod/src/chmod.rs:489
+time coreutils def PathData::metadata 1 11.77 11.42
+score coreutils self def PathData::metadata 1 2 src/uu/ls/src/ls.rs:1009 src/uu/ls/src/ls.rs:906
+time coreutils ref PathData::metadata 23 9.35 8.69
+score coreutils self ref PathData::metadata 7 7 - src/uu/ls/src/ls.rs:1010
+pool coreutils param 203 438
+time coreutils def PathData::path 1 6.22 8.58
+score coreutils param def PathData::path 1 2 src/uu/ls/src/ls.rs:1012 src/uu/ls/src/ls.rs:981
+time coreutils ref PathData::path 20 13.05 11.46
+score coreutils param ref PathData::path 16 16 - src/uu/ls/src/colors.rs:130
+time coreutils def Metadata::len 1 9.13 10.35
+score coreutils param def Metadata::len 1 1 - src/uucore/src/lib/features/safe_traversal.rs:969
+time coreutils ref Metadata::len 1 12.57 11.23
+score coreutils param ref Metadata::len 0 12 src/uu/head/src/head.rs:409 -
+time coreutils def Options::dereference 1 11.87 10.97
+score coreutils param def Options::dereference 1 1 - src/uu/cp/src/cp.rs:1343
+time coreutils ref Options::dereference 12 11.06 11.27
+score coreutils param ref Options::dereference 12 12 - src/uu/cp/src/copydir.rs:355
+time coreutils def TestScenario::ccmd 1 9.81 12.07
+score coreutils param def TestScenario::ccmd 1 1 - tests/uutests/src/lib/util.rs:1630
+time coreutils ref TestScenario::ccmd 138 11.37 11.83
+score coreutils param ref TestScenario::ccmd 11 11 - tests/by-util/test_ls.rs:1550
+score coreutils param def PathData::metadata 1 2 src/uu/ls/src/ls.rs:1009 src/uu/ls/src/ls.rs:906
+score coreutils param ref PathData::metadata 10 10 - src/uu/ls/src/colors.rs:336
+time coreutils def Metadata::file_type 1 10.84 10.41
+score coreutils param def Metadata::file_type 1 1 - src/uucore/src/lib/features/safe_traversal.rs:936
+time coreutils ref Metadata::file_type 4 10.83 12.51
+score coreutils param ref Metadata::file_type 0 8 src/uu/cp/src/cp.rs:3067 -
+time coreutils def Metadata::rdev 1 11.1 9.37
+score coreutils param def Metadata::rdev 1 1 - src/uucore/src/lib/features/safe_traversal.rs:1039
+time coreutils ref Metadata::rdev 0 11.93 11.72
+score coreutils param ref Metadata::rdev 0 8 src/uu/cp/src/cp.rs:3253 -
+time coreutils def SymlinkBehavior::should_follow 1 11.98 13.92
+score coreutils param def SymlinkBehavior::should_follow 1 1 - src/uucore/src/lib/features/safe_traversal.rs:59
+time coreutils ref SymlinkBehavior::should_follow 8 10.42 11.37
+score coreutils param ref SymlinkBehavior::should_follow 8 8 - src/uucore/src/lib/features/safe_traversal.rs:188
+time coreutils def DirFd::open_subdir 1 10.85 11.85
+score coreutils param def DirFd::open_subdir 1 1 - src/uucore/src/lib/features/safe_traversal.rs:317
+time coreutils ref DirFd::open_subdir 10 10.02 11.22
+score coreutils param ref DirFd::open_subdir 7 7 - src/uu/chmod/src/chmod.rs:854
+time coreutils def LineReader::read_line 1 10.86 10.12
+score coreutils param def LineReader::read_line 1 1 - src/uu/comm/src/comm.rs:113
+time coreutils ref LineReader::read_line 6 11.35 10.27
+score coreutils param ref LineReader::read_line 6 6 - src/uu/comm/src/comm.rs:206
+pool coreutils chain 28 140
+time coreutils def TestScenario::ucmd 1 10.96 9.97
+score coreutils chain def TestScenario::ucmd 1 1 - tests/uutests/src/lib/util.rs:1578
+time coreutils ref TestScenario::ucmd 2474 13.7 16.04
+score coreutils chain ref TestScenario::ucmd 26 26 - tests/by-util/test_cp.rs:4027
+time coreutils def RandomFile::add_lines 1 11.08 10.78
+score coreutils chain def RandomFile::add_lines 1 1 - tests/by-util/test_split.rs:116
+time coreutils ref RandomFile::add_lines 24 10.27 10.14
+score coreutils chain ref RandomFile::add_lines 24 24 - tests/by-util/test_split.rs:1475
+time coreutils def Flag::sane 1 9.99 11.32
+score coreutils chain def Flag::sane 1 1 - src/uu/stty/src/stty.rs:104
+time coreutils ref Flag::sane 24 11.56 12.34
+score coreutils chain ref Flag::sane 23 23 - src/uu/stty/src/flags.rs:113
+time coreutils def Parser::parse 3 9.61 11.01
+score coreutils chain def Parser::parse 3 3 - src/uu/dd/src/parseargs/unit_tests.rs:21
+time coreutils ref Parser::parse 14 13.32 14.88
+score coreutils chain ref Parser::parse 12 12 - src/uu/dd/src/dd.rs:1852
+time coreutils def RandomFile::add_bytes 1 13.03 13.99
+score coreutils chain def RandomFile::add_bytes 1 1 - tests/by-util/test_split.rs:95
+time coreutils ref RandomFile::add_bytes 6 12.66 12.77
+score coreutils chain ref RandomFile::add_bytes 6 6 - tests/by-util/test_split.rs:172
+time coreutils def SourceLine::report_colored 1 11.97 13.09
+score coreutils chain def SourceLine::report_colored 1 1 - src/uucore/src/lib/features/diagnostics.rs:852
+time coreutils ref SourceLine::report_colored 6 10.63 12.22
+score coreutils chain ref SourceLine::report_colored 5 5 - src/uucore/src/lib/features/diagnostics.rs:1007
+time coreutils def TestPagerBuilder::lines 1 10.74 12.81
+score coreutils chain def TestPagerBuilder::lines 1 1 - src/uu/more/src/more.rs:977
+time coreutils ref TestPagerBuilder::lines 5 11.31 12.95
+score coreutils chain ref TestPagerBuilder::lines 5 5 - src/uu/more/src/more.rs:1014
+time coreutils def Localizer::with_fallback 1 12.37 11.75
+score coreutils chain def Localizer::with_fallback 1 1 - src/uucore/src/lib/mods/locale.rs:83
+time coreutils ref Localizer::with_fallback 4 12.43 9.85
+score coreutils chain ref Localizer::with_fallback 4 4 - src/uucore/src/lib/mods/locale.rs:1022
+time coreutils def TestPagerBuilder::from_line 1 10.42 9.85
+score coreutils chain def TestPagerBuilder::from_line 1 1 - src/uu/more/src/more.rs:983
+time coreutils ref TestPagerBuilder::from_line 4 10.73 11.7
+score coreutils chain ref TestPagerBuilder::from_line 4 4 - src/uu/more/src/more.rs:1044
+time coreutils def EscapedChar::hide_control 1 11.51 9.01
+score coreutils chain def EscapedChar::hide_control 1 1 - src/uucore/src/lib/features/quoting_style/escaped_char.rs:162
+time coreutils ref EscapedChar::hide_control 0 14.07 15.24
+score coreutils chain ref EscapedChar::hide_control 0 3 src/uucore/src/lib/features/quoting_style/c_quoter.rs:139 -
+time retis def new 74 10.36 10.87
+time retis ref new 375 12.45 12.53
+pool retis static 108 308
+time retis def Symbol::from_name 1 10.11 10.24
+score retis static def Symbol::from_name 1 1 - retis/src/core/kernel/symbol.rs:37
+time retis ref Symbol::from_name 34 11.65 14.39
+score retis static ref Symbol::from_name 29 29 - retis/src/collect/collector/nft/nft.rs:133
+time retis def KernelVersionReq::parse 1 11.11 10.5
+score retis static def KernelVersionReq::parse 1 1 - retis/src/core/inspect/kernel_version.rs:95
+time retis ref KernelVersionReq::parse 25 10.98 11.58
+score retis static ref KernelVersionReq::parse 25 25 - retis/src/collect/collector/skb_drop/skb_drop.rs:55
+time retis def Hook::from 1 12.15 11.96
+score retis static def Hook::from 1 1 - retis/src/core/probe/probe.rs:246
+time retis ref Hook::from 29 9.86 10.36
+score retis static ref Hook::from 24 24 - retis/src/collect/collector/ct/ct.rs:53
+time retis def TimeSpec::new 1 12.41 10.0
+score retis static def TimeSpec::new 1 1 - retis-events/src/helpers/time.rs:20
+time retis ref TimeSpec::new 13 11.77 10.75
+score retis static ref TimeSpec::new 13 13 - retis-events/src/helpers/time.rs:120
+time retis def Probe::kprobe 1 11.38 11.69
+score retis static def Probe::kprobe 1 1 - retis/src/core/probe/probe.rs:71
+time retis ref Probe::kprobe 10 12.67 13.08
+score retis static ref Probe::kprobe 10 10 - retis/src/collect/collector/nft/nft.rs:216
+time retis def DisplayFormat::new 1 11.59 11.2
+score retis static def DisplayFormat::new 1 1 - retis-events/src/display.rs:32
+time retis ref DisplayFormat::new 12 10.59 13.97
+score retis static ref DisplayFormat::new 7 7 - retis/src/benchmark/events_output.rs:27
+time retis def Probe::kretprobe 1 11.15 13.63
+score retis static def Probe::kretprobe 1 1 - retis/src/core/probe/probe.rs:80
+time retis ref Probe::kretprobe 7 10.11 12.1
+score retis static ref Probe::kretprobe 7 7 - retis/src/collect/collector/ovs/ovs.rs:318
+time retis def Process::from_pid 1 11.32 12.31
+score retis static def Process::from_pid 1 1 - retis/src/core/user/proc.rs:306
+time retis ref Process::from_pid 9 12.32 13.83
+score retis static ref Process::from_pid 7 7 - retis/src/core/probe/manager.rs:644
+time retis def PrintEvent::new 1 12.08 12.7
+score retis static def PrintEvent::new 1 1 - retis/src/process/display.rs:23
+time retis ref PrintEvent::new 6 12.45 11.47
+score retis static ref PrintEvent::new 6 6 - retis/src/benchmark/events_output.rs:25
+time retis def PrintSeries::new 1 7.63 6.65
+score retis static def PrintSeries::new 1 1 - retis/src/process/display.rs:67
+time retis ref PrintSeries::new 6 11.52 11.46
+score retis static ref PrintSeries::new 6 6 - retis/src/benchmark/events_output.rs:70
+pool retis self 105 138
+time retis def AddTracking::process_skb 1 11.54 10.64
+score retis self def AddTracking::process_skb 1 1 - retis/src/process/tracking.rs:164
+time retis ref AddTracking::process_skb 5 10.3 10.72
+score retis self ref AddTracking::process_skb 5 5 - retis/src/process/tracking.rs:132
+time retis def ProbeManager::err_state 1 13.12 12.3
+score retis self def ProbeManager::err_state 1 1 - retis/src/core/probe/manager.rs:60
+time retis ref ProbeManager::err_state 4 10.61 11.87
+score retis self ref ProbeManager::err_state 4 4 - retis/src/core/probe/manager.rs:71
+time retis def AddTracking::lookup_ovs_queue 1 12.98 10.83
+score retis self def AddTracking::lookup_ovs_queue 1 1 - retis/src/process/tracking.rs:188
+time retis ref AddTracking::lookup_ovs_queue 3 10.82 10.8
+score retis self ref AddTracking::lookup_ovs_queue 3 3 - retis/src/process/tracking.rs:107
+time retis def PacketEvent::format_ethernet 1 12.65 14.51
+score retis self def PacketEvent::format_ethernet 1 1 - retis-events/src/packet.rs:120
+time retis ref PacketEvent::format_ethernet 3 11.98 11.82
+score retis self ref PacketEvent::format_ethernet 3 3 - retis-events/src/packet.rs:101
+time retis def PacketEvent::format_protocol 1 12.44 10.23
+score retis self def PacketEvent::format_protocol 1 1 - retis-events/src/packet.rs:516
+time retis ref PacketEvent::format_protocol 3 11.68 12.93
+score retis self ref PacketEvent::format_protocol 3 3 - retis-events/src/packet.rs:359
+time retis def PacketEvent::traverse_vlan 1 12.13 11.55
+score retis self def PacketEvent::traverse_vlan 1 1 - retis-events/src/packet.rs:153
+time retis ref PacketEvent::traverse_vlan 3 12.66 10.85
+score retis self ref PacketEvent::traverse_vlan 3 3 - retis-events/src/packet.rs:150
+time retis def BpfEventsFactory::ringbuf_handler 1 10.26 9.5
+score retis self def BpfEventsFactory::ringbuf_handler 1 1 - retis/src/core/events/bpf.rs:168
+time retis ref BpfEventsFactory::ringbuf_handler 2 13.46 13.13
+score retis self ref BpfEventsFactory::ringbuf_handler 2 2 - retis/src/core/events/bpf.rs:292
+time retis def BtfInfo::find_prototype_btf 1 11.5 10.67
+score retis self def BtfInfo::find_prototype_btf 1 1 - retis/src/core/inspect/btf.rs:83
+time retis ref BtfInfo::find_prototype_btf 2 13.85 13.52
+score retis self ref BtfInfo::find_prototype_btf 2 2 - retis/src/core/inspect/btf.rs:44
+time retis def CtEventFactory::unmarshal_ct 1 10.73 11.43
+score retis self def CtEventFactory::unmarshal_ct 1 1 - retis/src/collect/collector/ct/bpf.rs:106
+time retis ref CtEventFactory::unmarshal_ct 2 9.38 10.21
+score retis self ref CtEventFactory::unmarshal_ct 2 2 - retis/src/collect/collector/ct/bpf.rs:54
+time retis def EventSorter::pop_oldest_series 1 8.27 10.96
+score retis self def EventSorter::pop_oldest_series 1 1 - retis/src/process/series.rs:114
+time retis ref EventSorter::pop_oldest_series 2 14.45 10.94
+score retis self ref EventSorter::pop_oldest_series 2 2 - retis/src/process/series.rs:79
+pool retis param 24 48
+time retis def ProbeBuilderManager::register_probe 1 12.35 10.38
+score retis param def ProbeBuilderManager::register_probe 1 1 - retis/src/core/probe/manager.rs:272
+time retis ref ProbeBuilderManager::register_probe 15 11.76 11.97
+score retis param ref ProbeBuilderManager::register_probe 15 15 - retis/src/collect/collector/nft/nft.rs:222
+time retis def ProbeBuilderManager::register_kernel_hook 1 11.68 11.85
+score retis param def ProbeBuilderManager::register_kernel_hook 1 1 - retis/src/core/probe/manager.rs:348
+time retis ref ProbeBuilderManager::register_kernel_hook 6 14.74 11.23
+score retis param ref ProbeBuilderManager::register_kernel_hook 6 6 - retis/src/collect/collector/ct/ct.rs:53
+time retis def ProbeBuilderManager::register_filter 1 13.05 10.68
+score retis param def ProbeBuilderManager::register_filter 1 1 - retis/src/core/probe/manager.rs:319
+time retis ref ProbeBuilderManager::register_filter 3 12.08 12.77
+score retis param ref ProbeBuilderManager::register_filter 3 3 - retis/src/collect/collect.rs:147
+time retis def ProbeBuilderManager::reuse_map 1 11.03 11.36
+score retis param def ProbeBuilderManager::reuse_map 1 1 - retis/src/core/probe/manager.rs:303
+time retis ref ProbeBuilderManager::reuse_map 3 14.48 11.29
+score retis param ref ProbeBuilderManager::reuse_map 3 3 - retis/src/core/tracking/skb_tracking.rs:155
+time retis def Running::running 1 11.41 13.59
+score retis param def Running::running 1 1 - retis/src/helpers/signals.rs:63
+time retis ref Running::running 2 14.05 15.52
+score retis param ref Running::running 2 2 - retis/src/collect/collector/ovs/flow_info.rs:133
+time retis def EventParser::parse 1 10.23 13.28
+score retis param def EventParser::parse 1 1 - retis/src/process/cli/pcap.rs:190
+time retis ref EventParser::parse 1 14.55 14.84
+score retis param ref EventParser::parse 1 1 - retis/src/process/cli/pcap.rs:358
+time retis def EventParser::report_stats 1 11.41 12.02
+score retis param def EventParser::report_stats 1 1 - retis/src/process/cli/pcap.rs:253
+time retis ref EventParser::report_stats 1 11.97 10.21
+score retis param ref EventParser::report_stats 1 1 - retis/src/process/cli/pcap.rs:374
+time retis def InputDataFile::to_factory 1 9.26 9.92
+score retis param def InputDataFile::to_factory 1 1 - retis/src/helpers/file_rotate.rs:48
+time retis ref InputDataFile::to_factory 1 9.61 12.04
+score retis param ref InputDataFile::to_factory 1 1 - retis/src/process/cli/pcap.rs:343
+time retis def Logger::switch_to_stdout 1 13.41 13.3
+score retis param def Logger::switch_to_stdout 1 1 - retis/src/helpers/logger.rs:89
+time retis ref Logger::switch_to_stdout 1 13.31 12.27
+score retis param ref Logger::switch_to_stdout 1 1 - retis/src/helpers/pager.rs:30
+time retis def Probe::reuse_map 1 10.51 10.94
+score retis param def Probe::reuse_map 1 1 - retis/src/core/probe/probe.rs:181
+time retis ref Probe::reuse_map 1 11.65 16.03
+score retis param ref Probe::reuse_map 1 1 - retis/src/core/probe/manager.rs:500
+pool retis chain 3 9
+time retis def DisplayFormat::multiline 1 10.22 9.99
+score retis chain def DisplayFormat::multiline 1 1 - retis-events/src/display.rs:37
+time retis ref DisplayFormat::multiline 5 10.34 11.15
+score retis chain ref DisplayFormat::multiline 5 5 - retis/src/benchmark/events_output.rs:40
+time retis def Hook::reuse_map 1 12.13 12.27
+score retis chain def Hook::reuse_map 1 1 - retis/src/core/probe/probe.rs:255
+time retis ref Hook::reuse_map 16 14.26 12.75
+score retis chain ref Hook::reuse_map 2 2 - retis/src/collect/collector/nft/nft.rs:219
+time retis def TrackingGC::interval 1 11.67 11.61
+score retis chain def TrackingGC::interval 1 1 - retis/src/core/tracking/gc.rs:58
+time retis ref TrackingGC::interval 2 11.54 12.55
+score retis chain ref TrackingGC::interval 2 2 - retis/src/collect/collector/ovs/ovs.rs:463

@@ -489,3 +489,21 @@ pub fn resolve(
 
 mod chains;
 pub use chains::{index_routes, references as chained_references};
+
+// A fixture-only definition cannot validate unrelated production references.
+// Ordinary tests can use production types and are not isolated.
+pub(crate) fn fixture_root(file: &str) -> Option<&str> {
+    let mut offset = 0;
+    for part in file.split('/') {
+        offset += part.len();
+        if matches!(part, "compile-fail" | "compile_fail") {
+            // Each compile-fail input is normally a standalone test crate.
+            return Some(file);
+        }
+        if matches!(part, "fixtures" | "test_fixture" | "test_fixtures") {
+            return Some(&file[..offset]);
+        }
+        offset += 1;
+    }
+    None
+}

@@ -197,6 +197,16 @@ pub(crate) fn named_type(
                 .unwrap_or_else(|| "?".into())
         };
         match name.as_str() {
+            "!tuple" => {
+                let elements = node
+                    .named_children(&mut node.walk())
+                    .filter(|n| !n.is_extra())
+                    .map(|child| {
+                        named_type(child, slots, depth + 1, resolve).unwrap_or_else(|| "?".into())
+                    })
+                    .collect::<Vec<_>>();
+                return Some(format!("!tuple<{}>", elements.join(",")));
+            }
             "!chan" => return Some(format!("!chan<{}>", component("value"))),
             "!seq" => return Some(format!("!seq<{}>", component("element"))),
             "!map" => return Some(format!("!map<{},{}>", component("key"), component("value"))),

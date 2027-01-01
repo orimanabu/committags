@@ -66,7 +66,7 @@ impl Extractor {
         };
         crate::modules::declarations(root, source, id, links);
         let analysis = Analysis::from_root(root, source);
-        let mut add = super::qualified_tags(tags, id, compressed);
+        let mut add = super::qualified_tags(tags, super::Language::Rust, id, compressed);
         for (name, lines) in analysis.definitions {
             for line in lines {
                 add(&name, true, line)?;

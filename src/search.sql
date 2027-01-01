@@ -19,7 +19,9 @@ hits AS MATERIALIZED (
           SELECT 1 FROM invalidated i WHERE i.snapshot = ?1 AND i.path = f.path
       ))
 )
-SELECT path, line, blob FROM hits
+SELECT path, line, blob, def FROM hits
 -- Imported calls can have a different file-relative definition key verified by the caller.
-WHERE def = ?3 AND (?3 OR ?4 OR EXISTS (SELECT 1 FROM hits WHERE def = 1))
+-- Mode 2 also returns defining paths for the short Rust name filter.
+WHERE (def = ?3 OR (?4 = 2 AND def = 1 AND path GLOB '*.rs'))
+  AND (?3 OR ?4 = 1 OR EXISTS (SELECT 1 FROM hits WHERE def = 1))
 ORDER BY path, line

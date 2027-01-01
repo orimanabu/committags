@@ -151,6 +151,8 @@ Tree-sitter は固有メソッドやインラインモジュールの関数を�
 
 同じクレートの `pub use` と `pub(crate) use` は、グループ、別名、ワイルドカードを含め最大4段まで追跡します。公開パスの定義は `committags def 'crate::prelude::Text::color_range'` のように検索できます。通常の `use foo::*` の完全な名前解決や依存クレート経由の再公開には対応していません。[v61 の評価と制約](docs/rust-five/r3-r4.md)も参照してください。
 
+短い `ref '型名::メソッド名'` では、明示された標準ライブラリのパスとテスト専用の定義による同名型の混同を抑制します。タプル、`Some`・`Ok`・`Err` のパターン分解、型が分かるコールバックの先頭引数に対応します。同名の別クレートや独自の型ラッパーがあると候補が混ざる場合があります。[v62 の対象範囲・評価](docs/rust-five/r5-r7.md)を参照してください。
+
 ## Universal Ctags による定義検索（実験版）
 
 `--parser ctags` は PATH 上の Universal Ctags の `ctags` を直接呼び出します。GNU Global は不要です。Universal Ctags 6.2.1 で動作を確認しています。

@@ -130,7 +130,7 @@ impl Extractor {
                 tree.root_node(),
                 source,
                 &mut index,
-                compressed.then(|| super::qualified_tags(tags, id, true)),
+                compressed.then(|| super::qualified_tags(tags, super::Language::Cpp, id, true)),
             )?;
         }
         if self.cpp || header {

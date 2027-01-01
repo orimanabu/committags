@@ -216,7 +216,7 @@ pub(super) fn qualify(mut module: &str, mut name: &str) -> String {
         module = module.rsplit_once("::").map_or("", |(p, _)| p);
         name = path;
     }
-    if name == "!seq"
+    if matches!(name, "!seq" | "!tuple")
         || module.is_empty()
         || name.is_empty()
         || name.starts_with(['@', '^', '?', '%'])
@@ -398,7 +398,7 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
                     owner = element;
                     continue;
                 }
-                if matches!(op, rust_scopes::INDEX | rust_scopes::TRY) {
+                if op.starts_with('%') {
                     continue 'location;
                 }
                 let call = if owner.is_empty() {

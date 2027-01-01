@@ -73,7 +73,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v61\n");
+    let mut key = String::from("tree-sitter-v62\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -192,8 +192,28 @@ impl Worker {
     }
 }
 
+// Standard-library paths must not satisfy short queries for a project type.
+// Keep exact lookups available in both posting formats.
+fn standard_path(name: &str) -> bool {
+    name.starts_with("std::")
+        || name.starts_with("alloc::")
+        || [
+            "core::option::",
+            "core::result::",
+            "core::convert::",
+            "core::fmt::",
+            "core::iter::",
+            "core::ops::",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
 pub fn reverse_path(name: &str) -> String {
-    name.rsplit("::").collect::<Vec<_>>().join("::")
+    let mut key = name.rsplit("::").collect::<Vec<_>>().join("::");
+    if standard_path(name) && name.matches("::").count() >= 2 {
+        key.insert(0, SUFFIX);
+    }
+    key
 }
 
 // These bytes cannot occur in Rust identifiers. Keep file-level definitions
@@ -203,6 +223,7 @@ pub const SUFFIX: char = '\u{1e}';
 
 fn qualified_tags(
     tags: &mut Tags,
+    language: Language,
     id: i64,
     compressed: bool,
 ) -> impl FnMut(&str, bool, usize) -> Result<()> + '_ {
@@ -221,7 +242,9 @@ fn qualified_tags(
         tags.entry((name.to_owned(), def, id))
             .or_default()
             .push(line);
-        if let Some((prefix, _)) = owner.rsplit_once("::") {
+        if let Some((prefix, _)) = owner.rsplit_once("::")
+            && (language != Language::Rust || !standard_path(name))
+        {
             tags.entry((format!("{}{}", SUFFIX, &name[prefix.len() + 2..]), def, id))
                 .or_default()
                 .push(line);

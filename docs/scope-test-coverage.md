@@ -33,7 +33,10 @@ cargo test --locked --example rust_scopes
 | 同名候補 | `qualified_names_keep_ambiguous_suffixes_and_require_live_definitions`、`suffix_lookup_keeps_boundaries_and_merges_lines` | 末尾名の境界、複数定義、行の重複、定義削除 |
 | 起点と履歴 | `modules_follow_manifest_and_revision_without_checkout`、`parent_changes_and_cfg_paths_survive_gc`、`cargo_targets_respect_discovery_flags_and_explicit_paths` | lib、bin、example、bench、build、検出無効化、mod.rs、path、cfg の複数候補、GC |
 | 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・固有メソッド、Self、入れ子の型引数、明示的な型引数、async の除外 |
-| 既知の差 | `known_gaps_receiver_inference_and_function_values` | new の戻り値を検証。未対応は Deref、タプル分解、関数値 |
+| 既知の差 | `known_gaps_receiver_inference_and_function_values` | new の戻り値を検証。未対応は Deref、関数値 |
+| 同名型の分離 | `trait_method_on_unrelated_standard_type`、`short_queries_isolate_fixture_only_definitions`、`fixture_filter_rechecks_definition_paths_on_revision_change` | 標準型、テスト専用定義、移動と履歴 |
+| パターン分解 | `nested_pattern_projections_preserve_positions_and_scope`、`tuple_return_projection_across_modules`、`constructor_patterns_and_for_bindings_are_branch_local` | タプル、Some、Ok、Err、条件とループ内の有効範囲 |
+| クロージャ | `local_callback_signatures_substitute_receiver_types`、`closure_adapters_project_elements_and_shadow_outer_types`、`weak_handle_callback_and_cloned_handle`、`unrelated_closures_and_pattern_variants_do_not_guess` | 関数宣言、標準コンテナ、GPUI、同名の引数と独自型 |
 | 変換 | `conversion_signatures_keep_ambiguous_definitions_separate`、`conversion_does_not_override_an_inherent_return`、`conversion_only_delta_rechecks_bare_receivers` | 同じ型を返す変換、固有メソッド優先、差分 |
 | 再公開 | `exports_alias_glob_visibility_and_precedence`、`glob_exports_bound_cycles_and_depth`、`export_only_delta_updates_aliases_without_reparsing_callers` | 公開名、循環、競合、可視性、別名のみの変更 |
 | 既知の差 | `known_gaps_globs_reexports_and_macro_expansion`、`known_gaps_cfg_attr_and_include` | 通常のワイルドカードインポート、マクロ、cfg_attr、include! |

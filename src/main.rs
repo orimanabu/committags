@@ -437,10 +437,34 @@ impl Search<'_> {
             blocks::lookup(self.db, &key, def, self.jobs)?;
         }
         let mut stmt = self.db.prepare_cached(include_str!("search.sql"))?;
-        let mut rows = stmt.query(params![self.id, key, def, mode == Lookup::ImportedCall])?;
+        let short =
+            self.tree_sitter && !def && mode == Lookup::Normal && name.matches("::").count() == 1;
+        let filter = if short {
+            2
+        } else {
+            i32::from(mode == Lookup::ImportedCall)
+        };
+        let mut rows = stmt.query(params![self.id, key, def, filter])?;
         let mut hits = Vec::new();
+        let mut fixture_roots = std::collections::HashSet::new();
+        let mut regular = false;
         while let Some(row) = rows.next()? {
-            hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
+            let file: String = row.get(0)?;
+            if short && row.get::<_, bool>(3)? {
+                if let Some(root) = modules::fixture_root(&file) {
+                    fixture_roots.insert(root.to_owned());
+                } else {
+                    regular = true;
+                }
+                continue;
+            }
+            hits.push((file, lines::unpack(row.get_ref(1)?)?));
+        }
+        if short && !regular {
+            hits.retain(|(file, _)| {
+                !file.ends_with(".rs")
+                    || modules::fixture_root(file).is_some_and(|root| fixture_roots.contains(root))
+            });
         }
         Ok(hits)
     }

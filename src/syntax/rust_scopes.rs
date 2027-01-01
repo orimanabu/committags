@@ -10,7 +10,7 @@ use std::{
 };
 use tree_sitter::{Node, Parser};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Scope<'a> {
     module: String,
     owner: Option<String>,
@@ -26,14 +26,19 @@ pub(crate) const INDEX: &str = "%index";
 pub(crate) const TRY: &str = "%try";
 
 pub(crate) fn project(owner: &str, op: &str) -> Option<String> {
+    if base(owner) == "!tuple" {
+        let (arity, index) = op.strip_prefix("%tuple")?.split_once('.')?;
+        return project_argument(owner, arity.parse().ok()?, index.parse().ok()?);
+    }
     let container = match base(owner) {
         "!seq" => "Vec",
         marked => marked.strip_prefix('%')?.rsplit("::").next()?,
     };
     let arity = match (container, op) {
         ("Vec", INDEX) => 1,
-        ("Option", TRY | "unwrap" | "expect") => 1,
-        ("Result", TRY | "unwrap" | "expect") => 2,
+        ("Option", "%value" | "%some" | TRY | "unwrap" | "expect") => 1,
+        ("Result", "%err") => return project_argument(owner, 2, 1),
+        ("Result", "%value" | "%ok" | TRY | "unwrap" | "expect") => 2,
         _ => return None,
     };
     project_argument(owner, arity, 0)
@@ -50,6 +55,7 @@ fn projection(owner: &str, op: &str) -> Option<String> {
 pub struct Analysis<'a> {
     source: &'a str,
     trait_methods: HashMap<String, Option<usize>>,
+    callbacks: Returns,
     pub(crate) returns: Returns,
     pub definitions: HashMap<String, Vec<usize>>,
     pub calls: Vec<(usize, Option<String>)>,
@@ -79,6 +85,9 @@ impl<'a> Analysis<'a> {
     // Mark standard containers in type positions only. Binding an unmarked
     // Option to its module must never turn a user type into a prelude type.
     fn type_path(&self, node: Node, scope: &Scope) -> Option<String> {
+        if node.kind() == "tuple_type" {
+            return Some("!tuple".into());
+        }
         if node.kind() == "array_type" {
             return Some("!seq".into());
         }
@@ -123,6 +132,41 @@ impl<'a> Analysis<'a> {
         named_type(node, &[], 0, &|n| self.path(n, scope))
     }
 
+    // A final impl Fn*(...) argument describes the closure independently
+    // of its variable names. Reuse receiver substitution for generic impls.
+    fn callback_signature(&self, node: Node, scope: &Scope, owner: Option<&str>) -> Option<String> {
+        let params = node.child_by_field_name("parameters")?;
+        let last = params
+            .named_children(&mut params.walk())
+            .filter(|n| n.kind() == "parameter")
+            .last()?;
+        let ty = last.child_by_field_name("type")?;
+        let callback = match ty.kind() {
+            "abstract_type" => ty.child_by_field_name("trait")?,
+            "function_type" => ty,
+            _ => return None,
+        };
+        if callback.kind() != "function_type" {
+            return None;
+        }
+        if let Some(tr) = callback.child_by_field_name("trait")
+            && !matches!(self.text(tr), "Fn" | "FnMut" | "FnOnce")
+        {
+            return None;
+        }
+        let args = callback.child_by_field_name("parameters")?;
+        let first = args
+            .named_children(&mut args.walk())
+            .find(|n| !n.is_extra())?;
+        result_type(node, first, owner.unwrap_or_default(), |n| {
+            if self.text(n) == "Self" {
+                owner.map(str::to_owned)
+            } else {
+                self.type_path(n, scope)
+            }
+        })
+    }
+
     fn signature(&mut self, node: Node, scope: &Scope, owner: Option<&str>) -> Option<()> {
         let name = self.text(node.child_by_field_name("name")?);
         let key = join(owner.map(base).unwrap_or(&scope.module), name);
@@ -141,6 +185,13 @@ impl<'a> Analysis<'a> {
                 self.type_path(n, scope)
             })
         });
+        if let Some(template) = self.callback_signature(node, scope, owner) {
+            let unique = !self.returns.declares(&key);
+            self.callbacks
+                .insert(key.clone(), unique.then_some(template));
+        } else if self.callbacks.declares(&key) {
+            self.callbacks.insert(key.clone(), None);
+        }
         self.returns.insert(key, ty);
         Some(())
     }
@@ -386,6 +437,19 @@ impl<'a> Analysis<'a> {
                 }
                 projection(&self.infer(receiver, scope, depth + 1)?, INDEX)
             }
+            "tuple_expression" => {
+                let types = value
+                    .named_children(&mut value.walk())
+                    .filter(|n| !n.is_extra() && n.kind() != "attribute_item")
+                    .map(|n| {
+                        self.infer(n, scope, depth + 1)
+                            .filter(|t| !t.starts_with(INTERNAL))
+                            .unwrap_or_else(|| "?".into())
+                    })
+                    .collect::<Vec<_>>();
+                let tuple = format!("!tuple<{}>", types.join(","));
+                (tuple.len() <= 16384).then_some(tuple)
+            }
             "struct_expression" => self.ty(value.child_by_field_name("name")?, scope),
             "identifier" => scope.bindings.get(self.text(value))?.clone(),
             "self" => scope.owner.clone(),
@@ -394,6 +458,25 @@ impl<'a> Analysis<'a> {
                 let params = explicit_args(f, |n| self.type_path(n, scope));
                 if f.kind() == "generic_function" {
                     f = f.child_by_field_name("function")?;
+                }
+                if f.kind() == "identifier"
+                    && matches!(self.text(f), "Some" | "Ok" | "Err")
+                    && !scope.glob
+                    && !scope.imports.contains_key(self.text(f))
+                    && !scope.bindings.contains_key(self.text(f))
+                    && !self.returns.declares(&join(&scope.module, self.text(f)))
+                {
+                    let args = value.child_by_field_name("arguments")?;
+                    if args.named_child_count() == 1 {
+                        let inner = self.infer(args.named_child(0)?, scope, depth + 1)?;
+                        if !inner.starts_with(INTERNAL) {
+                            return Some(match self.text(f) {
+                                "Some" => format!("%Option<{inner}>"),
+                                "Ok" => format!("%Result<{inner},?>"),
+                                _ => format!("%Result<?,{inner}>"),
+                            });
+                        }
+                    }
                 }
                 if f.kind() == "field_expression" {
                     let owner = self.infer(f.child_by_field_name("value")?, scope, depth + 1)?;
@@ -408,6 +491,26 @@ impl<'a> Analysis<'a> {
                             return None;
                         }
                         return project(&owner, method);
+                    }
+                    if value.child_by_field_name("arguments")?.named_child_count() == 0
+                        && !self.returns.declares(&join(base(&owner), method))
+                    {
+                        match (base(&owner), method) {
+                            ("gpui::WeakEntity" | "gpui::Entity", "clone") => return Some(owner),
+                            ("gpui::Entity", "downgrade") => {
+                                return Some(format!(
+                                    "gpui::WeakEntity<{}>",
+                                    project_argument(&owner, 1, 0)?
+                                ));
+                            }
+                            (_, "weak_handle")
+                                if !owner.starts_with(INTERNAL)
+                                    && scope.imports.values().any(|p| p == "gpui::WeakEntity") =>
+                            {
+                                return Some(format!("gpui::WeakEntity<{owner}>"));
+                            }
+                            _ => {}
+                        }
                     }
                     return self.returns.call(&owner, "::", method, &params);
                 }
@@ -564,6 +667,170 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    // Infer only the first callback parameter of a known adapter. An
+    // arbitrary closure can shadow a binding with a completely different type.
+    fn callback_type(&self, closure: Node, scope: &Scope, arity: usize) -> Option<String> {
+        let args = closure.parent().filter(|p| p.kind() == "arguments")?;
+        let mut cursor = args.walk();
+        let actual = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let count = actual.count();
+        if closure.next_named_sibling().is_some() {
+            return None;
+        }
+        let function = args.parent()?.child_by_field_name("function")?;
+        if function.kind() != "field_expression" {
+            let key = self.target(function, scope, 0)?;
+            return self.callbacks.resolve(
+                &key,
+                "",
+                &explicit_args(function, |n| self.type_path(n, scope)),
+            );
+        }
+        let method = self.text(function.child_by_field_name("field")?);
+        let receiver = function.child_by_field_name("value")?;
+        if arity == 1
+            && count == 1
+            && receiver.kind() == "call_expression"
+            && matches!(
+                method,
+                "map"
+                    | "filter"
+                    | "filter_map"
+                    | "find"
+                    | "find_map"
+                    | "for_each"
+                    | "any"
+                    | "all"
+                    | "position"
+                    | "inspect"
+            )
+        {
+            let iter = receiver.child_by_field_name("function")?;
+            if matches!(
+                self.text(iter.child_by_field_name("field")?),
+                "iter" | "iter_mut" | "into_iter"
+            ) && receiver
+                .child_by_field_name("arguments")?
+                .named_child_count()
+                == 0
+            {
+                let container = self.infer(iter.child_by_field_name("value")?, scope, 0)?;
+                return projection(&container, INDEX);
+            }
+        }
+        let owner = self.infer(receiver, scope, 0)?;
+        let key = join(base(&owner), method);
+        if self.returns.declares(&key) {
+            return self.callbacks.resolve(&key, &owner, &[]);
+        }
+        if arity == 1 && count == 1 {
+            return match method {
+                "map" | "and_then" | "inspect" => projection(&owner, "%value"),
+                "filter" => projection(&owner, "%some"),
+                "map_err" | "inspect_err" => projection(&owner, "%err"),
+                _ => None,
+            };
+        }
+
+        // GPUI Context<T> passes a weak handle to spawn callbacks. Only the
+        // subsequent entity update/read callback receives T itself.
+        let ty = base(&owner);
+        let context = ty == "gpui::Context"
+            || (ty == "Context"
+                && scope.glob
+                && scope
+                    .imports
+                    .values()
+                    .any(|path| path.starts_with("gpui::")));
+        if context && arity == 2 && matches!((method, count), ("spawn", 1) | ("spawn_in", 2)) {
+            return Some(format!(
+                "gpui::WeakEntity<{}>",
+                project_argument(&owner, 1, 0)?
+            ));
+        }
+        if matches!(ty, "gpui::Entity" | "gpui::WeakEntity")
+            && count == 2
+            && matches!(
+                (method, arity),
+                ("update" | "read_with", 2) | ("update_in", 3)
+            )
+        {
+            return project_argument(&owner, 1, 0);
+        }
+        None
+    }
+
+    fn closure_bindings(&self, node: Node, scope: &mut Scope<'a>) {
+        let Some(params) = node.child_by_field_name("parameters") else {
+            return;
+        };
+        let fields = params
+            .children(&mut params.walk())
+            .filter(|n| !n.is_extra() && (n.is_named() || n.kind() == "_"))
+            .collect::<Vec<_>>();
+        let mut first = self.callback_type(node, scope, fields.len());
+        for (i, pat) in fields.into_iter().enumerate() {
+            // Typed parameters are bound by the regular parameter visitor.
+            if pat.kind() != "parameter" {
+                self.bind_pattern(pat, if i == 0 { first.take() } else { None }, scope, 0);
+            }
+        }
+    }
+
+    // Unknown components still hide outer variables. Keep positions for
+    // anonymous wildcards and do not guess the width of a rest pattern.
+    fn bind_pattern(&self, pat: Node, ty: Option<String>, scope: &mut Scope<'a>, depth: usize) {
+        if depth >= MAX_STEPS {
+            return;
+        }
+        match pat.kind() {
+            "identifier" => {
+                Rc::make_mut(&mut scope.bindings).insert(self.text(pat), ty);
+            }
+            "mut_pattern" | "ref_pattern" | "reference_pattern" | "match_pattern" => {
+                if let Some(inner) = pat
+                    .named_children(&mut pat.walk())
+                    .find(|n| !n.is_extra() && n.kind() != "mutable_specifier")
+                {
+                    self.bind_pattern(inner, ty, scope, depth + 1);
+                }
+            }
+            "tuple_pattern" | "tuple_struct_pattern" => {
+                let kind = pat.child_by_field_name("type");
+                let fields = pat
+                    .children(&mut pat.walk())
+                    .filter(|n| {
+                        !n.is_extra() && Some(*n) != kind && (n.is_named() || n.kind() == "_")
+                    })
+                    .collect::<Vec<_>>();
+                let rest = fields.iter().any(|n| n.kind() == "remaining_field_pattern");
+                for (i, field) in fields.iter().enumerate() {
+                    let inner = ty.as_deref().and_then(|t| {
+                        if rest {
+                            return None;
+                        }
+                        if let Some(variant) = kind {
+                            if fields.len() != 1 {
+                                return None;
+                            }
+                            let op = match self.text(variant) {
+                                "Some" | "Option::Some" => "%some",
+                                "Ok" | "Result::Ok" => "%ok",
+                                "Err" | "Result::Err" => "%err",
+                                _ => return None,
+                            };
+                            projection(t, op)
+                        } else {
+                            projection(t, &format!("%tuple{}.{i}", fields.len()))
+                        }
+                    });
+                    self.bind_pattern(*field, inner, scope, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn walk(&mut self, node: Node, scope: &mut Scope<'a>, depth: usize) {
         // Bound recursion on pathological input. Simple tags use the full tree.
         if depth >= 128 || node.kind() == "macro_definition" {
@@ -633,23 +900,45 @@ impl<'a> Analysis<'a> {
                 };
                 &mut nested
             }
-            "block" | "closure_expression" => {
-                nested = Scope {
-                    module: scope.module.clone(),
-                    owner: scope.owner.clone(),
-                    imports: scope.imports.clone(),
-                    glob: scope.glob,
-                    bindings: scope.bindings.clone(),
-                };
+            "block" | "closure_expression" | "match_arm" => {
+                nested = scope.clone();
+                if node.kind() == "closure_expression" {
+                    self.closure_bindings(node, &mut nested);
+                }
+                if node.kind() == "block"
+                    && let Some(parent) = node.parent()
+                    && matches!(parent.kind(), "if_expression" | "while_expression")
+                    && let Some(cond) = parent.child_by_field_name("condition")
+                    && cond.kind() == "let_condition"
+                    && let Some(pat) = cond.child_by_field_name("pattern")
+                {
+                    let ty = cond
+                        .child_by_field_name("value")
+                        .and_then(|v| self.infer(v, scope, 0));
+                    self.bind_pattern(pat, ty, &mut nested, 0);
+                }
+                if node.kind() == "block"
+                    && let Some(parent) = node.parent()
+                    && parent.kind() == "for_expression"
+                    && let Some(pat) = parent.child_by_field_name("pattern")
+                {
+                    let element = parent
+                        .child_by_field_name("value")
+                        .and_then(|v| self.infer(v, scope, 0))
+                        .and_then(|ty| projection(&ty, INDEX));
+                    self.bind_pattern(pat, element, &mut nested, 0);
+                }
+                if node.kind() == "match_arm"
+                    && let Some(pat) = field("pattern")
+                {
+                    let ty = node
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|m| m.child_by_field_name("value"))
+                        .and_then(|v| self.infer(v, scope, 0));
+                    self.bind_pattern(pat, ty, &mut nested, 0);
+                }
                 &mut nested
-            }
-            "identifier"
-                if node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "closure_parameters") =>
-            {
-                Rc::make_mut(&mut scope.bindings).insert(self.text(node), None);
-                scope
             }
             "call_expression" => {
                 if let Some(mut f) = field("function") {
@@ -705,13 +994,12 @@ impl<'a> Analysis<'a> {
         // A let binding becomes visible only after its initializer.
         if matches!(node.kind(), "parameter" | "let_declaration")
             && let Some(pat) = field("pattern")
-            && pat.kind() == "identifier"
         {
             let ty = match field("type") {
                 Some(t) => self.ty(t, scope),
                 None => field("value").and_then(|v| self.infer(v, scope, 0)),
             };
-            Rc::make_mut(&mut scope.bindings).insert(self.text(pat), ty);
+            self.bind_pattern(pat, ty, scope, 0);
         }
     }
 
@@ -720,6 +1008,7 @@ impl<'a> Analysis<'a> {
             source,
             definitions: HashMap::new(),
             trait_methods: HashMap::new(),
+            callbacks: Returns::default(),
             returns: Returns::default(),
             calls: vec![],
         };
@@ -734,7 +1023,7 @@ impl<'a> Analysis<'a> {
         // file-relative paths. Preserve the existing direct posting keys.
         for (_, call) in &mut result.calls {
             let Some(path) = call else { continue };
-            if path.starts_with("!seq::") {
+            if path.starts_with("!seq::") || path.starts_with("!tuple::") {
                 *call = None;
                 continue;
             }
