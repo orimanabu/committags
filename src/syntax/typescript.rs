@@ -74,6 +74,7 @@ impl Extractor {
             parent: None,
             edges: vec![],
             bindings: vec![],
+            value_imports: HashMap::new(),
             module_constants: HashMap::new(),
             owner: None,
             fields: HashMap::new(),
@@ -173,6 +174,7 @@ struct Visitor<'a> {
     js: bool,
     bytes: &'a [u8],
     bindings: Vec<(&'a str, Option<Target<'a>>)>,
+    value_imports: HashMap<&'a str, usize>,
     module_constants: HashMap<&'a str, Target<'a>>,
     owner: Option<Target<'a>>,
     parent: Option<Target<'a>>,
@@ -238,6 +240,27 @@ impl<'a> Visitor<'a> {
             .or_insert_with(|| vec![1]);
     }
 
+    // An inferred instance can have the same Target as its imported class.
+    // Only the original import binding denotes the imported value itself.
+    fn imported_value(&self, name: &str) -> Option<Target<'a>> {
+        let index = *self.value_imports.get(name)?;
+        let (_, target) = self.bindings.get(index)?;
+        if self.bindings[index + 1..]
+            .iter()
+            .any(|(local, _)| *local == name)
+        {
+            return None;
+        }
+        target.clone()
+    }
+
+    fn bind_import(&mut self, local: &'a str, target: Target<'a>, type_only: bool) {
+        if !type_only {
+            self.value_imports.insert(local, self.bindings.len());
+        }
+        self.bindings.push((local, Some(target)));
+    }
+
     fn imports(&mut self, node: Node) {
         let Some(source) = node.child_by_field_name("source") else {
             return;
@@ -249,11 +272,15 @@ impl<'a> Visitor<'a> {
         else {
             return;
         };
+        let type_only = |n: Node| n.children(&mut n.walk()).any(|c| c.kind() == "type");
+        let statement_type_only = type_only(node);
         for item in clause.named_children(&mut clause.walk()) {
             match item.kind() {
-                "identifier" => self
-                    .bindings
-                    .push((self.text(item), Some(Target::new(source, "default")))),
+                "identifier" => self.bind_import(
+                    self.text(item),
+                    Target::new(source, "default"),
+                    statement_type_only,
+                ),
                 "namespace_import" => {
                     if let Some(alias) = item.named_child(0) {
                         self.bindings
@@ -264,10 +291,11 @@ impl<'a> Visitor<'a> {
                     for spec in item.named_children(&mut item.walk()) {
                         if let Some(name) = spec.child_by_field_name("name") {
                             let alias = spec.child_by_field_name("alias").unwrap_or(name);
-                            self.bindings.push((
+                            self.bind_import(
                                 self.text(alias),
-                                Some(Target::new(source, self.text(name))),
-                            ));
+                                Target::new(source, self.text(name)),
+                                statement_type_only || type_only(spec),
+                            );
                         }
                     }
                 }
@@ -610,7 +638,7 @@ impl<'a> Visitor<'a> {
             if body.kind() == "statement_block"
                 && matches!(item.kind(), "lexical_declaration" | "variable_declaration")
             {
-                self.shadow_constants(item);
+                self.shadow_outer_bindings(item);
                 continue;
             }
             if item.kind() == "import_statement" {
@@ -734,7 +762,7 @@ impl<'a> Visitor<'a> {
             "program" | "statement_block" => self.hoist(node),
             "required_parameter" | "optional_parameter" => {
                 if let Some(pattern) = field("pattern").filter(|n| n.kind() != "identifier") {
-                    self.shadow_constants(pattern);
+                    self.shadow_outer_bindings(pattern);
                 }
             }
             "import_statement" => return Ok(()),
@@ -815,7 +843,7 @@ impl<'a> Visitor<'a> {
             "catch_clause" => {
                 if let Some(param) = field("parameter") {
                     self.bindings.push((self.text(param), None));
-                    self.shadow_constants(param);
+                    self.shadow_outer_bindings(param);
                 }
             }
             "call_expression" => {
@@ -861,6 +889,14 @@ impl<'a> Visitor<'a> {
         let mut forwarded =
             (kind == "object" && !self.fields.is_empty()).then(|| self.forwarded_fields(node));
         for child in node.named_children(&mut node.walk()) {
+            if child.kind() == "identifier"
+                && (matches!(kind, "arguments" | "return_statement")
+                    || (kind == "arrow_function" && field("body") == Some(child))
+                    || (kind == "member_expression" && field("object") == Some(child)))
+                && let Some(target) = self.imported_value(self.text(child))
+            {
+                self.record(child, target, false, false)?;
+            }
             if child.named_child_count() == 0 {
                 continue;
             }
@@ -880,6 +916,20 @@ impl<'a> Visitor<'a> {
         ) && let Some(name) = field("name").or_else(|| field("pattern"))
             && name.kind() == "identifier"
         {
+            if kind == "variable_declarator"
+                && field("value")
+                    .is_some_and(|v| matches!(v.kind(), "call_expression" | "new_expression"))
+                && let Some(decl) = node.parent()
+                && decl
+                    .child_by_field_name("kind")
+                    .is_some_and(|k| k.kind() == "const")
+                && let Some(export) = decl.parent()
+                && export.kind() == "export_statement"
+                && export.parent().is_some_and(|n| n.kind() == "program")
+            {
+                // Keep the initializer's inferred type for subsequent method calls.
+                self.record(name, Target::new("", self.text(name)), false, true)?;
+            }
             let function = field("value").filter(|v| {
                 kind == "variable_declarator"
                     && matches!(v.kind(), "arrow_function" | "function_expression")

@@ -96,13 +96,13 @@ impl<'a> Visitor<'a> {
 
     // Hide forward candidates even before a local declaration executes.
     // Visit binding positions only, not property keys or default values.
-    pub(super) fn shadow_constants(&mut self, pattern: Node) {
-        if self.module_constants.is_empty() {
+    pub(super) fn shadow_outer_bindings(&mut self, pattern: Node) {
+        if self.module_constants.is_empty() && self.value_imports.is_empty() {
             return;
         }
         Self::binding_names(pattern, |n| {
             let name = self.text(n);
-            if self.module_constants.contains_key(name) {
+            if self.module_constants.contains_key(name) || self.value_imports.contains_key(name) {
                 self.bindings.push((name, None));
             }
         });

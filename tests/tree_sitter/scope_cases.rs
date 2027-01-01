@@ -5879,3 +5879,101 @@ fn emitted_source_follows_build_config_deltas() {
         }
     }
 }
+
+#[test]
+fn imported_values_distinguish_instances_types_and_shadowing() {
+    fixture(
+        &[
+            (
+                "lib.ts",
+                "export default function App() {}\nexport class Server { run() {} }\nexport const socket = factory();\n",
+            ),
+            ("barrel.ts", "export {socket as client} from './lib';"),
+            (
+                "use.js",
+                r#"import View, {Server} from './lib';
+import {client as s} from './barrel';
+register(() => View);
+accept(View, Server);
+function render() { return View; }
+s.io.engine.on('connect', View);
+export const instance = new Server();
+instance.run();
+function hidden({nested: {s}}, [View]) { s.on(); accept(View); }
+function local() { s.on(); const s = other; }
+function plain(s) { return s; }
+try {} catch ({s}) { s.on(); }
+s.off();
+export let mutable = factory();
+const privateValue = factory();
+"#,
+            ),
+            (
+                "use.ts",
+                r#"import type App from './lib';
+import {type Server, socket} from './lib';
+accept(App, Server);
+function read({socket}: any) { return socket; }
+function f(s: Server) { s.run(); }
+function g() { return socket; }
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "lib.ts#App",
+                "use.js:3\nuse.js:4\nuse.js:5\nuse.js:6\n",
+            );
+            c.check("ref", "lib.ts#Server", "use.js:4\nuse.js:7\nuse.ts:5\n");
+            c.check("ref", "lib.ts#Server.run", "use.js:8\nuse.ts:5\n");
+            c.check("def", "lib.ts#socket", "lib.ts:3\n");
+            c.check("ref", "lib.ts#socket", "use.js:6\nuse.js:13\nuse.ts:6\n");
+            c.check("def", "use.js#instance", "use.js:7\n");
+            c.check("def", "use.js#mutable", "");
+            c.check("def", "use.js#privateValue", "");
+        },
+    );
+}
+
+#[test]
+fn imported_values_follow_barrel_only_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for name in ["a", "b"] {
+        fs::write(
+            root.join(format!("{name}.js")),
+            "export const socket = io();",
+        )
+        .unwrap();
+    }
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.ts")), "// empty\n").unwrap();
+    }
+    fs::write(
+        root.join("use.ts"),
+        "import {client} from './api';\nclient.on();",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            root.join("api.ts"),
+            format!("export {{socket as client}} from './{name}';"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("{name}.js#socket")]);
+            assert_eq!(hits, "use.ts:2\n");
+            if name == "b" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert!(cli(root, z, &["ref", "a.js#socket"]).0.is_empty());
+                assert_eq!(
+                    cli(root, z, &["ref", "a.js#socket", "--rev", "HEAD~1"]).0,
+                    "use.ts:2\n"
+                );
+            }
+        }
+    }
+}

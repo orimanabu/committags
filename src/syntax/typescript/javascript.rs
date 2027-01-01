@@ -372,7 +372,7 @@ impl<'a> Visitor<'a> {
                                 .or_else(|| self.callback_parameter(node, p));
                             self.bindings.push((name, ty));
                         } else {
-                            self.shadow_constants(param);
+                            self.shadow_outer_bindings(param);
                         }
                     }
                 }
