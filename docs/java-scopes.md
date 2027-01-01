@@ -1,5 +1,7 @@
 # Java の修飾名検索と評価
 
+[Apache Cassandra・OpenSearch での v34 評価](java-cassandra-opensearch-v34.md)では、参照の検出漏れ、過剰な候補、大きな継承階層での検索時間を調べた。
+
 [Spring Framework での v32 評価](java-spring-v32.md)では、継承したオーバーロードや入れ子クラスなどの未検出例を調べた。
 
 既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v34 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
