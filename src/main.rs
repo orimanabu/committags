@@ -1,5 +1,6 @@
 mod blocks;
 mod cache;
+mod cpp_search;
 mod ctags;
 mod deferred;
 mod dictionary;
@@ -348,6 +349,9 @@ impl Search<'_> {
     fn lookup(&self, name: &str, def: bool, mode: Lookup) -> Result<Hits> {
         self.db.execute("DELETE FROM matches", [])?;
         let mut key = name.to_owned();
+        if self.tree_sitter && mode == Lookup::Normal {
+            cpp_search::lookup(self, name, def)?;
+        }
         if self.tree_sitter {
             match name.matches("::").count() {
                 0 if name.contains('.') => {}

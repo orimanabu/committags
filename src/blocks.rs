@@ -55,6 +55,19 @@ fn filter(hashes: &mut Vec<u64>) -> Vec<u8> {
 // Each record is name NUL, a 7-bit blob offset plus definition flag,
 // positive LEB128 line gaps, then NUL. Positive canonical gaps never contain NUL.
 pub fn encode(tags: Tags, base: i64, opt: Options) -> Result<Vec<Block>> {
+    encode_records(tags, base, opt, |mut lines, raw| {
+        crate::lines::encode_gaps(&mut lines, raw)
+    })
+}
+
+// Metadata blocks use the same directory, filtering and GC as line postings.
+// Payloads must be nonempty and NUL-free, and keys must be sorted.
+pub(crate) fn encode_records<T>(
+    entries: std::collections::BTreeMap<(String, bool, i64), T>,
+    base: i64,
+    opt: Options,
+    append: impl Fn(T, &mut Vec<u8>),
+) -> Result<Vec<Block>> {
     let mut encoder = Compressor::new(opt.level)?;
     let mut blocks = Vec::new();
     let mut raw = Vec::with_capacity(opt.bytes);
@@ -62,7 +75,7 @@ pub fn encode(tags: Tags, base: i64, opt: Options) -> Result<Vec<Block>> {
     let mut first = String::new();
     let mut last = String::new();
     let mut last_def = false;
-    for ((symbol, def, id), mut lines) in tags {
+    for ((symbol, def, id), value) in entries {
         ensure!(
             !symbol.is_empty() && !symbol.contains('\0'),
             "invalid tag name"
@@ -79,7 +92,7 @@ pub fn encode(tags: Tags, base: i64, opt: Options) -> Result<Vec<Block>> {
         raw.extend_from_slice(symbol.as_bytes());
         raw.push(0);
         raw.push(offset as u8 | ((def as u8) << 7));
-        crate::lines::encode_gaps(&mut lines, &mut raw);
+        append(value, &mut raw);
         raw.push(0);
         ensure!(raw.len() <= MAX_RAW, "tag block exceeds safety limit");
         last = symbol;
@@ -263,9 +276,14 @@ pub(crate) fn lookup_many(
             )
         })
         .collect();
-    let mut stmt = db.prepare("SELECT first,last,base,filter,id FROM blocks")?;
+    let Some((lower, upper)) = symbols.first().zip(symbols.last()) else {
+        return Ok(());
+    };
+    let mut stmt = db.prepare_cached(
+        "SELECT first,last,base,filter,id FROM blocks WHERE first<=?2 AND last>=?1",
+    )?;
     let mut payload = db.prepare("SELECT data FROM payloads WHERE id=?")?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(params![lower, upper])?;
     let mut decoder = Decompressor::new()?;
     let mut raw = Vec::new();
     while let Some(row) = rows.next()? {

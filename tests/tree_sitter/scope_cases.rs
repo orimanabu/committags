@@ -6074,7 +6074,7 @@ fn cpp_explicit_type_and_enum_uses() {
 }
 
 #[test]
-fn cpp_known_gaps_aliases_and_implicit_receivers() {
+fn cpp_aliases_and_implicit_receivers() {
     fixture(
         &[(
             "test.cc",
@@ -6087,13 +6087,7 @@ void use(Handle c) { c->run(); }
 "#,
         )],
         |c| {
-            c.gap(
-                "C++ aliases and implicit this are unresolved",
-                "ref",
-                "Client::run",
-                "",
-                "test.cc:3\ntest.cc:6\n",
-            );
+            c.check("ref", "Client::run", "test.cc:3\ntest.cc:6\n");
         },
     );
 }
@@ -6131,4 +6125,160 @@ fn cpp_header_changes_follow_snapshots() {
             }
         }
     }
+}
+
+#[test]
+fn cpp_header_fields_chains_and_shadowing() {
+    fixture(
+        &[
+            (
+                "types.h",
+                r#"class Job { public: void run() {} };
+class Other { public: void run() {} };
+typedef Job* Ptr;
+using Handle = Ptr;
+#ifdef __cplusplus
+#define JOB_PTR Job *
+#else
+#define JOB_PTR void *
+#endif
+struct Worker {
+    void start();
+    void again() { start(); task->run(); }
+    Handle task;
+};
+"#,
+            ),
+            (
+                "use.cc",
+                r#"void Worker::start() {
+ task->run();
+ this->task->run();
+ { Other task; task.run(); }
+ { auto task = unknown(); task.run(); }
+}
+void f(JOB_PTR j, Handle h, Ptr p) {
+ j->run();
+ h->run();
+ p->run();
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "Worker::start", "types.h:12\n");
+            c.check(
+                "ref",
+                "Job::run",
+                "types.h:12\nuse.cc:2\nuse.cc:3\nuse.cc:8\nuse.cc:9\nuse.cc:10\n",
+            );
+            c.check("ref", "Other::run", "use.cc:4\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_alias_conflicts_cycles_and_block_scope() {
+    fixture(
+        &[
+            (
+                "types.hpp",
+                "struct A { void run() {} };\nstruct B { void run() {} };\n",
+            ),
+            ("one.h", "using Handle = A*;\nusing Cycle = Loop;\n"),
+            ("two.h", "using Handle = B*;\nusing Loop = Cycle;\n"),
+            (
+                "use.cc",
+                r#"void ambiguous(Handle h) { h->run(); }
+void local() {
+  using Local = A*;
+  Local a;
+  a->run();
+  { typedef B* Local; Local b; b->run(); }
+  a->run();
+}
+void cycle(Cycle c) { c.run(); }
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "A::run", "use.cc:5\nuse.cc:7\n");
+            c.check("ref", "B::run", "use.cc:6\n");
+            c.check("ref", "Loop::run", "");
+        },
+    );
+}
+
+#[test]
+fn cpp_header_alias_and_field_types_follow_deltas_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cpp")), "// empty\n").unwrap();
+    }
+    fs::write(
+        root.join("types.hpp"),
+        "struct A { void run() {} };\nstruct B { void run() {} };",
+    )
+    .unwrap();
+    fs::write(
+        root.join("use.cc"),
+        "void Holder::call() { field.run(); }\nvoid invoke(Handle h) { h->run(); }",
+    )
+    .unwrap();
+    for ty in ["A", "B"] {
+        fs::write(
+            root.join("holder.h"),
+            format!("typedef {ty} *Handle;\nclass Holder {{ {ty} field; void call(); }};"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("{ty}::run")]);
+            assert_eq!(hits, "use.cc:1\nuse.cc:2\n");
+            if ty == "B" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert!(cli(root, z, &["ref", "A::run"]).0.is_empty());
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(root, z, &["ref", "A::run", "--rev", "HEAD~1"]).0,
+                    "use.cc:1\nuse.cc:2\n"
+                );
+                assert!(
+                    cli(root, z, &["ref", "B::run", "--rev", "HEAD~1"])
+                        .0
+                        .is_empty()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpp_packed_symbols_keep_prefixes_and_line_numbers() {
+    let prefix = "shared".repeat(24);
+    let first = format!("{prefix}One");
+    let second = format!("{prefix}Two");
+    let mut source =
+        format!("namespace a {{ void {first}() {{}} }}\nnamespace b {{ void {second}() {{}} }}\n");
+    for i in 0..130 {
+        source.push_str(&format!("void example{i}() {{}}\n"));
+    }
+    source.push_str(&format!(
+        "void use() {{ a::{first}(); b::{second}(); }}\nvoid again() {{ a::{first}(); }}\n"
+    ));
+    fixture(&[("names.cc", &source)], |c| {
+        c.check("def", &first, "names.cc:1\n");
+        c.check("def", &second, "names.cc:2\n");
+        c.check("ref", &first, "names.cc:133\nnames.cc:134\n");
+        c.check(
+            "ref",
+            &format!("a::{first}"),
+            "names.cc:133\nnames.cc:134\n",
+        );
+        c.check("ref", &second, "names.cc:133\n");
+        c.check("def", "example12", "names.cc:15\n");
+        c.check("def", "example120", "names.cc:123\n");
+    });
 }

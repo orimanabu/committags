@@ -1,5 +1,6 @@
 //! File-local C++ scopes. Never depend on the checkout or include search path.
 use super::bindings::visible;
+use crate::cpp_search::Index;
 use anyhow::Result;
 use tree_sitter::Node;
 
@@ -20,29 +21,38 @@ pub(super) fn header(source: &[u8]) -> bool {
             b"public:",
             b"private:",
             b"protected:",
-            b"using namespace ",
+            b"using ",
         ]
         .iter()
         .any(|s| line.starts_with(s))
+            || line.strip_prefix(b"typedef ").is_some_and(|rest| {
+                rest.first().is_some_and(u8::is_ascii_uppercase) && rest.contains(&b'*')
+            })
+            || (line.starts_with(b"struct ") && line.contains(&b'{') && line.contains(&b'('))
     })
 }
 
 pub(super) fn collect(
     root: Node,
     source: &[u8],
-    add: impl FnMut(&str, bool, usize) -> Result<()>,
+    index: &mut Index,
+    add: Option<impl FnMut(&str, bool, usize) -> Result<()>>,
 ) -> Result<()> {
     Visitor {
         source,
+        index,
+        aliases: vec![],
         add,
         locals: Vec::new(),
     }
     .walk(root, "", "", 0)
 }
 
-struct Visitor<'a, F> {
+struct Visitor<'a, 'b, F> {
+    index: &'b mut Index,
+    aliases: Vec<(&'a str, String)>,
     source: &'a [u8],
-    add: F,
+    add: Option<F>,
     locals: Vec<(&'a str, Option<String>)>,
 }
 
@@ -54,7 +64,7 @@ fn qualify(scope: &str, name: &str) -> String {
     }
 }
 
-impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
+impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
     fn text(&self, n: Node) -> &'a str {
         std::str::from_utf8(&self.source[n.byte_range()]).unwrap_or("")
     }
@@ -98,16 +108,113 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
         }
     }
 
+    fn record(&mut self, key: &str, def: bool, line: usize) -> Result<()> {
+        if key.contains('\0') {
+            return Ok(());
+        }
+        if let Some(add) = &mut self.add {
+            add(key, def, line)
+        } else {
+            self.index.record(key, def, line)
+        }
+    }
+
+    fn ty(&self, n: Node) -> Option<String> {
+        let n = if n.kind() == "type_descriptor" {
+            n.child_by_field_name("type")?
+        } else {
+            n
+        };
+        let (name, _) = self.path(n, 0)?;
+        let name = name.trim_start_matches("::");
+        Some(
+            visible(&self.aliases, name)
+                .cloned()
+                .unwrap_or_else(|| name.to_owned()),
+        )
+    }
+
+    fn alias(&mut self, name: Node, ty: Option<&str>, scope: &str, local: bool) -> Result<()> {
+        let alias = self.text(name);
+        if !local {
+            let qualified = qualify(scope, alias);
+            self.record(&qualified, true, name.start_position().row + 1)?;
+            if let Some(ty) = ty {
+                self.index.edge(&qualified, ty);
+            }
+        }
+        if let Some(ty) = ty {
+            self.aliases.push((alias, ty.to_owned()));
+        }
+        Ok(())
+    }
+
+    // Recognize object-like type macros in the C++ arm of a compatibility header.
+    fn macro_type(&mut self, n: Node) {
+        let Some(parent) = n.parent() else {
+            return;
+        };
+        if !matches!(parent.kind(), "preproc_ifdef" | "preproc_if")
+            || !parent
+                .child_by_field_name("name")
+                .or_else(|| parent.child_by_field_name("condition"))
+                .is_some_and(|v| self.text(v) == "__cplusplus")
+            || self.text(parent).starts_with("#ifndef")
+        {
+            return;
+        }
+        if let (Some(name), Some(value)) = (
+            n.child_by_field_name("name"),
+            n.child_by_field_name("value"),
+        ) {
+            let ty = self.text(value).trim().strip_suffix('*').map(str::trim);
+            if let Some(ty) = ty.filter(|v| {
+                v.starts_with(char::is_uppercase)
+                    && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }) {
+                self.index.edge(self.text(name), ty);
+            }
+        }
+    }
+
     fn call(&mut self, f: Node, owner: &str) -> Result<()> {
+        if matches!(f.kind(), "identifier" | "template_function") && !owner.is_empty() {
+            if let Some((name, leaf)) = self.path(f, 0)
+                && visible(&self.locals, &name).is_none()
+            {
+                self.record(&qualify(owner, &name), false, leaf.start_position().row + 1)?;
+            }
+            return Ok(());
+        }
         if f.kind() != "field_expression" {
             return Ok(());
         }
         let Some(obj) = f.child_by_field_name("argument") else {
             return Ok(());
         };
+        let field;
         let ty = match obj.kind() {
             "this" => Some(owner),
-            "identifier" => visible(&self.locals, self.text(obj)).and_then(Option::as_deref),
+            "identifier" => match visible(&self.locals, self.text(obj)) {
+                Some(ty) => ty.as_deref(),
+                None if !owner.is_empty() => {
+                    field = crate::cpp_search::field_key(&format!("{owner}.{}", self.text(obj)));
+                    Some(field.as_str())
+                }
+                _ => None,
+            },
+            "field_expression"
+                if !owner.is_empty()
+                    && obj
+                        .child_by_field_name("argument")
+                        .is_some_and(|o| o.kind() == "this") =>
+            {
+                let Some(member) = obj.child_by_field_name("field") else {
+                    return Ok(());
+                };
+                field = crate::cpp_search::field_key(&format!("{owner}.{}", self.text(member)));
+                Some(field.as_str())
+            }
             _ => None,
         };
         if let Some(ty) = ty.filter(|ty| !ty.is_empty())
@@ -115,7 +222,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
                 .child_by_field_name("field")
                 .and_then(|field| self.path(field, 0))
         {
-            (self.add)(&qualify(ty, &name), false, leaf.start_position().row + 1)?;
+            self.record(&qualify(ty, &name), false, leaf.start_position().row + 1)?;
         }
         Ok(())
     }
@@ -125,11 +232,39 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
             return Ok(());
         }
         let mark = self.locals.len();
+        let aliases = self.aliases.len();
         let field = |k| n.child_by_field_name(k);
         let mut scope = scope;
         let mut owner = owner;
         let full;
         match n.kind() {
+            "preproc_def" => self.macro_type(n),
+            "alias_declaration" | "type_definition" => {
+                let ty = field("type").and_then(|t| self.ty(t));
+                let local = n.parent().is_some_and(|p| p.kind() == "compound_statement");
+                if let Some(name) = field("name") {
+                    self.alias(name, ty.as_deref(), scope, local)?;
+                } else {
+                    for d in n.children_by_field_name("declarator", &mut n.walk()) {
+                        if let Some((_, name)) = self.path(d, 0) {
+                            self.alias(name, ty.as_deref(), scope, local)?;
+                        }
+                    }
+                }
+            }
+            "field_declaration" if !owner.is_empty() => {
+                if let Some(ty) = field("type").and_then(|t| self.ty(t)) {
+                    for d in n.children_by_field_name("declarator", &mut n.walk()) {
+                        if let Some((_, name)) = self.path(d, 0)
+                            && name.kind() == "field_identifier"
+                            && !self.text(d).contains('(')
+                        {
+                            self.index
+                                .edge(&format!("{owner}.{}", self.text(name)), &ty);
+                        }
+                    }
+                }
+            }
             "namespace_definition" => {
                 if let Some((name, _)) = field("name").and_then(|v| self.path(v, 0)) {
                     full = qualify(scope, &name);
@@ -140,15 +275,14 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
             | "struct_specifier"
             | "union_specifier"
             | "enum_specifier"
-            | "function_definition"
-            | "alias_declaration" => {
+            | "function_definition" => {
                 let function = n.kind() == "function_definition";
-                if (function || n.kind() == "alias_declaration" || field("body").is_some())
+                if (function || field("body").is_some())
                     && let Some((name, leaf)) = field(if function { "declarator" } else { "name" })
                         .and_then(|v| self.path(v, 0))
                 {
                     full = qualify(scope, &name);
-                    (self.add)(&full, true, leaf.start_position().row + 1)?;
+                    self.record(&full, true, leaf.start_position().row + 1)?;
                     if function {
                         if name.contains("::") {
                             owner = full.rsplit_once("::").map_or("", |(p, _)| p);
@@ -162,16 +296,14 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
             "enumerator" => {
                 if let Some(name) = field("name") {
                     let key = qualify(scope, self.text(name));
-                    (self.add)(&key, true, name.start_position().row + 1)?;
+                    self.record(&key, true, name.start_position().row + 1)?;
                 }
             }
             "declaration"
             | "parameter_declaration"
             | "optional_parameter_declaration"
             | "for_range_loop" => {
-                let ty = field("type")
-                    .and_then(|t| self.path(t, 0))
-                    .map(|(name, _)| name.trim_start_matches("::").to_owned());
+                let ty = field("type").and_then(|t| self.ty(t));
                 for d in n.children_by_field_name("declarator", &mut n.walk()) {
                     if let Some((_, leaf)) = self.path(d, 0)
                         && leaf.kind() == "identifier"
@@ -189,7 +321,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
                     && parent.child_by_field_name("name") != Some(n)
                     && let Some((name, leaf)) = self.path(n, 0)
                 {
-                    (self.add)(
+                    self.record(
                         name.trim_start_matches("::"),
                         false,
                         leaf.start_position().row + 1,
@@ -236,6 +368,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, F> {
                 | "namespace_definition"
         ) {
             self.locals.truncate(mark);
+            self.aliases.truncate(aliases);
         }
         Ok(())
     }

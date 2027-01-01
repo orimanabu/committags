@@ -35,11 +35,15 @@ impl Extractor {
         id: i64,
         tags: &mut Tags,
         compressed: bool,
+        links: &mut Vec<crate::modules::Link>,
     ) -> Result<()> {
+        let mut local = Tags::new();
+        let compact = self.cpp && !compressed;
         let mut insert = |bytes: &[u8], def: bool, row: usize| -> Result<()> {
             if !bytes.is_empty() {
                 let name = std::str::from_utf8(bytes)?;
-                tags.entry((name.to_owned(), def, id))
+                (if compact { &mut local } else { &mut *tags })
+                    .entry((name.to_owned(), def, id))
                     .or_default()
                     .push(u32::try_from(row + 1)?);
             }
@@ -51,6 +55,7 @@ impl Extractor {
             for (name, def, row) in macros {
                 insert(name, def, row)?;
             }
+            tags.extend(local);
             return Ok(());
         }
         let tree = self
@@ -101,11 +106,15 @@ impl Extractor {
             }
         }
         if self.cpp {
+            let mut index = crate::cpp_search::Index::default();
+            index.simple(local, tags);
             super::cpp::collect(
                 tree.root_node(),
                 source,
-                super::qualified_tags(tags, id, compressed),
+                &mut index,
+                compressed.then(|| super::qualified_tags(tags, id, true)),
             )?;
+            index.store(id, links);
         }
         Ok(())
     }
@@ -301,7 +310,7 @@ mod tests {
             ] {
                 let source = source.as_bytes();
                 let mut expected = Tags::new();
-                extractor.collect(source, 1, &mut expected, false)?;
+                extractor.collect(source, 1, &mut expected, false, &mut Vec::new())?;
                 let mut actual = Tags::new();
                 for (name, def, row) in numeric_macros(source).unwrap() {
                     actual
@@ -321,11 +330,11 @@ mod tests {
         let mut source = "// padding\n".repeat(7000);
         source.push_str("#define FIRST 0x10UL\n");
         let mut tags = Tags::new();
-        extractor.collect(source.as_bytes(), 1, &mut tags, false)?;
+        extractor.collect(source.as_bytes(), 1, &mut tags, false, &mut Vec::new())?;
         assert_eq!(tags[&("FIRST".into(), true, 1)], [7001]);
 
         source.push_str("#define SECOND FIRST\n");
-        extractor.collect(source.as_bytes(), 2, &mut tags, false)?;
+        extractor.collect(source.as_bytes(), 2, &mut tags, false, &mut Vec::new())?;
         assert_eq!(tags[&("FIRST".into(), true, 2)], [7001]);
         assert_eq!(tags[&("FIRST".into(), false, 2)], [7002]);
         assert_eq!(tags[&("SECOND".into(), true, 2)], [7002]);

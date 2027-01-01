@@ -73,7 +73,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v51\n");
+    let mut key = String::from("tree-sitter-v52\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -178,9 +178,13 @@ impl Worker {
                 &mut self.links,
             ),
             Extractor::Java(parser) => parser.collect(&self.source, blob.id, tags, &mut self.links),
-            Extractor::CFamily(parser) => {
-                parser.collect(&self.source, blob.id, tags, self.compressed)
-            }
+            Extractor::CFamily(parser) => parser.collect(
+                &self.source,
+                blob.id,
+                tags,
+                self.compressed,
+                &mut self.links,
+            ),
         }
     }
 }

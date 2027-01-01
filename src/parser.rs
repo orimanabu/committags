@@ -460,16 +460,23 @@ pub fn parse(
                         }?;
                         let count = tags.len();
                         let start = Instant::now();
-                        let data = match opt {
-                            Some(opt) => {
-                                Batch::Blocks(crate::blocks::encode(tags, batch[0].id, opt)?)
-                            }
-                            None => Batch::Rows(tags),
-                        };
-                        let links = syntax
+                        let mut links = syntax
                             .as_mut()
                             .map(|w| std::mem::take(&mut w.links))
                             .unwrap_or_default();
+                        let data = match opt {
+                            Some(opt) => {
+                                let mut blocks = crate::blocks::encode(tags, batch[0].id, opt)?;
+                                crate::cpp_search::compress(
+                                    &mut links,
+                                    &mut blocks,
+                                    batch[0].id,
+                                    opt,
+                                )?;
+                                Batch::Blocks(blocks)
+                            }
+                            None => Batch::Rows(tags),
+                        };
                         if sender
                             .send(Ok((data, links, g, p + start.elapsed(), count)))
                             .is_err()

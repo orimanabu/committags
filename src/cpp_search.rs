@@ -1,0 +1,330 @@
+//! C++ receiver names and type relationships are resolved in the selected tree.
+use crate::{
+    Search, lines,
+    modules::Link,
+    parser::Tags,
+    scoped_search::{ACTIVE, LAYERS},
+};
+use anyhow::{Context, Result, ensure};
+use rusqlite::params;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn split(name: &str) -> (&str, &str) {
+    name.rsplit_once("::").unwrap_or(("", name))
+}
+
+type Entries = BTreeMap<(String, bool), Vec<u32>>;
+
+#[derive(Default)]
+pub(crate) struct Index {
+    postings: BTreeMap<String, Entries>,
+    groups: BTreeMap<String, Vec<u8>>,
+}
+
+impl Index {
+    pub fn record(&mut self, name: &str, def: bool, line: usize) -> Result<()> {
+        if let Some((owner, member)) = name.rsplit_once("::") {
+            self.postings
+                .entry(owner.to_owned())
+                .or_default()
+                .entry((member.to_owned(), def))
+                .or_default()
+                .push(line.try_into()?);
+        }
+        Ok(())
+    }
+
+    // Reverse edges allow Client::send to include Ptr::send and Server.field::send
+    // without re-parsing callers after a header edit.
+    pub fn edge(&mut self, receiver: &str, ty: &str) {
+        if ty.is_empty() || receiver == ty || ty.contains('\0') || receiver.contains('\0') {
+            return;
+        }
+        // Verify global aliases in the active snapshot before following them.
+        if !receiver.contains('.') {
+            let names = self.groups.entry(format!("C={receiver}")).or_default();
+            names.extend(ty.as_bytes());
+            names.push(0);
+        }
+        let (ns, short) = split(ty);
+        let buf = self.groups.entry(format!("C+{short}")).or_default();
+        buf.extend(ns.as_bytes());
+        buf.push(0);
+        buf.extend(receiver.as_bytes());
+        buf.push(0);
+    }
+
+    // Group simple names by their leading byte. Keep tiny blobs on the
+    // existing path, where a separate directory would cost more than it saves.
+    pub fn simple(&mut self, local: Tags, tags: &mut Tags) {
+        if local.len() < 16 {
+            tags.extend(local);
+            return;
+        }
+        let mut last = String::new();
+        for ((name, def, _), mut rows) in local {
+            let buf = self.groups.entry(simple_key(&name)).or_default();
+            encode(buf, &last, &name, def, &mut rows);
+            last = name;
+        }
+    }
+
+    pub fn store(mut self, id: i64, links: &mut Vec<Link>) {
+        for (owner, entries) in self.postings {
+            let (ns, short) = split(&owner);
+            let buf = self.groups.entry(format!("C:{short}")).or_default();
+            buf.extend(ns.as_bytes());
+            buf.push(0);
+            let mut last = String::new();
+            for ((member, def), mut rows) in entries {
+                encode(buf, &last, &member, def, &mut rows);
+                last = member;
+            }
+            buf.push(0);
+        }
+        for (key, data) in self.groups {
+            links.push(Link::Deferred {
+                blob: id,
+                key,
+                data,
+            });
+        }
+    }
+}
+
+fn simple_key(name: &str) -> String {
+    format!("C!{}", name.as_bytes()[0])
+}
+
+// The control byte holds the definition bit and one plus the common byte
+// prefix length. Zero terminates a group. Positive LEB128 gaps contain no NUL.
+fn encode(buf: &mut Vec<u8>, last: &str, name: &str, def: bool, rows: &mut [u32]) {
+    let prefix = last
+        .bytes()
+        .zip(name.bytes())
+        .take(126)
+        .take_while(|(a, b)| a == b)
+        .count();
+    buf.push((prefix as u8 + 1) | if def { 128 } else { 0 });
+    buf.extend(&name.as_bytes()[prefix..]);
+    buf.push(0);
+    lines::encode_gaps(rows, buf);
+    buf.push(0);
+}
+
+fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let i = bytes
+        .iter()
+        .position(|b| *b == 0)
+        .context("truncated C++ record")?;
+    let value = &bytes[..i];
+    *bytes = &bytes[i + 1..];
+    Ok(value)
+}
+
+const INTERNAL: char = crate::type_resolution::INTERNAL;
+
+// Keep synthetic field receivers together in the compressed directory. The
+// declaring class is known, so these internal keys need no suffix aliases.
+pub(crate) fn field_key(owner: &str) -> String {
+    format!("{INTERNAL}F{}", owner.replace("::", "/"))
+}
+
+// Only C++ type edges contain NUL-delimited UTF-8 fields. Replace the
+// delimiters with an impossible UTF-8 byte inside the posting block.
+pub(crate) fn compress(
+    links: &mut Vec<Link>,
+    blocks: &mut Vec<crate::blocks::Block>,
+    base: i64,
+    opt: crate::blocks::Options,
+) -> Result<()> {
+    let mut edges = BTreeMap::new();
+    let is_edge = |link: &mut Link| match link {
+        Link::Deferred { key, .. } => key.starts_with("C+") || key.starts_with("C="),
+        _ => false,
+    };
+    for link in links.extract_if(.., is_edge) {
+        if let Link::Deferred { blob, key, data } = link {
+            edges.insert((format!("{INTERNAL}{key}"), false, blob), data);
+        }
+    }
+    if !edges.is_empty() {
+        blocks.extend(crate::blocks::encode_records(
+            edges,
+            base,
+            opt,
+            |data, raw| {
+                raw.extend(data.into_iter().map(|b| if b == 0 { 255 } else { b }));
+            },
+        )?);
+    }
+    Ok(())
+}
+
+fn records(
+    search: &Search,
+    key: &str,
+    mut read: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if search.compressed {
+        let mut active = search.db.prepare_cached(&format!(
+            "{LAYERS}, t(blob) AS (VALUES(?2))
+             SELECT EXISTS(SELECT 1 FROM layers CROSS JOIN t CROSS JOIN files f WHERE 1 {ACTIVE})"
+        ))?;
+        let mut buf = Vec::new();
+        return crate::blocks::lookup_many(
+            search.db,
+            &[format!("{INTERNAL}{key}")],
+            |_, blob, _, data| {
+                if active.query_row(params![search.id, blob], |r| r.get::<_, bool>(0))? {
+                    buf.clear();
+                    buf.extend(data.iter().map(|&b| if b == 255 { 0 } else { b }));
+                    read(blob, &buf)?;
+                }
+                Ok(())
+            },
+        );
+    }
+    let mut stmt = search.db.prepare_cached(&format!(
+        "{LAYERS} SELECT t.blob,t.data FROM deferred t WHERE t.symbol=?2
+          AND EXISTS(SELECT 1 FROM layers CROSS JOIN files f WHERE 1 {ACTIVE})"
+    ))?;
+    let mut rows = stmt.query(params![search.id, key])?;
+    while let Some(row) = rows.next()? {
+        read(row.get(0)?, row.get_ref(1)?.as_blob()?)?;
+    }
+    Ok(())
+}
+
+fn postings(
+    search: &Search,
+    owner: Option<&str>,
+    member: &str,
+    def: bool,
+    alias: bool,
+) -> Result<()> {
+    let key = owner.map_or_else(|| simple_key(member), |s| format!("C:{}", split(s).1));
+    let namespace = owner.and_then(|s| s.rsplit_once("::")).map(|(ns, _)| ns);
+    let mut insert = search
+        .db
+        .prepare_cached("INSERT INTO matches VALUES(?,?,?)")?;
+    let mut name = Vec::<u8>::new();
+    records(search, &key, |id, mut data| {
+        while !data.is_empty() {
+            let ns = if owner.is_some() {
+                field(&mut data)?
+            } else {
+                &[]
+            };
+            let matched = namespace.is_none_or(|want| want.as_bytes() == ns);
+            name.clear();
+            while !data.is_empty() {
+                let key = field(&mut data)?;
+                if key.is_empty() {
+                    break;
+                }
+                let rows = field(&mut data)?;
+                if !matched {
+                    continue;
+                }
+                let prefix = usize::from(key[0] & 127);
+                ensure!(
+                    prefix > 0 && prefix <= name.len() + 1,
+                    "invalid C++ name prefix"
+                );
+                name.truncate(prefix - 1);
+                name.extend(&key[1..]);
+                let definition = key[0] & 128 != 0;
+                if name == member.as_bytes() && (!def || definition) && !(alias && definition) {
+                    insert.execute(params![id, rows, definition])?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn lookup(search: &Search, name: &str, def: bool) -> Result<()> {
+    let Some((owner, member)) = name.rsplit_once("::") else {
+        if !search.compressed && !name.is_empty() {
+            postings(search, None, name, def, false)?;
+        }
+        return Ok(());
+    };
+    if !search.compressed {
+        postings(search, Some(owner), member, def, false)?;
+    }
+    if def {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::from([owner.to_owned()]);
+    let mut pending = vec![owner.to_owned()];
+    let mut aliases = BTreeSet::new();
+    let mut followed = 0;
+    while let Some(ty) = pending.pop() {
+        let (ns, short) = split(&ty);
+        let mut candidates = BTreeSet::new();
+        records(search, &format!("C+{short}"), |_, mut data| {
+            while !data.is_empty() {
+                let target = field(&mut data)?;
+                let receiver = std::str::from_utf8(field(&mut data)?)?;
+                if ns.is_empty() || ns.as_bytes() == target {
+                    candidates.insert(receiver.to_owned());
+                }
+            }
+            Ok(())
+        })?;
+        for receiver in candidates {
+            if !seen.insert(receiver.clone()) {
+                continue;
+            }
+            if !receiver.contains('.') {
+                // Bound transitive aliases independently of the number of fields.
+                if followed >= 256 {
+                    continue;
+                }
+                followed += 1;
+                let mut targets = BTreeSet::new();
+                records(search, &format!("C={receiver}"), |_, mut data| {
+                    while !data.is_empty() {
+                        targets.insert(field(&mut data)?.to_vec());
+                    }
+                    Ok(())
+                })?;
+                if targets.len() != 1 {
+                    continue;
+                }
+                pending.push(receiver.clone());
+            }
+            aliases.insert(if receiver.contains('.') {
+                field_key(&receiver)
+            } else {
+                receiver
+            });
+        }
+    }
+    if search.compressed && !aliases.is_empty() {
+        let mut keys = Vec::new();
+        for alias in aliases {
+            keys.push(format!("{alias}::{member}"));
+            if !alias.contains("::") && !alias.starts_with(INTERNAL) {
+                keys.push(format!("{}{alias}::{member}", crate::syntax::SUFFIX));
+            }
+        }
+        keys.sort_unstable();
+        let mut insert = search
+            .db
+            .prepare_cached("INSERT INTO matches VALUES(?,?,0)")?;
+        crate::blocks::lookup_many(search.db, &keys, |_, blob, definition, rows| {
+            if !definition {
+                insert.execute(params![blob, rows])?;
+            }
+            Ok(())
+        })?;
+    } else {
+        for alias in aliases {
+            postings(search, Some(&alias), member, false, true)?;
+        }
+    }
+    Ok(())
+}
