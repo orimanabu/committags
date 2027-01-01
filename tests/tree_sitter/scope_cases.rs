@@ -5053,3 +5053,124 @@ fn test(v: Vec<Job>, o: Option<Job>, a: &[Job], b: std::vec::Vec<Job>) {
         },
     );
 }
+
+#[test]
+fn projection_typescript_callback_positions_and_overrides() {
+    fixture(
+        &[(
+            "app.ts",
+            r#"class Job {run(){}}
+class Other {run(){}}
+function work(xs: Job[], p: Promise<Job>) {
+    xs.find(x=>x.run()).run();
+    xs.findLast(x=>true).run();
+    xs.forEach(x=>x.run());
+    xs.forEach((x,i)=>i.run());
+    xs.forEach(function(x){x.run()});
+    xs.forEach((x: Other)=>x.run());
+    p.then(x=>x.run(), e=>e.run());
+    p.then(x=>0,e=>e.run());
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "app.ts#Job.run",
+                "app.ts:4\napp.ts:5\napp.ts:6\napp.ts:8\napp.ts:10\n",
+            );
+            c.check("ref", "app.ts#Other.run", "app.ts:9\n");
+        },
+    );
+}
+
+#[test]
+fn projection_javascript_callbacks_need_type_evidence() {
+    fixture(
+        &[(
+            "app.js",
+            r#"class Job {run(){}}
+/** @param {Job[]} xs @param {Promise<Job>} p */
+function work(xs,p,unknown) {
+    xs.forEach(x=>x.run());
+    xs.findLast(x=>true).run();
+    p.then((x)=>x.run());
+    unknown.forEach(x=>x.run());
+}
+"#,
+        )],
+        |c| c.check("ref", "app.js#Job.run", "app.js:4\napp.js:5\napp.js:6\n"),
+    );
+}
+
+#[test]
+fn projection_python_mapping_defaults_and_cast_imports() {
+    fixture(
+        &[(
+            "mod.py",
+            r#"from typing import Mapping, cast as convert
+import typing as t
+from typing_extensions import cast
+class Job:
+    def run(self): pass
+def work(xs: Mapping[str, Job], x):
+    xs.get('a').run()
+    xs.get('a', None).run()
+    xs.get('a', x).run()
+    convert(Job, x).run()
+    t.cast(Job, x).run()
+    cast(Job, x).run()
+def shadow(cast, x):
+    cast(Job, x).run()
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "mod.py#Job.run",
+                "mod.py:7\nmod.py:8\nmod.py:10\nmod.py:11\nmod.py:12\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn projection_results_follow_producer_revision_after_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("use.ts"), "import {jobs, load} from './api';\njobs().forEach(j=>j.run());\nload().then(j=>j.run());\njobs().find(j=>true).run();\n").unwrap();
+    fs::write(
+        root.join("use.py"),
+        "from api import jobs\njobs().get('key').run()\njobs().get('key', 42).run()\n",
+    )
+    .unwrap();
+    for ty in ["A", "B"] {
+        fs::write(root.join("api.ts"),format!("export class A {{run(){{}}}}\nexport class B {{run(){{}}}}\nexport function jobs(): {ty}[] {{return []}}\nexport function load(): Promise<{ty}> {{throw 0}}\n")).unwrap();
+        fs::write(root.join("api.py"),format!("class A:\n    def run(self): pass\nclass B:\n    def run(self): pass\ndef jobs() -> dict[str, {ty}]: pass\n")).unwrap();
+        commit(root);
+        for z in [false, true] {
+            for (ext, expected) in [
+                ("ts", "use.ts:2\nuse.ts:3\nuse.ts:4\n"),
+                ("py", "use.py:2\n"),
+            ] {
+                let query = |owner: &str, rev: &str| {
+                    cli(
+                        root,
+                        z,
+                        &["ref", &format!("api.{ext}#{owner}.run"), "--rev", rev],
+                    )
+                    .0
+                };
+                assert_eq!(query(ty, "HEAD"), expected, "{ext}");
+                if ty == "B" {
+                    assert_eq!(query("A", "HEAD"), "");
+                    assert_eq!(query("A", "HEAD~1"), expected);
+                    cli(root, z, &["cache", "gc", "--keep", "1"]);
+                    assert_eq!(query("A", "HEAD"), "");
+                    assert_eq!(query("A", "HEAD~1"), expected);
+                }
+            }
+        }
+    }
+}

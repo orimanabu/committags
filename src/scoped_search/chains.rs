@@ -43,8 +43,9 @@ impl Names {
         result
     }
 
-    fn get(&self, ty: &str) -> Option<&Item> {
-        self.items.get(base(ty).parse::<usize>().ok()?)
+    fn get(&self, ty: &str) -> Option<(usize, &Item)> {
+        let id = base(ty).parse::<usize>().ok()?;
+        Some((id, self.items.get(id)?))
     }
 }
 
@@ -89,7 +90,7 @@ impl Chains {
             if !seen.insert(ty.clone()) {
                 continue;
             }
-            let Some(origin) = self.names.get(&ty).cloned() else {
+            let Some(origin) = self.names.get(&ty).map(|(_, item)| item.clone()) else {
                 continue;
             };
             let (name, source) = parts(&origin.name);
@@ -176,11 +177,13 @@ impl Chains {
     fn step(&mut self, r: &mut Resolver, ty: &str, op: &str) -> Result<Vec<String>> {
         let args = arguments(ty);
         let index = match (base(ty), base(op)) {
-            ("%Mapping", "%values")
+            ("%Mapping", "%values" | "%get")
             | ("%Sequence" | "%Mapping", "%index")
             | ("%Sequence" | "%Iterable", "%element")
             | ("%Promise", "%await")
-            | ("%Array", "%index" | "at" | "pop" | "shift") => Some(0),
+            | ("%Array", "%index" | "%arrayItem" | "find" | "findLast" | "at" | "pop" | "shift") => {
+                Some(0)
+            }
             ("%Map", "get") => Some(1),
             ("%Array" | "%Set" | "%Iterator", "%element") => Some(0),
             ("%Map", "values" | "keys") => {
@@ -199,9 +202,10 @@ impl Chains {
         if let Some(i) = index {
             return Ok(args.get(i).map(|s| vec![s.to_string()]).unwrap_or_default());
         }
-        if ty.starts_with('%') || matches!(op, "%index" | "%await" | "%element") {
+        if ty.starts_with('%') || matches!(op, "%index" | "%await" | "%element" | "%arrayItem") {
             return Ok(vec![]);
         }
+        let op = if op == "%get" { "get" } else { op };
         let key = (ty.to_owned(), op.to_owned());
         if let Some(result) = self.steps.get(&key) {
             return Ok(result.clone());
@@ -232,6 +236,9 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
             .or_default()
             .push(edge.clone());
     }
+    // IDs include the declaring file and import source. Generic arguments
+    // no longer affect matching once the final receiver has been resolved.
+    let mut matches = HashMap::new();
     while let Some(row) = rows.next()? {
         let caller: String = row.get(0)?;
         let file = Path::new(&caller);
@@ -257,14 +264,16 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
             }
         }
         for ty in types {
-            let Some(origin) = chains.names.get(&ty) else {
+            let Some((id, origin)) = chains.names.get(&ty) else {
                 continue;
             };
-            let (name, source) = parts(&origin.name);
-            if r.imports.resolves(&origin.file, source, |path| {
-                targets.contains(&Item {
-                    file: path.to_owned(),
-                    name: name.to_owned(),
+            if crate::type_resolution::cached_match(&mut matches, id, || {
+                let (name, source) = parts(&origin.name);
+                r.imports.resolves(&origin.file, source, |path| {
+                    targets.contains(&Item {
+                        file: path.to_owned(),
+                        name: name.to_owned(),
+                    })
                 })
             })? {
                 hits.push((caller, lines::unpack(row.get_ref(2)?)?));

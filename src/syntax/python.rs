@@ -486,7 +486,48 @@ impl<'a> Visitor<'a, '_> {
                 if self.text(f) == "super" {
                     return self.class.as_ref()?.base.clone();
                 }
-                let (t, method) = self.callee(f, depth + 1)?;
+                let (mut t, method) = self.callee(f, depth + 1)?;
+                if method == "get" {
+                    let list = n.child_by_field_name("arguments")?;
+                    let mut cursor = list.walk();
+                    let mut args = list.named_children(&mut cursor).filter(|a| !a.is_extra());
+                    let key = args.next();
+                    // A different default can change the result type. Preserve
+                    // ordinary get calls for custom methods and ORM lookups.
+                    let known = key.is_some_and(|key| {
+                        !matches!(
+                            key.kind(),
+                            "keyword_argument" | "list_splat" | "dictionary_splat"
+                        )
+                    }) && args.next().is_none_or(|a| a.kind() == "none")
+                        && args.next().is_none();
+                    if t.form == Form::Mapping {
+                        t.form = Form::Direct;
+                        return known.then_some(t);
+                    }
+                    if known && matches!(t.form, Form::Call(_)) {
+                        return t.step("%get");
+                    }
+                }
+                if method.is_empty()
+                    && t.name == "cast"
+                    && matches!(t.source.as_str(), "typing" | "typing_extensions")
+                {
+                    let list = n.child_by_field_name("arguments")?;
+                    let mut cursor = list.walk();
+                    let mut args = list.named_children(&mut cursor).filter(|a| !a.is_extra());
+                    let ty = args.next()?;
+                    let value = args.next()?;
+                    if args.next().is_some()
+                        || matches!(
+                            value.kind(),
+                            "keyword_argument" | "list_splat" | "dictionary_splat"
+                        )
+                    {
+                        return None;
+                    }
+                    return self.annotation(self.text(ty), depth + 1);
+                }
                 if !method.is_empty() {
                     return t.step(method);
                 }
@@ -513,7 +554,7 @@ impl<'a> Visitor<'a, '_> {
                 return Some((field.clone(), ""));
             }
             let t = self.infer(object, depth + 1)?;
-            if matches!(t.form, Form::Call(_)) {
+            if matches!(t.form, Form::Call(_)) || (t.form == Form::Mapping && member == "get") {
                 return Some((t, member));
             }
             if t.form != Form::Direct {
@@ -548,7 +589,9 @@ impl<'a> Visitor<'a, '_> {
             self.site(attr, key, false, recipe);
             return;
         }
-        if let Some((t, member)) = self.callee(f, 0) {
+        if let Some((t, member)) = self.callee(f, 0)
+            && t.form == Form::Direct
+        {
             let key = if member.is_empty() {
                 t.name.to_owned()
             } else {

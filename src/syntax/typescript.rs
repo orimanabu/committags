@@ -492,6 +492,42 @@ impl<'a> Visitor<'a> {
         self.metadata(format!("R{key}"), result);
     }
 
+    // Contextual typing applies only to the first callback and its first
+    // parameter. Resolve the producer in the selected snapshot, not here.
+    fn callback_parameter(&self, function: Node, parameter: Node) -> Option<Target<'a>> {
+        if !matches!(function.kind(), "arrow_function" | "function_expression") {
+            return None;
+        }
+        if let Some(params) = function.child_by_field_name("parameters")
+            && params
+                .named_children(&mut params.walk())
+                .find(|n| !n.is_extra())?
+                != parameter
+        {
+            return None;
+        }
+        let args = function.parent()?;
+        if args.kind() != "arguments"
+            || args
+                .named_children(&mut args.walk())
+                .find(|n| !n.is_extra())?
+                != function
+        {
+            return None;
+        }
+        let callee = args.parent()?.child_by_field_name("function")?;
+        if callee.kind() != "member_expression" {
+            return None;
+        }
+        let op = match self.text(callee.child_by_field_name("property")?) {
+            "forEach" | "find" | "findLast" => "%arrayItem",
+            "then" => "%await",
+            _ => return None,
+        };
+        self.infer(callee.child_by_field_name("object")?)?
+            .step(op.into())
+    }
+
     fn declared(&self, node: Node) -> Option<Target<'a>> {
         self.infer(
             node.child_by_field_name("type")
@@ -684,7 +720,8 @@ impl<'a> Visitor<'a> {
                     } else {
                         None
                     };
-                    self.bindings.push((name, ty));
+                    self.bindings
+                        .push((name, ty.or_else(|| self.callback_parameter(node, p))));
                 }
             }
             _ => {}
@@ -702,6 +739,13 @@ impl<'a> Visitor<'a> {
         {
             let ty = if self.js {
                 self.js_variable(node, name)
+            } else if kind == "required_parameter"
+                && field("type").is_none()
+                && field("value").is_none()
+            {
+                node.parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|f| self.callback_parameter(f, node))
             } else {
                 self.declared(node)
             };

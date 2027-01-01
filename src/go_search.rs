@@ -410,16 +410,13 @@ fn methods(
                 &site.package,
                 cache.dots.contains_key(&site.file),
             );
-            let matched = match matches.entry((recipe, context)) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
+            let matched =
+                crate::type_resolution::cached_match(&mut matches, (recipe, context), || {
                     let caller = paths.scope(&site.file, &site.package);
-                    let found = cache
+                    Ok(cache
                         .chain(search, paths, &site.file, &caller, recipe)?
-                        .is_some_and(|owner| targets.contains(base(&owner)));
-                    *entry.insert(found)
-                }
-            };
+                        .is_some_and(|owner| targets.contains(base(&owner))))
+                })?;
             if matched {
                 hits.push((site.file.clone(), std::mem::take(&mut site.lines)));
             }

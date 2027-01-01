@@ -114,3 +114,7 @@ cargo test --locked --example rust_scopes
 - `go_cross_file_returns_are_package_local` は同名パッケージ、外部テストパッケージ、型引数を扱う。
 - `rust_cross_file_returns_follow_crate_and_type_arguments` は別名、super、crate、型引数、別クレートの除外を検証する。
 - `cross_file_results_follow_declaration_only_deltas` は両言語で宣言ファイルだけを変更し、差分更新と GC 後の旧コミットを検証する。
+
+## v42 の TS・JS・Python
+
+`cargo test projection_` でコールバックの引数位置・明示型・JSDoc、Mapping.get の既定値、cast の別名と隠蔽を確認する。別ファイルの戻り値だけが変わるケースは通常・zstd の双方で旧リビジョンおよび GC 後も検証する。[評価と制限](cross-language-v42.md)も参照。

@@ -44,6 +44,27 @@ impl<'a> Visitor<'a> {
         if name == "this" {
             return self.owner.clone();
         }
+        let container = name.strip_suffix("[]").map(|t| ("%Array", t)).or_else(|| {
+            let (outer, inner) = name.strip_suffix('>')?.split_once('<')?;
+            let kind = match outer.trim_end_matches('.') {
+                "Array" | "ReadonlyArray" => "%Array",
+                "Promise" => "%Promise",
+                _ => return None,
+            };
+            if self.binding(outer.trim_end_matches('.')).is_some() {
+                return None;
+            }
+            Some((kind, inner))
+        });
+        if let Some((kind, inner)) = container {
+            let inner = inner.trim();
+            if !identifier(inner) {
+                return None;
+            }
+            let mut target = Target::new("", kind);
+            target.args = format!("<{}>", self.doc_type(inner)?.ty());
+            return Some(target);
+        }
         if !identifier(name) {
             return None;
         }
@@ -246,10 +267,12 @@ impl<'a> Visitor<'a> {
                 let doc = self.doc(node).unwrap_or("");
                 if let Some(params) = node.child_by_field_name("parameters") {
                     for p in params.named_children(&mut params.walk()) {
-                        let p = p.child_by_field_name("left").unwrap_or(p);
-                        if p.kind() == "identifier" {
-                            let name = self.text(p);
-                            let ty = self.js_param(node, name);
+                        let param = p.child_by_field_name("left").unwrap_or(p);
+                        if param.kind() == "identifier" {
+                            let name = self.text(param);
+                            let ty = self
+                                .js_param(node, name)
+                                .or_else(|| self.callback_parameter(node, p));
                             self.bindings.push((name, ty));
                         }
                     }

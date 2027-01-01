@@ -1,5 +1,18 @@
 //! Shared chain encoding, type arguments and file-local return resolution.
 
+// Keep the cache local to one query with a fixed snapshot and target set.
+pub(crate) fn cached_match<K: Eq + std::hash::Hash>(
+    cache: &mut std::collections::HashMap<K, bool>,
+    key: K,
+    resolve: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    use std::collections::hash_map::Entry;
+    Ok(match cache.entry(key) {
+        Entry::Occupied(entry) => *entry.get(),
+        Entry::Vacant(entry) => *entry.insert(resolve()?),
+    })
+}
+
 // Reserved ts_scopes keys keep deferred operations separate from ordinary
 // TypeScript and Python sites. Source paths remain relative to their own blob.
 pub(crate) const INTERNAL: char = '\x1b';
