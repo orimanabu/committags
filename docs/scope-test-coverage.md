@@ -87,7 +87,8 @@ cargo test --locked --example rust_scopes
 | メソッドチェーン | `builders_and_bounded_chains`、`jdk_containers_and_returned_generics` | Builder、8 段と 9 段、var、Map.Entry、List、Optional、Iterator、入れ子の型引数、同名の独自クラスとワイルドカードの除外 |
 | ジェネリクス | `generic_returns_and_known_gaps_method_scope` | 複数引数、record、入れ子、raw 型とワイルドカード、メソッド型変数による隠蔽と推論の制約 |
 | 継承時の型引数 | `generic_inheritance_remaps_slots_and_stops_at_overrides`、`generic_self_typed_builder_and_recursive_parent` | 型引数の順序変更、インターフェース経由、super、オーバーライド、自己参照する型境界、循環の打ち切り |
-| 既知の差 | `known_gaps_ambiguous_overloads` | 同名メソッドの戻り値が異なるときの推論抑制 |
+| Java v33 | `java_enclosing_members_respect_shadowing_and_static_boundaries`、`java_inherited_fields_bind_generic_arguments_across_revisions`、`java_inherited_overloads_use_arity_literals_and_varargs` | 外側の宣言、継承フィールドの型引数と履歴、引数個数・リテラル・可変長引数 |
+| 既知の差 | `known_gaps_ambiguous_overloads` | 非リテラル引数で同名メソッドの戻り値が異なるときの推論抑制 |
 
 ## 言語をまたぐ境界と未検証範囲
 

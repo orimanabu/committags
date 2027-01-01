@@ -24,6 +24,15 @@ struct Resolver<'a> {
     definitions: HashMap<String, Hits>,
 }
 
+fn compatible(params: &str, args: &str) -> bool {
+    let fixed = params.trim_end_matches('*');
+    (args.len() == fixed.len() || (params.ends_with('*') && args.len() >= fixed.len()))
+        && fixed
+            .bytes()
+            .zip(args.bytes())
+            .all(|(p, a)| p == a || a == b'?' || p == b'?')
+}
+
 impl Resolver<'_> {
     fn edges(&self, direction: Direction, value: &str) -> Result<Vec<(String, String, bool)>> {
         let (parent, bindings) = if matches!(direction, Direction::Signatures) {
@@ -60,11 +69,15 @@ impl Resolver<'_> {
         method: &str,
         seen: &mut HashSet<String>,
         depth: usize,
+        declaration: bool,
     ) -> Result<HashSet<String>> {
         if depth >= 64 || seen.len() >= 256 || !seen.insert(owner.into()) {
             return Ok(HashSet::new());
         }
-        if let Some(result) = library_result(owner, method) {
+        let (name, shape) = method
+            .split_once('!')
+            .map_or((method, None), |(name, args)| (name, Some(args)));
+        if !declaration && let Some(result) = library_result(owner, name) {
             return Ok(HashSet::from([result]));
         }
         let args = arguments(owner);
@@ -73,16 +86,32 @@ impl Resolver<'_> {
              LEFT JOIN java_types r ON r.id=t.result
              WHERE t.owner=(SELECT id FROM java_types WHERE name=?2) AND t.method=?3 {ACTIVE}"
         ))?;
-        let mut results = stmt
-            .query_map(params![self.search.id, erased(owner), method], |r| {
-                Ok(instantiate(r.get_ref(0)?.as_str()?, &args))
-            })?
-            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        let mut results = HashSet::new();
+        let mut rows = stmt.query(params![self.search.id, erased(owner), name])?;
+        while let Some(row) = rows.next()? {
+            let result = row.get_ref(0)?.as_str()?;
+            let ty = if let Some((params, ty)) =
+                result.strip_prefix('!').and_then(|s| s.split_once(':'))
+            {
+                if shape.is_some_and(|args| !compatible(params, args)) {
+                    continue;
+                }
+                ty
+            } else {
+                result
+            };
+            results.insert(if declaration {
+                erased(owner).to_owned()
+            } else {
+                instantiate(ty, &args)
+            });
+        }
+        drop(rows);
         drop(stmt);
         if results.is_empty() {
             for (_, parent, interface) in self.edges(Direction::Signatures, erased(owner))? {
                 let bound = instantiate(&parent, &args);
-                results.extend(self.returns(&bound, method, seen, depth + 1)?);
+                results.extend(self.returns(&bound, method, seen, depth + 1, declaration)?);
                 if !interface && !results.is_empty() {
                     break;
                 }
@@ -98,8 +127,8 @@ impl Resolver<'_> {
         cache: &mut HashMap<(String, String), Option<String>>,
     ) -> Result<Option<String>> {
         let mut current = ty.to_owned();
-        for method in path.split('#') {
-            if let Some(result) = library_result(&current, method) {
+        for method in path.split('#').filter(|s| !s.is_empty()) {
+            if let Some(result) = library_result(&current, method.split('!').next().unwrap()) {
                 current = result;
                 continue;
             }
@@ -108,7 +137,8 @@ impl Resolver<'_> {
             let step = match cache.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let results = self.returns(&e.key().0, method, &mut HashSet::new(), 0)?;
+                    let results =
+                        self.returns(&e.key().0, method, &mut HashSet::new(), 0, false)?;
                     let result = if results.len() == 1 {
                         results
                             .into_iter()
@@ -126,26 +156,55 @@ impl Resolver<'_> {
         Ok(Some(erased(&current).to_owned()))
     }
 
-    fn chains(&mut self, owner: &str, targets: &HashSet<String>, hits: &mut Hits) -> Result<()> {
+    fn chains(
+        &mut self,
+        owner: &str,
+        targets: &HashSet<String>,
+        descendants: &HashSet<String>,
+        allowed: &HashSet<String>,
+        hits: &mut Hits,
+    ) -> Result<()> {
         let mut stmt = self.search.db.prepare_cached(&format!(
             "{LAYERS} SELECT o.name,t.factory,f.path,t.line FROM layers CROSS JOIN java_chains t CROSS JOIN files f
              CROSS JOIN java_types o WHERE t.member=?2 AND o.id=t.owner {ACTIVE}"
         ))?;
         let mut rows = stmt.query(params![self.search.id, self.member])?;
         let mut cache = HashMap::new();
+        let mut dispatch = HashMap::new();
         while let Some(row) = rows.next()? {
-            let Some(result) = self.resolve_chain(
-                row.get_ref(0)?.as_str()?,
-                row.get_ref(1)?.as_str()?,
-                &mut cache,
-            )?
+            let recipe = row.get_ref(1)?.as_str()?;
+            let (path, shape) = match recipe.rsplit_once('#') {
+                Some((path, tail)) if tail.starts_with('!') => (path, tail),
+                None if recipe.starts_with('!') => ("", recipe),
+                _ => (recipe, ""),
+            };
+            let Some(result) = self.resolve_chain(row.get_ref(0)?.as_str()?, path, &mut cache)?
             else {
                 continue;
             };
-            if targets.contains(&result)
-                || ((result == owner || result.rsplit('.').next() == Some(owner))
-                    && !self.definitions(&result)?.is_empty())
-            {
+            let exact = result == owner
+                || (!owner.contains('.') && result.rsplit('.').next() == Some(owner));
+            if !descendants.contains(&result) && !exact {
+                continue;
+            }
+            let key = (result.clone(), shape.to_owned());
+            let matched = if let Some(found) = dispatch.get(&key) {
+                *found
+            } else {
+                let default =
+                    targets.contains(&result) || (exact && !self.definitions(&result)?.is_empty());
+                let mut matched = default;
+                if !shape.is_empty() && descendants.contains(&result) {
+                    let method = format!("{}{shape}", self.member);
+                    let roots = self.returns(&result, &method, &mut HashSet::new(), 0, true)?;
+                    if !roots.is_empty() {
+                        matched = roots.iter().any(|r| allowed.contains(r));
+                    }
+                }
+                dispatch.insert(key, matched);
+                matched
+            };
+            if matched {
                 hits.push((row.get(2)?, crate::lines::unpack(row.get_ref(3)?)?));
             }
         }
@@ -237,6 +296,10 @@ pub(super) fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         if !visited.insert(ty.clone()) {
             continue;
         }
+        // A child declaring a different overload may still use the parent.
+        for (child, _, _) in r.edges(Direction::Children, &ty)? {
+            pending.push(child);
+        }
         let roots = r.roots(&ty, &mut HashSet::new(), 0)?;
         if !roots.iter().any(|root| allowed.contains(root)) {
             continue;
@@ -245,12 +308,9 @@ pub(super) fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         if !allowed.contains(&ty) {
             hits.extend(search.lookup(&format!("{ty}.{member}"), false, Lookup::ImportedCall)?);
         }
-        for (child, _, _) in r.edges(Direction::Children, &ty)? {
-            pending.push(child);
-        }
     }
     if !def {
-        r.chains(owner, &targets, &mut hits)?;
+        r.chains(owner, &targets, &visited, &allowed, &mut hits)?;
     }
     Ok(hits)
 }

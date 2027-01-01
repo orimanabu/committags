@@ -1468,17 +1468,19 @@ class Test {
     void test(A a) {
         get(1).run();
         a.next().next().run();
+        int index = 1;
+        get(index).run();
     }
 }"#,
         )],
         |c| {
-            c.check("ref", "run", "Types.java:8\nTypes.java:9\n");
+            c.check("ref", "run", "Types.java:8\nTypes.java:9\nTypes.java:11\n");
             c.gap(
-                "overload selection",
+                "overload selection for nonliteral arguments",
                 "ref",
                 "A.run",
-                "Types.java:9\n",
                 "Types.java:8\nTypes.java:9\n",
+                "Types.java:8\nTypes.java:9\nTypes.java:11\n",
             );
             c.check("ref", "B.run", "");
         },
@@ -3701,6 +3703,126 @@ fn go_repeated_chains_keep_package_file_and_generic_contexts_separate() {
             c.check("ref", "other.Item.Run", "one/b.go:3\n");
             c.check("ref", "one.Local.Run", "one/c.go:5\n");
             c.check("ref", "two.Local.Run", "two/d.go:5\n");
+        },
+    );
+}
+
+#[test]
+fn java_enclosing_members_respect_shadowing_and_static_boundaries() {
+    fixture(
+        &[(
+            "Outer.java",
+            r#"package p;
+class Item { void run(){} }
+class Other { void run(){} }
+class Outer {
+    class Inner {
+        void use(){ value.run(); make().run(); }
+        void shadow(Other value){ value.run(); }
+        class Nested { void call(){ make().run(); } }
+    }
+    class Local {
+        Other value;
+        Other make(){ return null; }
+        void use(){ value.run(); make().run(); }
+    }
+    static class Static {
+        void use(){ shared.run(); }
+        void invalid(){ value.run(); make().run(); }
+    }
+    Item value;
+    static Item shared;
+    Item make(){ return null; }
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "p.Item.run",
+                "Outer.java:6\nOuter.java:8\nOuter.java:16\n",
+            );
+            c.check("ref", "p.Other.run", "Outer.java:7\nOuter.java:13\n");
+            c.check("ref", "p.Outer.make", "Outer.java:6\nOuter.java:8\n");
+            c.check("ref", "p.Outer.value", "Outer.java:6\n");
+        },
+    );
+}
+
+#[test]
+fn java_inherited_fields_bind_generic_arguments_across_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Types.java"),
+        r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+class Base<T> { protected T item; private A hidden; }
+class Use extends Middle {
+    void f(){ item.run(); this.item.run(); super.item.run(); }
+    class Inner { void f(){ item.run(); } }
+    void bad(){ hidden.run(); }
+}
+"#,
+    )
+    .unwrap();
+    for name in ["A", "B"] {
+        fs::write(
+            root.join("Middle.java"),
+            format!("package p; class Middle extends Base<{name}> {{}}\n"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let expected = "Types.java:6\nTypes.java:7\n";
+            assert_eq!(cli(root, z, &["ref", &format!("p.{name}.run")]).0, expected);
+            if name == "B" {
+                assert_eq!(cli(root, z, &["ref", "p.A.run"]).0, "");
+                assert_eq!(
+                    cli(root, z, &["ref", "p.A.run", "--rev", "HEAD~1"]).0,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn java_inherited_overloads_use_arity_literals_and_varargs() {
+    fixture(
+        &[(
+            "Factory.java",
+            r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+class Base {
+    A get(String s, Class<?> t) { return null; }
+    A get() { return null; }
+    A annotated(int @Nullable ... indexes) { return null; }
+}
+class Factory extends Base {
+    B get(Class<?> t, @Nullable Object @Nullable ... args) { return null; }
+    void use(){
+        get("key", A.class).run();
+        get(A.class).run();
+        get(A.class, "x").run();
+        get().run();
+        annotated(1).run();
+    }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "p.Base.get", "Factory.java:12\nFactory.java:15\n");
+            c.check("ref", "p.Factory.get", "Factory.java:13\nFactory.java:14\n");
+            c.check(
+                "ref",
+                "p.A.run",
+                "Factory.java:12\nFactory.java:15\nFactory.java:16\n",
+            );
+            c.check("ref", "p.B.run", "Factory.java:13\nFactory.java:14\n");
         },
     );
 }

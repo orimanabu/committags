@@ -31,14 +31,14 @@ impl Extractor {
             tags,
             links,
             chains: HashMap::new(),
-            results: HashMap::new(),
             parameters: Vec::new(),
             superclass: String::new(),
             package: "",
             imports: HashMap::new(),
             statics: HashMap::new(),
             owner: String::new(),
-            fields: HashMap::new(),
+            scopes: vec![],
+            static_context: false,
             locals: vec![],
         };
         file.walk(tree.root_node(), 0);
@@ -51,18 +51,6 @@ impl Extractor {
                 lines,
             });
         }
-        for ((owner, method), result) in file.results {
-            // A lone void or primitive return cannot be the receiver of a call.
-            // Keep ambiguous overloads as a barrier to inherited inference.
-            if result.as_deref() != Some("") {
-                file.links.push(Link::JavaReturn {
-                    blob: id,
-                    owner,
-                    method: method.into(),
-                    result: result.unwrap_or_default(),
-                });
-            }
-        }
         Ok(())
     }
 }
@@ -73,15 +61,30 @@ struct File<'a> {
     tags: &'a mut Tags,
     links: &'a mut Vec<Link>,
     chains: HashMap<(String, String, &'a str), Vec<u32>>,
-    results: HashMap<(String, &'a str), Option<String>>,
     parameters: Vec<(&'a str, Option<usize>)>,
     superclass: String,
     package: &'a str,
     imports: HashMap<&'a str, &'a str>,
     statics: HashMap<&'a str, &'a str>,
     owner: String,
-    fields: HashMap<&'a str, String>,
+    scopes: Vec<Scope<'a>>,
+    static_context: bool,
     locals: Vec<(&'a str, String)>,
+}
+
+#[derive(Default)]
+struct Scope<'a> {
+    owner: String,
+    fields: HashMap<&'a str, (String, bool)>,
+    methods: HashMap<&'a str, bool>,
+    inherits: bool,
+    boundary: bool,
+}
+
+fn modifier(node: Node, keyword: &str) -> bool {
+    node.named_children(&mut node.walk())
+        .find(|n| n.kind() == "modifiers")
+        .is_some_and(|m| m.children(&mut m.walk()).any(|c| c.kind() == keyword))
 }
 
 fn join(prefix: &str, name: &str) -> String {
@@ -237,22 +240,108 @@ impl<'a> File<'a> {
         if let Some(obj) = node.child_by_field_name("object") {
             return self.receiver(obj);
         }
+        let mut restricted = self.static_context;
+        for scope in self.scopes.iter().rev() {
+            if let Some(is_static) = scope.methods.get(self.text(name)) {
+                return if restricted && !is_static {
+                    String::new()
+                } else {
+                    scope.owner.clone()
+                };
+            }
+            restricted |= scope.boundary;
+        }
         self.statics
             .get(self.text(name))
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.owner.clone())
     }
 
+    fn field(&self, name: &str, this_only: bool) -> Option<(&str, String)> {
+        let mut restricted = self.static_context;
+        let mut inherited = None;
+        for scope in self.scopes.iter().rev() {
+            if let Some((ty, is_static)) = scope.fields.get(name) {
+                if restricted && !is_static {
+                    return None;
+                }
+                return Some((&scope.owner, ty.clone()));
+            }
+            if scope.inherits && !restricted && inherited.is_none() {
+                inherited = Some(scope.owner.as_str());
+            }
+            if this_only {
+                break;
+            }
+            restricted |= scope.boundary;
+        }
+        inherited.map(|owner| (owner, format!("{owner}#%{name}")))
+    }
+
+    // Unknown arguments remain compatible with any parameter. Encode only
+    // disjoint literal categories, never arbitrary class names or expressions.
+    fn shape(&self, list: Node, declaration: bool) -> String {
+        let mut shape = String::from("!");
+        for arg in list.named_children(&mut list.walk()) {
+            // Annotated varargs can appear as ERROR nodes. Preserve known
+            // leading parameters and leave the remaining arity unconstrained.
+            if declaration && arg.has_error() {
+                shape.push('*');
+                break;
+            }
+            if arg.is_extra() {
+                continue;
+            }
+            let code = if declaration {
+                if arg.kind() == "receiver_parameter" {
+                    continue;
+                }
+                if arg.kind() == "spread_parameter" {
+                    shape.push('*');
+                    break;
+                }
+                let raw = arg
+                    .child_by_field_name("type")
+                    .map(|n| erased(self.text(n)))
+                    .unwrap_or("");
+                match raw {
+                    "String" | "java.lang.String" => 'S',
+                    "Class" | "java.lang.Class" => 'C',
+                    "int" | "long" | "float" | "double" | "short" | "byte" => 'N',
+                    "boolean" => 'B',
+                    _ => '?',
+                }
+            } else {
+                match arg.kind() {
+                    "string_literal" => 'S',
+                    "class_literal" => 'C',
+                    "decimal_integer_literal"
+                    | "hex_integer_literal"
+                    | "binary_integer_literal"
+                    | "octal_integer_literal" => 'N',
+                    "true" | "false" => 'B',
+                    _ => '?',
+                }
+            };
+            shape.push(code);
+        }
+        shape
+    }
+
+    fn invocation(&self, call: Node) -> String {
+        call.child_by_field_name("arguments")
+            .map(|list| self.shape(list, false))
+            .unwrap_or_default()
+    }
+
     fn returns(&mut self, name: Node, result: String) {
         if !self.owner.is_empty() {
-            self.results
-                .entry((self.owner.clone(), self.text(name)))
-                .and_modify(|known| {
-                    if known.as_ref() != Some(&result) {
-                        *known = None;
-                    }
-                })
-                .or_insert(Some(result));
+            self.links.push(Link::JavaReturn {
+                blob: self.id,
+                owner: self.owner.clone(),
+                method: self.text(name).into(),
+                result,
+            });
         }
     }
 
@@ -270,7 +359,7 @@ impl<'a> File<'a> {
                     let Some(method) = current.child_by_field_name("name") else {
                         return String::new();
                     };
-                    steps.push(self.text(method));
+                    steps.push((self.text(method), self.invocation(current)));
                     match current.child_by_field_name("object") {
                         Some(obj) if obj.kind() == "method_invocation" => current = obj,
                         _ => break self.call_owner(current, method),
@@ -279,12 +368,13 @@ impl<'a> File<'a> {
                 if owner.is_empty() || owner.matches('#').count() + steps.len() > MAX_STEPS {
                     return String::new();
                 }
-                for method in steps.into_iter().rev() {
+                for (method, shape) in steps.into_iter().rev() {
                     if let Some(result) = library_result(&owner, method) {
                         owner = result;
                     } else {
                         owner.push('#');
                         owner.push_str(method);
+                        owner.push_str(&shape);
                     }
                 }
                 owner
@@ -299,17 +389,23 @@ impl<'a> File<'a> {
                 if let Some((_, ty)) = self.locals.iter().rev().find(|(n, _)| *n == name) {
                     return ty.clone();
                 }
-                if let Some(ty) = self.fields.get(name) {
-                    return ty.clone();
+                if let Some((_, ty)) = self.field(name, false)
+                    && (!ty.contains("#%") || !name.starts_with(char::is_uppercase))
+                {
+                    return ty;
                 }
                 if name.starts_with(char::is_uppercase) {
                     return self.qualify(name);
                 }
                 String::new()
             }
-            "field_access" if name.starts_with("this.") => {
-                self.fields.get(&name[5..]).cloned().unwrap_or_default()
+            "field_access" if name.starts_with("super.") && !self.superclass.is_empty() => {
+                format!("{}#%{}", self.superclass, &name[6..])
             }
+            "field_access" if name.starts_with("this.") => self
+                .field(&name[5..], true)
+                .map(|(_, ty)| ty)
+                .unwrap_or_default(),
             "field_access"
                 if short(name).starts_with(char::is_uppercase)
                     && name
@@ -325,7 +421,19 @@ impl<'a> File<'a> {
 
     // Fields are visible throughout the class, even before their declaration.
     fn collect_fields(&mut self, body: Node) {
+        let mut scope = Scope {
+            owner: self.owner.clone(),
+            inherits: !self.superclass.is_empty(),
+            boundary: self.static_context,
+            ..Scope::default()
+        };
+        self.static_context = false;
         for decl in body.named_children(&mut body.walk()) {
+            if decl.kind() == "method_declaration"
+                && let Some(id) = decl.child_by_field_name("name")
+            {
+                *scope.methods.entry(self.text(id)).or_default() |= modifier(decl, "static");
+            }
             if !matches!(decl.kind(), "field_declaration" | "constant_declaration") {
                 continue;
             }
@@ -334,10 +442,26 @@ impl<'a> File<'a> {
             };
             for var in decl.children_by_field_name("declarator", &mut decl.walk()) {
                 if let Some(id) = var.child_by_field_name("name") {
-                    self.fields.insert(self.text(id), self.ty(ty));
+                    let value = self.ty(ty);
+                    scope.fields.insert(
+                        self.text(id),
+                        (
+                            value.clone(),
+                            modifier(decl, "static") || decl.kind() == "constant_declaration",
+                        ),
+                    );
+                    if !modifier(decl, "private") {
+                        self.links.push(Link::JavaReturn {
+                            blob: self.id,
+                            owner: self.owner.clone(),
+                            method: format!("%{}", self.text(id)),
+                            result: value,
+                        });
+                    }
                 }
             }
         }
+        self.scopes.push(scope);
     }
 
     // Class slots are positional so a renamed type variable keeps its meaning.
@@ -407,6 +531,24 @@ impl<'a> File<'a> {
         let saved = self.locals.len();
         let parameter_count = self.parameters.len();
         let mut restore = None;
+        let scope_count = self.scopes.len();
+        let was_static = self.static_context;
+        if matches!(
+            n.kind(),
+            "static_initializer"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "annotation_type_declaration"
+        ) || (matches!(
+            n.kind(),
+            "class_declaration" | "method_declaration" | "field_declaration"
+        ) && modifier(n, "static"))
+            || n.parent().is_some_and(|p| p.kind() == "interface_body")
+                && n.kind() == "class_declaration"
+        {
+            self.static_context = true;
+        }
         match n.kind() {
             "package_declaration" | "import_declaration" => {
                 if let Some(path) = n
@@ -454,7 +596,6 @@ impl<'a> File<'a> {
                 }
                 restore = Some((
                     std::mem::replace(&mut self.owner, path),
-                    std::mem::take(&mut self.fields),
                     std::mem::take(&mut self.superclass),
                     std::mem::take(&mut self.parameters),
                 ));
@@ -470,9 +611,9 @@ impl<'a> File<'a> {
                 }) =>
             {
                 // Anonymous implementations must not add methods to the enclosing type.
+                self.scopes.push(Scope::default());
                 restore = Some((
                     std::mem::take(&mut self.owner),
-                    std::mem::take(&mut self.fields),
                     std::mem::take(&mut self.superclass),
                     std::mem::take(&mut self.parameters),
                 ));
@@ -490,7 +631,10 @@ impl<'a> File<'a> {
                             })
                             .map(|t| self.ty(t))
                             .unwrap_or_default();
-                        self.returns(name, result);
+                        let params = field("parameters")
+                            .map(|p| self.shape(p, true))
+                            .unwrap_or_default();
+                        self.returns(name, format!("{params}:{result}"));
                     }
                     self.member(name, &self.owner.clone(), true);
                 }
@@ -526,7 +670,10 @@ impl<'a> File<'a> {
                         .is_some_and(|p| p.kind() == "record_declaration")
                     {
                         self.returns(id, ty.clone());
-                        self.fields.insert(self.text(id), ty);
+                        let key = self.text(id);
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.fields.insert(key, (ty, false));
+                        }
                         self.member(id, &self.owner.clone(), true);
                     } else {
                         self.locals.push((self.text(id), ty));
@@ -547,7 +694,11 @@ impl<'a> File<'a> {
             }
             "method_invocation" => {
                 if let Some(name) = name {
-                    let owner = self.call_owner(n, name);
+                    let mut owner = self.call_owner(n, name);
+                    if !owner.is_empty() {
+                        owner.push('#');
+                        owner.push_str(&self.invocation(n));
+                    }
                     self.member(name, &owner, false);
                 }
             }
@@ -598,8 +749,13 @@ impl<'a> File<'a> {
                     && parent.child_by_field_name("field") != Some(n)
                     && !self.locals.iter().any(|(id, _)| *id == key)
                 {
-                    if self.fields.contains_key(key) {
-                        self.member(n, &self.owner.clone(), false);
+                    if let Some((owner, ty)) = self.field(key, false)
+                        && (!ty.contains("#%")
+                            || parent.child_by_field_name("object") == Some(n)
+                                && !key.starts_with(char::is_uppercase))
+                    {
+                        let owner = owner.to_owned();
+                        self.member(n, &owner, false);
                     } else if let Some(owner) = self.statics.get(key) {
                         self.member(n, owner, false);
                     } else if key.starts_with(char::is_uppercase) {
@@ -614,11 +770,12 @@ impl<'a> File<'a> {
         for child in n.named_children(&mut n.walk()) {
             self.walk(child, depth + 1);
         }
-        if let Some((owner, fields, superclass, parameters)) = restore {
+        self.scopes.truncate(scope_count);
+        self.static_context = was_static;
+        if let Some((owner, superclass, parameters)) = restore {
             self.parameters = parameters;
             self.superclass = superclass;
             self.owner = owner;
-            self.fields = fields;
         }
         self.parameters.truncate(parameter_count);
         if matches!(
