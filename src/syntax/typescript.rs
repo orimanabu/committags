@@ -800,6 +800,18 @@ impl<'a> Visitor<'a> {
                     self.record(site, target, false, false)?;
                 }
             }
+            "jsx_opening_element" | "jsx_self_closing_element" => {
+                if let Some(name) = field("name")
+                    && (name.kind() == "member_expression"
+                        || (name.kind() == "identifier"
+                            && !self
+                                .text(name)
+                                .starts_with(|c: char| c.is_ascii_lowercase())))
+                    && let Some(target) = self.infer(name)
+                {
+                    self.record(name, target, false, false)?;
+                }
+            }
             "catch_clause" => {
                 if let Some(param) = field("parameter") {
                     self.bindings.push((self.text(param), None));
@@ -868,8 +880,25 @@ impl<'a> Visitor<'a> {
         ) && let Some(name) = field("name").or_else(|| field("pattern"))
             && name.kind() == "identifier"
         {
+            let function = field("value").filter(|v| {
+                kind == "variable_declarator"
+                    && matches!(v.kind(), "arrow_function" | "function_expression")
+                    && (self.js
+                        || node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .is_some_and(|p| matches!(p.kind(), "program" | "export_statement")))
+            });
+            if let Some(value) = function {
+                self.record(name, Target::new("", self.text(name)), false, true)?;
+                if !self.js {
+                    self.signature(value, name, None);
+                }
+            }
             let ty = if self.js {
                 self.js_variable(node, name)
+            } else if function.is_some() {
+                Some(Target::new("", self.text(name)))
             } else if kind == "required_parameter"
                 && field("type").is_none()
                 && field("value").is_none()

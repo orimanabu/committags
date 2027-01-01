@@ -342,23 +342,18 @@ impl<'a> Visitor<'a> {
                 if let (Some(pattern), Some(value)) = (
                     node.child_by_field_name("name"),
                     node.child_by_field_name("value"),
-                ) {
-                    if pattern.kind() == "object_pattern" {
-                        let path = self.required(value);
-                        for entry in pattern.named_children(&mut pattern.walk()) {
-                            let key = entry.child_by_field_name("key").unwrap_or(entry);
-                            let alias = entry.child_by_field_name("value").unwrap_or(entry);
-                            if identifier(self.text(key)) && identifier(self.text(alias)) {
-                                self.bindings.push((
-                                    self.text(alias),
-                                    path.map(|p| Target::new(p, self.text(key))),
-                                ));
-                            }
+                ) && pattern.kind() == "object_pattern"
+                {
+                    let path = self.required(value);
+                    for entry in pattern.named_children(&mut pattern.walk()) {
+                        let key = entry.child_by_field_name("key").unwrap_or(entry);
+                        let alias = entry.child_by_field_name("value").unwrap_or(entry);
+                        if identifier(self.text(key)) && identifier(self.text(alias)) {
+                            self.bindings.push((
+                                self.text(alias),
+                                path.map(|p| Target::new(p, self.text(key))),
+                            ));
                         }
-                    } else if pattern.kind() == "identifier"
-                        && matches!(value.kind(), "arrow_function" | "function_expression")
-                    {
-                        self.record(pattern, Target::new("", self.text(pattern)), false, true)?;
                     }
                 }
             }

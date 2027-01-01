@@ -16,6 +16,13 @@ struct Imports<'a> {
 }
 
 impl Imports<'_> {
+    fn workspace(&mut self) -> Result<&Workspace> {
+        if self.workspace.is_none() {
+            self.workspace = Some(Workspace::load(self.db, self.id)?);
+        }
+        Ok(self.workspace.as_ref().unwrap())
+    }
+
     fn resolves(
         &mut self,
         caller: &Path,
@@ -48,13 +55,12 @@ impl Imports<'_> {
                     || contains(&path.join(format!("__init__.{ext}")))
             }));
         }
-        if !(source.starts_with("./") || source.starts_with("../")) {
-            // Most definition lookups only need relative paths.
-            let workspace = match &self.workspace {
-                Some(ws) => ws,
-                None => self.workspace.insert(Workspace::load(self.db, self.id)?),
-            };
-            return Ok(workspace
+        let directory = matches!(source.rsplit('/').next(), Some("." | ".." | ""));
+        let relative =
+            matches!(source, "." | "..") || source.starts_with("./") || source.starts_with("../");
+        if !relative {
+            return Ok(self
+                .workspace()?
                 .resolve(caller, source)
                 .is_some_and(|p| contains(&p)));
         }
@@ -66,6 +72,9 @@ impl Imports<'_> {
                 Component::ParentDir if target.pop() => {}
                 _ => return Ok(false),
             }
+        }
+        if directory && let Some(file) = self.workspace()?.directory(&target) {
+            return Ok(contains(&file));
         }
         Ok(ts_candidates(target, contains))
     }

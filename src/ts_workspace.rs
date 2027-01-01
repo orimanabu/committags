@@ -49,6 +49,14 @@ pub fn manifest(bytes: &[u8], blob: i64, links: &mut Vec<Link>) {
         return;
     };
     // A blob can move between manifest paths. Retain only resolution fields.
+    if data.get("private") == Some(&Value::Bool(true))
+        && data.contains_key("workspaces")
+        && !["exports", "main", "module", "types", "source", "typings"]
+            .iter()
+            .any(|k| data.contains_key(*k))
+    {
+        data.remove("name");
+    }
     data.retain(|k, _| {
         matches!(
             k.as_str(),
@@ -64,7 +72,12 @@ pub fn manifest(bytes: &[u8], blob: i64, links: &mut Vec<Link>) {
         )
     });
     if let Some(Value::Object(opts)) = data.get_mut("compilerOptions") {
-        opts.retain(|k, _| matches!(k.as_str(), "baseUrl" | "paths"));
+        opts.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "baseUrl" | "paths" | "rootDir" | "outDir" | "declarationDir"
+            )
+        });
     }
     links.push(Link::TsManifest {
         blob,
@@ -103,6 +116,9 @@ fn mapping<'a, 's>(rules: &'a Map<String, Value>, key: &'s str) -> Option<(&'a V
 
 #[derive(Default)]
 struct Config {
+    root: Option<PathBuf>,
+    out: Option<PathBuf>,
+    declarations: Option<PathBuf>,
     base: Option<PathBuf>,
     paths: Option<(PathBuf, Map<String, Value>)>,
 }
@@ -139,6 +155,15 @@ fn config(
         }
     }
     let options = &doc["compilerOptions"];
+    for (key, slot) in [
+        ("rootDir", &mut result.root),
+        ("outDir", &mut result.out),
+        ("declarationDir", &mut result.declarations),
+    ] {
+        if let Some(value) = options[key].as_str() {
+            *slot = join(dir, value);
+        }
+    }
     if let Some(base) = options["baseUrl"].as_str() {
         result.base = join(dir, base);
     }
@@ -149,7 +174,9 @@ fn config(
 
 #[derive(Default)]
 pub struct Workspace {
-    packages: HashMap<String, Option<(PathBuf, Value)>>,
+    packages: HashMap<String, Option<PathBuf>>,
+    entries: HashMap<PathBuf, Value>,
+    builds: HashMap<PathBuf, Config>,
     configs: HashMap<PathBuf, Config>,
     files: HashSet<PathBuf>,
 }
@@ -167,24 +194,36 @@ impl Workspace {
             let path = PathBuf::from(row.get::<_, String>(0)?);
             let doc: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
             if path.ends_with("package.json") {
+                if path.iter().any(|c| c == "node_modules") {
+                    continue;
+                }
+                let root = path.parent().unwrap().to_owned();
                 if let Some(name) = doc["name"].as_str() {
                     // Duplicate package names have no unique workspace target.
                     ws.packages
                         .entry(name.to_owned())
                         .and_modify(|p| *p = None)
-                        .or_insert(Some((path.parent().unwrap().to_owned(), doc)));
+                        .or_insert(Some(root.clone()));
                 }
+                ws.entries.insert(root, doc);
             } else {
                 docs.insert(path, doc);
             }
         }
-        for path in docs.keys().filter(|p| p.ends_with("tsconfig.json")) {
+        for path in docs
+            .keys()
+            .filter(|p| p.ends_with("tsconfig.json") || p.ends_with("tsconfig.build.json"))
+        {
             let mut options = Config::default();
             config(path, &docs, &mut HashSet::new(), &mut options);
-            ws.configs
-                .insert(path.parent().unwrap().to_owned(), options);
+            let configs = if path.ends_with("tsconfig.json") {
+                &mut ws.configs
+            } else {
+                &mut ws.builds
+            };
+            configs.insert(path.parent().unwrap().to_owned(), options);
         }
-        if ws.packages.is_empty()
+        if ws.entries.is_empty()
             && ws
                 .configs
                 .values()
@@ -221,6 +260,49 @@ impl Workspace {
         found
     }
 
+    // Only reverse an emitted path if a unique source exists in this tree.
+    fn original(&self, src: &Path, rel: &Path) -> Option<PathBuf> {
+        let spec = rel.to_str()?;
+        let stem = [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .find_map(|suffix| spec.strip_suffix(suffix));
+        let path = join(src, stem.unwrap_or(spec))?;
+        let mut candidates = HashSet::new();
+        ts_candidates(path, |p| {
+            if self.files.contains(p) {
+                candidates.insert(p.to_owned());
+            }
+            false
+        });
+        (candidates.len() == 1).then(|| candidates.into_iter().next().unwrap())
+    }
+
+    fn package_file(&self, root: &Path, spec: &str) -> Option<PathBuf> {
+        if let Some(file) = self.file(root, spec) {
+            return Some(file);
+        }
+        let cfg = self.builds.get(root).or_else(|| self.configs.get(root))?;
+        let src = cfg.root.as_ref().filter(|src| src.starts_with(root))?;
+        let target = join(root, spec)?;
+        for out in [&cfg.declarations, &cfg.out].into_iter().flatten() {
+            if out.starts_with(root)
+                && let Ok(rel) = target.strip_prefix(out)
+            {
+                return self.original(src, rel);
+            }
+        }
+        // Some builds specify only rootDir. Require a matching main source
+        // before interpreting dist subpaths as emitted files.
+        if cfg.out.is_none() && self.builds.contains_key(root) {
+            let dist = root.join("dist");
+            let rel = target.strip_prefix(&dist).ok()?;
+            let main = join(root, self.entries.get(root)?["main"].as_str()?)?;
+            self.original(src, main.strip_prefix(dist).ok()?)?;
+            return self.original(src, rel);
+        }
+        None
+    }
+
     fn export(&self, root: &Path, value: &Value, capture: &str) -> Option<PathBuf> {
         match value {
             Value::String(s) => {
@@ -229,7 +311,7 @@ impl Workspace {
                 if !target.starts_with(root) {
                     return None;
                 }
-                self.file(root, &path)
+                self.package_file(root, &path)
             }
             Value::Array(a) => a.iter().find_map(|v| self.export(root, v, capture)),
             Value::Object(_) => ["input", "source", "types", "import", "default", "require"]
@@ -272,7 +354,8 @@ impl Workspace {
             .nth(usize::from(spec.starts_with('@')))
             .map_or(spec.len(), |(i, _)| i);
         let (name, tail) = spec.split_at(boundary);
-        let (root, doc) = self.packages.get(name)?.as_ref()?;
+        let root = self.packages.get(name)?.as_ref()?;
+        let doc = self.entries.get(root)?;
         if let Some(exports) = doc.get("exports") {
             if let Some(rules) = exports.as_object()
                 && rules.keys().any(|k| k.starts_with('.'))
@@ -288,8 +371,13 @@ impl Workspace {
             };
         }
         if let Some(sub) = tail.strip_prefix('/') {
-            return self.file(root, sub);
+            return self.package_file(root, sub);
         }
+        self.directory(root)
+    }
+
+    pub fn directory(&self, root: &Path) -> Option<PathBuf> {
+        let doc = self.entries.get(root)?;
         ["source", "types", "typings", "module", "main"]
             .iter()
             .find_map(|k| doc.get(*k).and_then(|v| self.export(root, v, "")))

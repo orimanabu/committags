@@ -5749,3 +5749,133 @@ def work(x: A | B):
         },
     );
 }
+
+#[test]
+fn mixed_jsx_and_function_variables() {
+    fixture(
+        &[
+            (
+                "ui.tsx",
+                "export const Button: () => any = () => null;\nexport const decode = function() {};\nfunction local() { const decode = () => {}; decode(); }\ndecode();\n",
+            ),
+            ("other.jsx", "export function Button() {}\n"),
+            (
+                "page.jsx",
+                "import {Button as B,decode} from './ui';\nimport * as UI from './ui';\n<B/>;\n<UI.Button></UI.Button>;\ndecode();\nfunction render(B) { return <B/>; }\n",
+            ),
+            (
+                "view.tsx",
+                "import {Button, Button as button} from './other';\n<Button/>;\n<button/>;\nfunction render(Button:any) {return <Button/>;}\n",
+            ),
+        ],
+        |c| {
+            c.check("def", "ui.tsx#Button", "ui.tsx:1\n");
+            c.check("ref", "ui.tsx#Button", "page.jsx:3\npage.jsx:4\n");
+            c.check("ref", "other.jsx#Button", "view.tsx:2\n");
+            c.check("def", "ui.tsx#decode", "ui.tsx:2\n");
+            c.check("ref", "ui.tsx#decode", "page.jsx:5\nui.tsx:4\n");
+        },
+    );
+}
+
+#[test]
+fn mixed_package_emitted_paths() {
+    fixture(
+        &[
+            (
+                "package.json",
+                r#"{"name":"lib","private":true,"workspaces":["lib"]}"#,
+            ),
+            (
+                "lib/package.json",
+                r#"{"name":"lib","main":"build/index.js","types":"build/index.d.ts"}"#,
+            ),
+            (
+                "lib/tsconfig.json",
+                r#"{"compilerOptions":{"rootDir":"src","outDir":"build"}}"#,
+            ),
+            ("lib/src/index.ts", "export class Job { run() {} }\n"),
+            (
+                "lib/test/run.js",
+                "const {Job}=require('..');\nnew Job().run();\n",
+            ),
+            ("app.js", "import {Job} from 'lib';\nnew Job().run();\n"),
+            (
+                "pkg/package.json",
+                r#"{"name":"pkg","main":"dist/index.js"}"#,
+            ),
+            (
+                "pkg/tsconfig.build.json",
+                r#"{"compilerOptions":{"rootDir":"src"}}"#,
+            ),
+            ("pkg/src/index.ts", "export class Job {}"),
+            ("pkg/server.d.ts", "export {Job} from 'pkg/dist/jobs';"),
+            ("pkg/src/jobs.ts", "export class Job { run() {} }"),
+            ("pkg/src/dup.ts", "export class Job { run() {} }"),
+            ("pkg/src/dup.tsx", "export class Job { run() {} }"),
+            (
+                "run.ts",
+                "import {Job} from 'pkg/server';\nnew Job().run();\nimport {Job as D} from 'pkg/dist/dup';\nnew D().run();",
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "lib/src/index.ts#Job.run",
+                "app.js:2\nlib/test/run.js:2\n",
+            );
+            c.check("ref", "pkg/src/jobs.ts#Job.run", "run.ts:2\n");
+            c.check("ref", "pkg/src/dup.ts#Job.run", "");
+            c.check("ref", "pkg/src/dup.tsx#Job.run", "");
+        },
+    );
+}
+
+#[test]
+fn emitted_source_follows_build_config_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for dir in ["a", "b"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(
+            root.join(dir).join("index.ts"),
+            "export const start = () => {};",
+        )
+        .unwrap();
+    }
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.ts")), "// empty\n").unwrap();
+    }
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"app","exports":"./types/index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"declarationDir":"types"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("use.js"), "import {start} from 'app';\nstart();").unwrap();
+    for dir in ["a", "b"] {
+        fs::write(
+            root.join("tsconfig.build.json"),
+            format!(r#"{{"extends":"./tsconfig","compilerOptions":{{"rootDir":"{dir}"}}}}"#),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("{dir}/index.ts#start")]);
+            assert_eq!(hits, "use.js:2\n");
+            if dir == "b" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert!(cli(root, z, &["ref", "a/index.ts#start"]).0.is_empty());
+                assert_eq!(
+                    cli(root, z, &["ref", "a/index.ts#start", "--rev", "HEAD~1"]).0,
+                    "use.js:2\n"
+                );
+            }
+        }
+    }
+}
