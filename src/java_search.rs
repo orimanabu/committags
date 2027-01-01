@@ -134,16 +134,36 @@ impl Resolver<'_> {
         }
         drop(rows);
         drop(stmt);
-        if results.is_empty() && !name.starts_with('@') && !name.starts_with("%sam:") {
+        // A subclass can add an overload without hiding inherited lambda targets.
+        let argument = name.starts_with("%arg:");
+        if (results.is_empty() || argument) && !name.starts_with('@') && !name.starts_with("%sam:")
+        {
             for (_, parent, interface) in self.edges(Direction::Signatures, erased(owner))? {
                 let bound = instantiate(&parent, &args);
                 results.extend(self.returns(&bound, method, seen, depth + 1, declaration)?);
-                if !interface && !results.is_empty() {
+                if !argument && !interface && !results.is_empty() {
                     break;
                 }
             }
         }
         Ok(results)
+    }
+
+    // Ignore non-functional overloads (e.g. source(String)), but never choose
+    // between two indexed functional interfaces of the same lambda arity.
+    fn lambda_parameter(&self, targets: HashSet<String>, sam: &str) -> Result<Option<String>> {
+        let mut found = None;
+        for target in targets {
+            let types = self.returns(&target, sam, &mut HashSet::new(), 0, false)?;
+            if types.is_empty() {
+                continue;
+            }
+            if found.is_some() || types.len() != 1 {
+                return Ok(None);
+            }
+            found = types.into_iter().next();
+        }
+        Ok(found)
     }
 
     fn resolve_chain(
@@ -153,33 +173,44 @@ impl Resolver<'_> {
         cache: &mut HashMap<(String, String), Option<String>>,
     ) -> Result<Option<String>> {
         let mut current = ty.to_owned();
-        for method in path.split('#').filter(|s| !s.is_empty()) {
+        let mut steps = path.split('#').filter(|s| !s.is_empty());
+        while let Some(method) = steps.next() {
             if let Some(result) = library_result(&current, method.split('!').next().unwrap()) {
                 current = result;
                 continue;
             }
             // Cache by the complete receiver: Box<A> and Box<B> can occur on one line.
-            let key = (current.clone(), method.to_owned());
+            let sam = if method.starts_with("%arg:") {
+                let Some(sam) = steps.next().filter(|s| s.starts_with("%sam:")) else {
+                    return Ok(None);
+                };
+                Some(sam)
+            } else {
+                None
+            };
+            let key = (
+                current.clone(),
+                sam.map_or_else(|| method.to_owned(), |s| format!("{method}#{s}")),
+            );
             let step = match cache.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let results =
                         self.returns(&e.key().0, method, &mut HashSet::new(), 0, false)?;
                     // Type.Member can also name a nested type. Prefer a declared field.
-                    let result = if results.is_empty()
+                    let result = if let Some(sam) = sam {
+                        self.lambda_parameter(results, sam)?
+                    } else if results.is_empty()
                         && let Some(nested) = method.strip_prefix("%:")
                         && nested.starts_with(char::is_uppercase)
                     {
                         Some(format!("{current}.{nested}"))
                     } else if results.len() == 1 {
-                        results
-                            .into_iter()
-                            .next()
-                            .filter(|t| !t.is_empty() && t != "?" && !t.starts_with('@'))
+                        results.into_iter().next()
                     } else {
                         None
                     };
-                    e.insert(result)
+                    e.insert(result.filter(|t| !t.is_empty() && t != "?" && !t.starts_with('@')))
                 }
             };
             let Some(next) = step else { return Ok(None) };

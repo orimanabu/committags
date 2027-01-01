@@ -1551,7 +1551,7 @@ class Builder extends Base {
             c.check(
                 "ref",
                 "app.Product.send",
-                "Types.java:7\nTypes.java:9\nTypes.java:10\n",
+                "Types.java:7\nTypes.java:9\nTypes.java:10\nTypes.java:11\n",
             );
             c.check(
                 "ref",
@@ -4157,4 +4157,125 @@ class External { Meter requests; }
         ],
         |c| c.check("ref", "metrics.Meter.mark", "Local.java:7\nLocal.java:8\n"),
     );
+}
+
+#[test]
+fn java_receiver_chain_limit_keeps_simple_names() {
+    let chain = "b.next()".to_owned() + &".next()".repeat(31);
+    let src = format!(
+        "package demo;
+class B {{
+    B next(){{return this;}}
+    void send(){{}}
+    void use(B b){{
+        {chain}.send();
+        {chain}.next().send();
+    }}
+}}"
+    );
+    fixture(&[("B.java", &src)], |c| {
+        c.check("ref", "demo.B.send", "B.java:6\n");
+        c.check("ref", "send", "B.java:6\nB.java:7\n");
+    });
+}
+
+#[test]
+fn java_argument_lambdas_resolve_casts_and_reject_ambiguous_overloads() {
+    fixture(
+        &[
+            (
+                "Types.java",
+                r#"package p;
+class A { void run() {} }
+class B { void run() {} }
+interface Visit<T> { void go(T x); }
+interface Other { void go(B x); }
+interface Both { void go(A a, B b); }
+class Base<T> {
+    void use(Visit<T> f){}
+    void use(String s){}
+    void pick(Visit<T> f){}
+}
+class Child extends Base<A> {
+    void pick(Other x){}
+    void use(Both b){}
+    void multi(int i, Other o){}
+}
+"#,
+            ),
+            (
+                "Call.java",
+                r#"package p;
+class Call {
+    void test(Child c){
+        c.use(x -> x.run());
+        c.use((x,y) -> { x.run(); y.run(); });
+        c.pick(x -> x.run());
+        c.pick((Other) x -> x.run());
+        c.pick((Visit<A>) (x -> x.run()));
+        c.multi(1, x -> x.run());
+        c.multi(1, (Other) x -> x.run());
+        Other nested = x -> c.use(y -> { x.run(); y.run(); });
+    }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "p.A.run",
+                "Call.java:4\nCall.java:5\nCall.java:8\nCall.java:11\n",
+            );
+            c.check(
+                "ref",
+                "p.B.run",
+                "Call.java:5\nCall.java:7\nCall.java:10\nCall.java:11\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn java_lambda_parameter_types_follow_the_selected_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+import static p.Api.accept;
+class A { void run() {} }
+class B { void run() {} }
+class Use {
+    void test(){ accept(x -> x.run()); }
+}
+"#,
+    )
+    .unwrap();
+    for ty in ["A", "B"] {
+        fs::write(
+            root.join("Api.java"),
+            format!(
+                "package p;
+interface Op<T> {{ void apply(T x); }}
+class Api {{ static void accept(Op<{ty}> op){{}} }}"
+            ),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            assert_eq!(
+                cli(root, z, &["ref", &format!("p.{ty}.run")]).0,
+                "Use.java:6\n"
+            );
+            if ty == "B" {
+                assert_eq!(cli(root, z, &["ref", "p.A.run"]).0, "");
+                assert_eq!(
+                    cli(root, z, &["ref", "p.A.run", "--rev", "HEAD~1"]).0,
+                    "Use.java:6\n"
+                );
+            }
+        }
+    }
 }

@@ -87,6 +87,7 @@ cargo test --locked --example rust_scopes
 | メソッドチェーン | `builders_and_bounded_chains`、`jdk_containers_and_returned_generics` | Builder、8 段と 9 段、var、Map.Entry、List、Optional、Iterator、入れ子の型引数、同名の独自クラスとワイルドカードの除外 |
 | ジェネリクス | `generic_returns_and_known_gaps_method_scope` | 複数引数、record、入れ子、raw 型とワイルドカード、メソッド型変数による隠蔽と推論の制約 |
 | 継承時の型引数 | `generic_inheritance_remaps_slots_and_stops_at_overrides`、`generic_self_typed_builder_and_recursive_parent` | 型引数の順序変更、インターフェース経由、super、オーバーライド、自己参照する型境界、循環の打ち切り |
+| Java v36 | `java_receiver_chain_limit_keeps_simple_names`、`java_argument_lambdas_resolve_casts_and_reject_ambiguous_overloads`、`java_lambda_parameter_types_follow_the_selected_revision` | 32段と33段の境界、単純名、キャスト、継承、引数数と位置、曖昧な候補、入れ子、宣言だけの履歴変更 |
 | Java v35 | `java_static_fields_enum_constants_and_imports_respect_shadowing`、`java_mixed_field_chains_follow_generic_types_across_snapshots`、`java_field_receivers_keep_external_imports_and_super_distinct` | static フィールド、enum、static import、同名変数、継承した型引数、履歴差分、外部型と同名の型 |
 | Java v34 | `java_nested_builders_resolve_bounds_and_prefer_concrete_arguments`、`java_lambda_targets_from_returns_fields_and_locals`、`java_lambda_and_bound_signatures_follow_snapshot_changes` | 同名の入れ子型、再帰境界、具体型の優先、複数引数・曖昧なラムダ、宣言だけの履歴変更 |
 | Java v33 | `java_enclosing_members_respect_shadowing_and_static_boundaries`、`java_inherited_fields_bind_generic_arguments_across_revisions`、`java_inherited_overloads_use_arity_literals_and_varargs` | 外側の宣言、継承フィールドの型引数と履歴、引数個数・リテラル・可変長引数 |

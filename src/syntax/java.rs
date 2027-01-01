@@ -5,6 +5,9 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
+// Receiver chains and recursive generic types have different expansion costs.
+const MAX_RECEIVER_STEPS: usize = 32;
+
 pub(super) struct Extractor(Parser);
 
 impl Extractor {
@@ -363,7 +366,7 @@ impl<'a> File<'a> {
 
     // Count both fields and calls to bound alternating chains like a.b().c.d().
     fn receiver_at(&self, node: Node, depth: usize) -> String {
-        if depth > MAX_STEPS {
+        if depth > MAX_RECEIVER_STEPS {
             return String::new();
         }
         let name = self.text(node);
@@ -373,7 +376,7 @@ impl<'a> File<'a> {
                     return String::new();
                 };
                 let owner = self.call_owner(node, method, depth + 1);
-                if owner.is_empty() || owner.matches('#').count() >= MAX_STEPS {
+                if owner.is_empty() || owner.matches('#').count() >= MAX_RECEIVER_STEPS {
                     return String::new();
                 }
                 library_result(&owner, self.text(method)).unwrap_or_else(|| {
@@ -434,7 +437,7 @@ impl<'a> File<'a> {
                     return join(prefix, field);
                 }
                 let owner = self.receiver_at(obj, depth + 1);
-                if owner.is_empty() || owner.matches('#').count() >= MAX_STEPS {
+                if owner.is_empty() || owner.matches('#').count() >= MAX_RECEIVER_STEPS {
                     return String::new();
                 }
                 let type_qualifier = matches!(obj.kind(), "identifier" | "field_access")
@@ -612,9 +615,52 @@ impl<'a> File<'a> {
         }
     }
 
+    // Record the parameter type without guessing whether it is a functional
+    // interface. That declaration can live in another blob or change independently.
+    fn single_argument(&mut self, name: Node, params: Node) {
+        let mut cursor = params.walk();
+        let mut args = params.named_children(&mut cursor).filter(|a| !a.is_extra());
+        let Some(arg) = args.next() else { return };
+        if args.next().is_none()
+            && arg.kind() == "formal_parameter"
+            && arg.child_by_field_name("dimensions").is_none()
+            && let Some(ty) = arg.child_by_field_name("type")
+            && matches!(
+                ty.kind(),
+                "type_identifier" | "generic_type" | "scoped_type_identifier"
+            )
+        {
+            self.signature(format!("%arg:{}", self.text(name)), ty);
+        }
+    }
+
     fn lambda_target(&self, lambda: Node) -> Option<String> {
         let mut parent = lambda.parent()?;
+        while parent.kind() == "parenthesized_expression" {
+            parent = parent.parent()?;
+        }
         let decl = match parent.kind() {
+            "cast_expression" => parent,
+            "argument_list" => {
+                if parent
+                    .named_children(&mut parent.walk())
+                    .filter(|a| !a.is_extra())
+                    .count()
+                    != 1
+                {
+                    return None;
+                }
+                let call = parent.parent()?;
+                if call.kind() != "method_invocation" {
+                    return None;
+                }
+                let name = call.child_by_field_name("name")?;
+                let owner = self.call_owner(call, name, 0);
+                if owner.is_empty() || owner.matches('#').count() + 2 > MAX_RECEIVER_STEPS {
+                    return None;
+                }
+                return Some(format!("{owner}#%arg:{}", self.text(name)));
+            }
             "variable_declarator" => parent.parent()?,
             "return_statement" => loop {
                 parent = parent.parent()?;
@@ -804,7 +850,10 @@ impl<'a> File<'a> {
                             .map(|t| self.ty(t))
                             .unwrap_or_default();
                         let params = field("parameters")
-                            .map(|p| self.shape(p, true))
+                            .map(|p| {
+                                self.single_argument(name, p);
+                                self.shape(p, true)
+                            })
                             .unwrap_or_default();
                         self.returns(name, format!("{params}:{result}"));
                     }
