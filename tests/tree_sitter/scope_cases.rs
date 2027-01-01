@@ -5272,3 +5272,57 @@ job.run();
         },
     );
 }
+
+#[test]
+fn javascript_documented_fields_follow_instance_receivers() {
+    fixture(
+        &[
+            ("job.js", "export class Job { run() {} }\n"),
+            (
+                "use.js",
+                r#"import {Job as Task} from './job.js';
+class Worker {
+    work() {
+        const jobs = this.jobs;
+        jobs[0].run();
+        this.jobs.forEach(j => j.run());
+        this.job.run();
+        this.extra.run();
+        this.dynamic.run();
+        this.unknown.run();
+        function nested() { this.job.run(); }
+        const other = { work() { this.job.run(); } };
+        const arrow = () => this.job.run();
+    }
+    constructor() {
+        /** @type {Array<Task>} */
+        this.jobs = [];
+        /** @type {?Task} */
+        this.job = null;
+        Object.defineProperties(this, {
+            /** @type {Task} */
+            extra: { value: null }
+        });
+        this.start = function() { this.job.run(); };
+        /** @type {Task} */
+        this["dynamic"] = null;
+        this.unknown = null;
+    }
+    /** @type {Task} */
+    task;
+    next() { this.task.run(); }
+    static bad() { this.job.run(); }
+}
+class Other { work() { this.job.run(); } }
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "job.js#Job.run",
+                "use.js:5\nuse.js:6\nuse.js:7\nuse.js:8\nuse.js:13\nuse.js:24\nuse.js:31\n",
+            )
+        },
+    );
+}

@@ -103,3 +103,24 @@ zstd 版では HEAD から第一親を2回遡り、各世代2語の def と ref 
 import とクラス名の収集後に、ファイル直下の `const x = new ClassName()` を先読みする。export 付きと複数宣言も対象。通常の束縛が見つからないクラスメソッド本体でのみ補完するため、コンストラクタの名前がメソッドの引数に隠れても型の出所は変わらない。引数、分割代入、同じブロックの後方のローカル宣言による隠蔽も確認する。モジュール直下での初期化前の呼び出し、計算されたメソッド名、通常関数単独の本体、let、任意のファクトリ呼び出しは先読みの対象外。実行時にメソッドが初期化前に呼ばれるかどうかは判定しない。
 
 [three.js の評価](javascript-three-v42.md) と同じ標本で、宣言より前の参照は 0/6 → 6/6。通常版と zstd 版ともに宣言後の31件、this の11件、通常定義162件と JS4 の定義80件を維持した。v43 と v44 の通常版で12メソッドの ref 行集合を比較し、Vector3.copy が86行から89行、Vector3.normalize が41行から44行に増え、消えた行はなかった。回帰テストは `cargo test javascript_late_module_constants` で実行できる。
+
+## JS6 JSDoc 付きインスタンスフィールド（v45）
+
+クラス本体のフィールド、コンストラクタ直下の `this.name = value`、および `Object.defineProperties(this, { ... })` の各プロパティの直前にある `@type` を読む。単純な型名、import 別名、配列、先頭に ? が付く nullable 型などを扱う。ローカル変数への代入、配列の添字やコールバック、戻り値の連鎖は既存の型解決を利用する。null の可能性や実行時の再代入は判定しない。
+
+アロー関数と JS4 のインスタンスメソッドにはフィールド情報を引き継ぐ。静的メソッド、通常の入れ子関数、オブジェクトリテラルのメソッドでは引き継がない。動的なキー、条件分岐内の初期化、任意の別インスタンスからのフィールド参照は今回の対象外。回帰テストは `cargo test javascript_documented_fields` で実行できる。
+
+[three.js 評価](javascript-three-v42.md) と同じコミット・12検索で、修飾名ごとの ref 行数の合計が v44 の376行から444行になった。既存行の消失はなく、追加68行はすべて src/ 内。通常版と zstd 版で各検索の行集合が一致し、通常定義162件と JS4 の定義80件を維持した。以下は行数が変化した検索。正解率の測定ではない。
+
+| 修飾名 | v44 | v45 |
+|---|---:|---:|
+| Vector3.copy | 89 | 135 |
+| Vector3.add | 24 | 31 |
+| Vector3.normalize | 44 | 46 |
+| Matrix4.multiplyMatrices | 17 | 20 |
+| Object3D.traverse | 1 | 2 |
+| BufferGeometry.setAttribute | 101 | 102 |
+| EventDispatcher.dispatchEvent | 25 | 29 |
+| Texture.dispose | 9 | 13 |
+
+Object3D.js:1116 の children[i].traverse() は Array<Object3D> と注釈された this.children を経由して検出した。同ファイル472行の this.position.copy() はプロパティ記述子の Vector3 の注釈から検出した。WebGLRenderer.render の参照は引き続き0件。

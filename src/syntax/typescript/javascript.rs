@@ -147,11 +147,95 @@ impl<'a> Visitor<'a> {
         false
     }
 
-    pub(super) fn js_variable(&self, node: Node, name: Node) -> Option<Target<'a>> {
-        if let Some(doc) = self.doc(node)
-            && let Some((_, ty, _)) = annotations(doc).find(|(tag, _, _)| *tag == "type")
-            && let Some(target) = self.doc_type(ty)
+    // Arrows and methods installed directly on this retain the instance.
+    pub(super) fn hides_instance_fields(&self, node: Node) -> bool {
+        match node.kind() {
+            "function_expression" => !node.parent().is_some_and(|assignment| {
+                assignment.kind() == "assignment_expression"
+                    && assignment
+                        .child_by_field_name("left")
+                        .and_then(|l| l.child_by_field_name("object"))
+                        .is_some_and(|obj| obj.kind() == "this")
+                    && self.assignment_owner(node).is_some()
+            }),
+            "function_declaration" | "generator_function" | "generator_function_declaration" => {
+                true
+            }
+            "method_definition" if node.parent().is_some_and(|p| p.kind() == "object") => true,
+            _ => Self::is_static_member(node),
+        }
+    }
+
+    fn documented_type(&self, node: Node) -> Option<Target<'a>> {
+        let (_, ty, _) = annotations(self.doc(node)?).find(|(tag, _, _)| *tag == "type")?;
+        self.doc_type(ty.strip_prefix('?').unwrap_or(ty))
+    }
+
+    fn documented_field(&mut self, node: Node, name: Node) {
+        if name.kind() == "property_identifier"
+            && let Some(ty) = self.documented_type(node)
         {
+            self.fields.insert(self.text(name), ty);
+        }
+    }
+
+    // Only inspect direct statements. A nested function may have a
+    // different receiver, and conditional initializers may disagree.
+    pub(super) fn constructor_fields(&mut self, body: Node) {
+        for stmt in body.named_children(&mut body.walk()) {
+            if stmt.kind() != "expression_statement" {
+                continue;
+            }
+            let Some(expr) = stmt.named_child(0) else {
+                continue;
+            };
+            match expr.kind() {
+                "assignment_expression" => {
+                    if let Some(left) = expr.child_by_field_name("left")
+                        && left
+                            .child_by_field_name("object")
+                            .is_some_and(|n| n.kind() == "this")
+                        && let Some(name) = left.child_by_field_name("property")
+                    {
+                        self.documented_field(stmt, name);
+                    }
+                }
+                "call_expression"
+                    if expr
+                        .child_by_field_name("function")
+                        .is_some_and(|n| self.text(n) == "Object.defineProperties") =>
+                {
+                    let Some(args) = expr.child_by_field_name("arguments") else {
+                        continue;
+                    };
+                    let mut cursor = args.walk();
+                    let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+                    if args.next().is_some_and(|a| a.kind() == "this")
+                        && let Some(props) = args.next().filter(|a| a.kind() == "object")
+                    {
+                        for prop in props.named_children(&mut props.walk()) {
+                            if let Some(name) = prop.child_by_field_name("key") {
+                                self.documented_field(prop, name);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn declared_field(&self, node: Node) -> Option<Target<'a>> {
+        if self.js
+            && let Some(ty) = self.documented_type(node)
+        {
+            return Some(ty);
+        }
+        self.declared(node)
+    }
+
+    pub(super) fn js_variable(&self, node: Node, name: Node) -> Option<Target<'a>> {
+        if let Some(target) = self.documented_type(node) {
             return Some(target);
         }
         if let Some(value) = node.child_by_field_name("value") {

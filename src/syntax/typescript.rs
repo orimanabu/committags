@@ -580,15 +580,26 @@ impl<'a> Visitor<'a> {
         }
     }
 
+    fn is_static_member(node: Node) -> bool {
+        node.kind() == "class_static_block"
+            || (matches!(node.kind(), "method_definition" | "field_definition")
+                && node
+                    .children(&mut node.walk())
+                    .any(|n| n.kind() == "static"))
+    }
+
     fn collect_fields(&mut self, body: Node) {
         for item in body.named_children(&mut body.walk()) {
+            if self.js && Self::is_static_member(item) {
+                continue;
+            }
             if matches!(
                 item.kind(),
                 "field_definition" | "public_field_definition" | "property_signature"
             ) && let Some(name) = item
                 .child_by_field_name("name")
                 .or_else(|| item.child_by_field_name("property"))
-                && let Some(ty) = self.declared(item)
+                && let Some(ty) = self.declared_field(item)
             {
                 self.fields.insert(self.text(name), ty);
             }
@@ -598,6 +609,12 @@ impl<'a> Visitor<'a> {
                     .is_some_and(|n| self.text(n) == "constructor")
                 && let Some(params) = item.child_by_field_name("parameters")
             {
+                if self.js
+                    && let Some(block) = item.child_by_field_name("body")
+                {
+                    self.constructor_fields(block);
+                    continue;
+                }
                 for p in params.named_children(&mut params.walk()) {
                     if p.children(&mut p.walk())
                         .any(|n| matches!(n.kind(), "accessibility_modifier" | "readonly"))
@@ -622,14 +639,22 @@ impl<'a> Visitor<'a> {
         let field = |k| node.child_by_field_name(k);
         let mut saved = None;
         if self.js {
-            if matches!(kind, "function_expression" | "function_declaration") {
-                let owner = self.assignment_owner(node);
+            if self.hides_instance_fields(node) {
                 saved = Some((
-                    self.owner.take(),
-                    self.parent.take(),
+                    self.owner.clone(),
+                    self.parent.clone(),
                     std::mem::take(&mut self.fields),
                 ));
-                self.owner = owner;
+                if matches!(
+                    kind,
+                    "function_expression"
+                        | "function_declaration"
+                        | "generator_function"
+                        | "generator_function_declaration"
+                ) {
+                    self.owner = self.assignment_owner(node);
+                    self.parent = None;
+                }
             }
             self.javascript(node)?;
         }
