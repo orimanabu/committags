@@ -233,19 +233,90 @@ pub fn lookup(db: &Connection, symbol: &str, defs_only: bool, jobs: usize) -> Re
 type Payload = (i64, Vec<u8>);
 type Hit = (i64, Vec<u8>, bool);
 
+fn decompress(decoder: &mut Decompressor<'_>, data: &[u8], raw: &mut Vec<u8>) -> Result<()> {
+    let size = zstd::zstd_safe::get_frame_content_size(data)
+        .ok()
+        .flatten()
+        .context("invalid zstd block size")?;
+    ensure!(size <= MAX_RAW as u64, "oversized block");
+    raw.clear();
+    raw.reserve(size as usize);
+    decoder.decompress_to_buffer(data, raw)?;
+    Ok(())
+}
+
+// Probe a sorted set of exact keys in one pass over the block directory.
+// A block can span many owners, especially in a large inheritance hierarchy.
+pub(crate) fn lookup_many(
+    db: &Connection,
+    symbols: &[String],
+    mut found: impl FnMut(&str, i64, bool, &[u8]) -> Result<()>,
+) -> Result<()> {
+    debug_assert!(symbols.is_sorted());
+    let keys: Vec<_> = symbols
+        .iter()
+        .map(|s| {
+            (
+                s.as_str(),
+                key(s.as_bytes(), false),
+                key(s.as_bytes(), true),
+            )
+        })
+        .collect();
+    let mut stmt = db.prepare("SELECT first,last,base,filter,id FROM blocks")?;
+    let mut payload = db.prepare("SELECT data FROM payloads WHERE id=?")?;
+    let mut rows = stmt.query([])?;
+    let mut decoder = Decompressor::new()?;
+    let mut raw = Vec::new();
+    while let Some(row) = rows.next()? {
+        let first = row.get_ref(0)?.as_str()?;
+        let last = row.get_ref(1)?.as_str()?;
+        let start = keys.partition_point(|k| k.0 < first);
+        let end = keys.partition_point(|k| k.0 <= last);
+        if start >= end {
+            continue;
+        }
+        let bits = row.get_ref(3)?.as_blob()?;
+        ensure!(!bits.is_empty(), "empty filter");
+        let may_contain = |h| positions(h, bits.len()).all(|(i, m)| bits[i] & m != 0);
+        if !keys[start..end]
+            .iter()
+            .any(|k| may_contain(k.1) || may_contain(k.2))
+        {
+            continue;
+        }
+        let mut data = payload.query([row.get::<_, i64>(4)?])?;
+        let bytes = data
+            .next()?
+            .context("missing block payload")?
+            .get_ref(0)?
+            .as_blob()?;
+        decompress(&mut decoder, bytes, &mut raw)?;
+        let mut pos = start;
+        visit(
+            &raw,
+            row.get(2)?,
+            Some(keys[end - 1].0.as_bytes()),
+            |name, id, def, gaps, _| {
+                while pos < end && keys[pos].0.as_bytes() < name {
+                    pos += 1;
+                }
+                if pos < end && keys[pos].0.as_bytes() == name {
+                    found(keys[pos].0, id, def, gaps)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn decode_chunk(chunk: &[Payload], symbol: &str, defs_only: bool) -> Result<Vec<Hit>> {
     let mut decoder = Decompressor::new()?;
     let mut raw = Vec::new();
     let mut found = Vec::new();
     for (base, data) in chunk {
-        let size = zstd::zstd_safe::get_frame_content_size(data)
-            .ok()
-            .flatten()
-            .context("invalid zstd block size")?;
-        ensure!(size <= MAX_RAW as u64, "oversized block");
-        raw.clear();
-        raw.reserve(size as usize);
-        decoder.decompress_to_buffer(data, &mut raw)?;
+        decompress(&mut decoder, data, &mut raw)?;
         visit(
             &raw,
             *base,
@@ -369,6 +440,17 @@ mod tests {
         let mut directory = Directory::default();
         directory.store(&db, blocks)?;
         directory.publish(&db)?;
+        let mut batch_hits = HashSet::new();
+        lookup_many(
+            &db,
+            &["sam".into(), "same".into(), "same2".into()],
+            |name, id, def, _| {
+                assert_eq!(name, "same");
+                assert!(batch_hits.insert((id, def)));
+                Ok(())
+            },
+        )?;
+        assert_eq!(batch_hits.len(), 256);
         for defs_only in [true, false] {
             db.execute("DELETE FROM matches", [])?;
             lookup(&db, "same", defs_only, 4)?;

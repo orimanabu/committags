@@ -3952,3 +3952,56 @@ class Base {{ {ty} sample; }}
         assert_eq!(cli(root, compressed, &["ref", "p.A.run"]).0, "");
     }
 }
+
+#[test]
+fn java_large_hierarchy_batches_direct_and_chained_references_across_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let mut classes = String::from("package p;\nclass Base { void act(){} int flag; }\n");
+    for n in 0..48 {
+        classes.push_str(&format!("class Child{n} extends Base {{}}\n"));
+    }
+    fs::write(root.join("Base.java"), classes).unwrap();
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+class Use {
+    void f(Child1 a, Child10 b, Change c, Child47 d) {
+        a.act();
+        Runnable r = b::act;
+        c.act();
+        Runnable s = c::act;
+        d.act();
+        int x = b.flag;
+        int y = c.flag;
+    }
+}
+"#,
+    )
+    .unwrap();
+    for body in ["", "void act(){} int flag;"] {
+        fs::write(
+            root.join("Change.java"),
+            format!("package p; class Change extends Child10 {{ {body} }}\n"),
+        )
+        .unwrap();
+        commit(root);
+        for compressed in [false, true] {
+            let query = |key: &str, rev: &str| cli(root, compressed, &["ref", key, "--rev", rev]).0;
+            let all = "Use.java:4\nUse.java:5\nUse.java:6\nUse.java:7\nUse.java:8\n";
+            if body.is_empty() {
+                assert_eq!(query("p.Base.act", "HEAD"), all);
+                assert_eq!(query("p.Base.flag", "HEAD"), "Use.java:9\nUse.java:10\n");
+            } else {
+                assert_eq!(
+                    query("p.Base.act", "HEAD"),
+                    "Use.java:4\nUse.java:5\nUse.java:8\n"
+                );
+                assert_eq!(query("p.Base.flag", "HEAD"), "Use.java:9\n");
+                assert_eq!(query("p.Base.act", "HEAD~1"), all);
+                assert_eq!(query("p.Change.act", "HEAD"), "Use.java:6\nUse.java:7\n");
+            }
+        }
+    }
+}

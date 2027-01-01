@@ -22,6 +22,7 @@ struct Resolver<'a> {
     search: &'a Search<'a>,
     member: &'a str,
     definitions: HashMap<String, Hits>,
+    parents: HashMap<String, Vec<(String, bool)>>,
 }
 
 fn compatible(params: &str, args: &str) -> bool {
@@ -222,6 +223,72 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    // Load direct postings before resolving overrides. Keep definitions and
+    // references separate: a subclass need not declare the inherited member.
+    fn batch(&mut self, owners: &HashSet<String>) -> Result<HashMap<String, Hits>> {
+        let db = self.search.db;
+        let mut keys: Vec<_> = owners
+            .iter()
+            .map(|ty| format!("{ty}.{}", self.member))
+            .collect();
+        keys.sort_unstable();
+        db.execute_batch(
+            "CREATE TEMP TABLE java_keys(symbol TEXT PRIMARY KEY, owner TEXT) WITHOUT ROWID;
+            CREATE TEMP TABLE java_matches(symbol TEXT,blob INTEGER,def INTEGER,line BLOB)",
+        )?;
+        let mut insert = db.prepare("INSERT INTO java_keys VALUES(?,?)")?;
+        for key in &keys {
+            let (owner, _) = key.rsplit_once('.').unwrap();
+            insert.execute([key.as_str(), owner])?;
+            self.definitions.insert(owner.to_owned(), Vec::new());
+            self.parents.insert(owner.to_owned(), Vec::new());
+        }
+        // Include parents outside the subtree and preserve class-first order.
+        let mut edges = db.prepare(&format!(
+            "{LAYERS} SELECT k.owner,p.name,t.interface FROM layers CROSS JOIN java_keys k
+             CROSS JOIN java_types c CROSS JOIN java_parents t CROSS JOIN files f CROSS JOIN java_types p
+             WHERE c.name=k.owner AND t.child=c.id AND p.id=t.parent {ACTIVE} ORDER BY t.interface"
+        ))?;
+        let mut rows = edges.query([self.search.id])?;
+        while let Some(row) = rows.next()? {
+            self.parents
+                .get_mut(row.get_ref(0)?.as_str()?)
+                .unwrap()
+                .push((row.get(1)?, row.get(2)?));
+        }
+        if self.search.compressed {
+            let mut save = db.prepare("INSERT INTO java_matches VALUES(?,?,?,?)")?;
+            crate::blocks::lookup_many(db, &keys, |key, blob, def, line| {
+                save.execute(params![key, blob, def, line])?;
+                Ok(())
+            })?;
+        }
+        let mut stmt = db.prepare(&format!(
+            "{LAYERS}, postings AS MATERIALIZED (
+            SELECT * FROM java_matches
+            UNION ALL SELECT t.symbol,t.blob,t.def,t.line FROM java_keys k CROSS JOIN tags t WHERE t.symbol=k.symbol
+            UNION ALL SELECT t.symbol,t.blob,t.def,t.line FROM tag_ranges r CROSS JOIN java_keys k
+            CROSS JOIN ranged_tags t WHERE t.bucket=r.id AND t.symbol=k.symbol)
+            SELECT t.symbol,f.path,t.def,t.line FROM layers CROSS JOIN postings t CROSS JOIN files f
+            WHERE 1 {ACTIVE}"
+        ))?;
+        let mut rows = stmt.query([self.search.id])?;
+        let mut refs = HashMap::<String, Hits>::new();
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            let (owner, _) = key.rsplit_once('.').unwrap();
+            let map = if row.get::<_, bool>(2)? {
+                &mut self.definitions
+            } else {
+                &mut refs
+            };
+            map.entry(owner.into())
+                .or_default()
+                .push((row.get(1)?, crate::lines::unpack(row.get_ref(3)?)?));
+        }
+        Ok(refs)
+    }
+
     fn definitions(&mut self, owner: &str) -> Result<&Hits> {
         if !self.definitions.contains_key(owner) {
             let hits =
@@ -246,7 +313,15 @@ impl Resolver<'_> {
             return Ok(vec![owner.to_owned()]);
         }
         let mut roots = vec![];
-        for (_, parent, interface) in self.edges(Direction::Parents, owner)? {
+        let parents = match self.parents.get(owner) {
+            Some(parents) => parents.clone(),
+            None => self
+                .edges(Direction::Parents, owner)?
+                .into_iter()
+                .map(|(_, p, i)| (p, i))
+                .collect(),
+        };
+        for (parent, interface) in parents {
             roots.extend(self.roots(&parent, seen, depth + 1)?);
             if !interface && !roots.is_empty() {
                 break;
@@ -268,6 +343,7 @@ pub(super) fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         search,
         member,
         definitions: HashMap::new(),
+        parents: HashMap::new(),
     };
     let mut starts = HashSet::new();
     if owner.contains('.') {
@@ -311,12 +387,25 @@ pub(super) fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         for (child, _, _) in r.edges(Direction::Children, &ty)? {
             pending.push(child);
         }
-        let roots = r.roots(&ty, &mut HashSet::new(), 0)?;
+    }
+    // Small hierarchies are cheaper to probe directly.
+    const BATCH_THRESHOLD: usize = 32;
+    let mut batch = if visited.len() >= BATCH_THRESHOLD {
+        Some(r.batch(&visited)?)
+    } else {
+        None
+    };
+    for ty in &visited {
+        let roots = r.roots(ty, &mut HashSet::new(), 0)?;
         if !roots.iter().any(|root| allowed.contains(root)) {
             continue;
         }
         targets.insert(ty.clone());
-        if !allowed.contains(&ty) {
+        if !allowed.contains(ty) {
+            if let Some(refs) = batch.as_mut() {
+                hits.extend(refs.remove(ty).unwrap_or_default());
+                continue;
+            }
             hits.extend(search.lookup(&format!("{ty}.{member}"), false, Lookup::ImportedCall)?);
         }
     }
