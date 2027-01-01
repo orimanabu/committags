@@ -30,6 +30,7 @@ pub fn key(local: &str, import: Option<&str>) -> String {
 
 // These operations cannot collide with Go identifiers. Unlike indexing,
 // comma-ok requires a map, while channel ranges yield a single value.
+pub const TYPE_MARKER: &str = "!";
 pub const INDEX: &str = "!index";
 pub const MAP_VALUE: &str = "!value";
 pub const RANGE_FIRST: &str = "!first";
@@ -116,6 +117,7 @@ impl Extractor {
                 visitor.walk(child, 0)?;
             }
         }
+        let mut type_names = Vec::new();
         for child in root.named_children(&mut root.walk()) {
             if matches!(child.kind(), "function_declaration" | "method_declaration") {
                 visitor.signature(child, None);
@@ -124,11 +126,21 @@ impl Extractor {
                     .named_children(&mut child.walk())
                     .filter(|n| n.kind() == "type_spec")
                 {
+                    if let Some(name) = spec.child_by_field_name("name") {
+                        type_names.push(visitor.text(name));
+                    }
                     visitor.structure(spec);
                 }
             }
         }
         visitor.walk(root, 0)?;
+        // Go types and functions share a namespace. Publish type markers only
+        // after local inference so they cannot be mistaken for return types.
+        for name in type_names {
+            visitor
+                .returns
+                .insert(name.into(), Some(TYPE_MARKER.into()));
+        }
         for (key, data) in visitor.members {
             links.push(Link::Deferred {
                 blob: id,
@@ -369,11 +381,17 @@ impl<'a> Visitor<'a, '_> {
         self.infer_slot(n, depth, 1, 0)
     }
     fn infer_slot(&self, n: Node, depth: usize, arity: usize, index: usize) -> Option<String> {
-        let mut n = unwrapped(n);
-        if n.kind() == "unary_expression" && self.text(n.child_by_field_name("operator")?) == "&" {
-            n = unwrapped(n.child_by_field_name("operand")?);
-        }
+        let n = unwrapped(n);
         match n.kind() {
+            // Pointer types already use the pointee as their receiver.
+            "unary_expression"
+                if arity == 1
+                    && depth < MAX_STEPS
+                    && matches!(self.text(n.child_by_field_name("operator")?), "&" | "*") =>
+            {
+                self.infer(n.child_by_field_name("operand")?, depth + 1)
+            }
+            "type_conversion_expression" if arity == 1 => self.ty(n.child_by_field_name("type")?),
             "composite_literal" => self.ty(n.child_by_field_name("type")?),
             "call_expression"
                 if arity == 1
@@ -412,12 +430,31 @@ impl<'a> Visitor<'a, '_> {
             }
             "call_expression" if depth < MAX_STEPS => {
                 let f = unwrapped(n.child_by_field_name("function")?);
+                // Only single-argument calls can also be named conversions.
+                let package_call = |name: &str| {
+                    let args = explicit_args(n, |t| self.path(t));
+                    let key = slot(name, arity, index);
+                    if self.returns.declares(&key) {
+                        return self.call("", &key, &args);
+                    }
+                    let arguments = n.child_by_field_name("arguments")?;
+                    if arity == 1
+                        && args.is_empty()
+                        && arguments
+                            .named_children(&mut arguments.walk())
+                            .filter(|a| !a.is_extra())
+                            .count()
+                            == 1
+                    {
+                        defer("", &format!("{key}{TYPE_MARKER}"), &[])
+                    } else {
+                        defer("", &key, &args)
+                    }
+                };
                 match f.kind() {
-                    "identifier" if self.local(self.text(f)).is_none() => self.call(
-                        "",
-                        &slot(self.text(f), arity, index),
-                        &explicit_args(n, |t| self.path(t)),
-                    ),
+                    "identifier" if self.local(self.text(f)).is_none() => {
+                        package_call(self.text(f))
+                    }
                     "index_expression" => {
                         let name = f.child_by_field_name("operand")?;
                         let arg = self.ty(f.child_by_field_name("index")?)?;
@@ -430,15 +467,10 @@ impl<'a> Visitor<'a, '_> {
                         self.call("", &slot(self.text(name), arity, index), &[arg])
                     }
                     "selector_expression" => {
-                        let method = slot(self.text(f.child_by_field_name("field")?), arity, index);
                         if let Some(path) = self.path(f) {
-                            let (pkg, _) = path.split_once(GO)?;
-                            return defer(
-                                "",
-                                &format!("{pkg}{GO}{method}"),
-                                &explicit_args(n, |t| self.path(t)),
-                            );
+                            return package_call(&path);
                         }
+                        let method = slot(self.text(f.child_by_field_name("field")?), arity, index);
                         let owner = self.infer(f.child_by_field_name("operand")?, depth + 1)?;
                         self.call(&owner, &method, &[])
                     }

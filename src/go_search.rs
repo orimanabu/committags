@@ -534,7 +534,12 @@ fn chained(
             }
             let template = if owner.is_empty() {
                 let (path, name) = base(op).split_once(GO).unwrap_or((&caller, base(op)));
-                cache.lookup(search, paths, path, name)?.flatten()
+                let conversion = name.strip_suffix(go::TYPE_MARKER);
+                let key = conversion.unwrap_or(name);
+                match cache.lookup(search, paths, path, key)?.flatten() {
+                    Some(ty) if ty == go::TYPE_MARKER => conversion.map(|t| qualify(path, t)),
+                    result => result,
+                }
             } else {
                 cache.member(search, paths, base(&owner), base(op))?
             };

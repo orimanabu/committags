@@ -3211,3 +3211,86 @@ func use(ch <-chan *api.Event, send chan<- *api.Event) {
         },
     );
 }
+
+#[test]
+fn go_conversions_require_a_type_in_the_callee_package() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/demo\n"),
+            (
+                "api/id.go",
+                r#"package api
+type ID int
+func (ID) Show(){}
+type Other int
+func (Other) Show(){}
+func Build(x int) Other { return Other(x) }
+"#,
+            ),
+            (
+                "types.go",
+                "package main\ntype Build int\nfunc (Build) Show(){}\n",
+            ),
+            (
+                "use.go",
+                r#"package main
+import a "example.org/demo/api"
+var id = a.ID(4)
+func use() {
+    id.Show()
+    a.ID(1).Show()
+    a.Build(2).Show()
+    Build(3).Show()
+    a.ID().Show()
+    a.ID(1,2).Show()
+    Build := unknown()
+    Build(1).Show()
+    a := unknown()
+    a.ID(2).Show()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "api.ID.Show", "use.go:5\nuse.go:6\n");
+            c.check("ref", "api.Other.Show", "use.go:7\n");
+            c.check("ref", "main.Build.Show", "use.go:8\n");
+        },
+    );
+}
+
+#[test]
+fn go_pointer_indexing_follows_deepcopy_field_bindings() {
+    fixture(
+        &[(
+            "items.go",
+            r#"package items
+type Item struct{}
+func (*Item) Copy(out *Item){}
+type List []Item
+type Box struct { Items []Item }
+func (in *Box) Clone(out *Box) {
+    in, out := &in.Items, &out.Items
+    for i := range *in {
+        (*in)[i].Copy(&(*out)[i])
+    }
+}
+func use(xs *List, m *map[string]Item, arr *[2]Item) {
+    (*xs)[0].Copy(nil)
+    v, ok := (*m)["a"]
+    v.Copy(nil)
+    ok.Copy(nil)
+    (*arr)[0].Copy(nil)
+    for _, x := range *xs { x.Copy(nil) }
+}
+"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "items.Item.Copy",
+                "items.go:9\nitems.go:13\nitems.go:15\nitems.go:17\nitems.go:18\n",
+            )
+        },
+    );
+}
