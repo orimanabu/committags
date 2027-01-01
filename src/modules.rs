@@ -11,6 +11,17 @@ pub enum Link {
         key: String,
         data: Vec<u8>,
     },
+    JavaContext {
+        blob: i64,
+        slot: usize,
+        scopes: String,
+    },
+    JavaNested {
+        blob: i64,
+        owner: String,
+        name: String,
+        access: String,
+    },
     JavaReturn {
         blob: i64,
         owner: String,
@@ -98,6 +109,17 @@ impl Link {
                 db.prepare_cached("INSERT OR IGNORE INTO java_parents VALUES(?,?,?,?)")?
                     .execute(params![child, base, blob, interface])?
             }
+            Link::JavaContext { blob, slot, scopes } => db
+                .prepare_cached("INSERT OR IGNORE INTO java_contexts VALUES(?,?,?)")?
+                .execute(params![blob, slot, scopes])?,
+            Link::JavaNested {
+                blob,
+                owner,
+                name,
+                access,
+            } => db
+                .prepare_cached("INSERT OR IGNORE INTO java_nested VALUES(?,?,?,?)")?
+                .execute(params![name, java_type(db, &owner)?, blob, access])?,
             Link::JavaReturn {
                 blob,
                 owner,

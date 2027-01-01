@@ -4394,3 +4394,159 @@ class Use {
         }
     }
 }
+
+#[test]
+fn java_inherited_nested_types_track_parent_only_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+import other.Item;
+class Left { static class Item { void run(){} } }
+class Right { static class Item { void run(){} } }
+class Child extends Mid {
+    Item field;
+    void f(Item x){ x.run(); }
+    void g(){ field.run(); }
+    class Deep { void h(Item x){ x.run(); } }
+    Item make(){ return field; }
+}
+class Call { void f(Child child){ child.make().run(); } }
+class Local extends Mid { class Item {void run(){}} void f(Item x){ x.run(); } }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Item.java"),
+        "package other; public class Item { public void run(){} }",
+    )
+    .unwrap();
+    for i in 0..35 {
+        fs::write(root.join(format!("F{i}.java")), format!("class F{i} {{}}")).unwrap();
+    }
+    for parent in ["Left", "Right", "Object"] {
+        fs::write(
+            root.join("Mid.java"),
+            format!("package p; class Mid extends {parent} {{}}"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let query = |k: &str, rev: &str| cli(root, z, &["ref", k, "--rev", rev]).0;
+            let hits = "Use.java:7\nUse.java:8\nUse.java:9\nUse.java:12\n";
+            for (base, key) in [
+                ("Left", "p.Left.Item.run"),
+                ("Right", "p.Right.Item.run"),
+                ("Object", "other.Item.run"),
+            ] {
+                assert_eq!(
+                    query(key, "HEAD"),
+                    if parent == base { hits } else { "" },
+                    "{key} under {parent}"
+                );
+            }
+            assert_eq!(query("p.Local.Item.run", "HEAD"), "Use.java:13\n");
+            if parent == "Object" {
+                assert_eq!(query("p.Right.Item.run", "HEAD~1"), hits);
+                assert_eq!(query("p.Left.Item.run", "HEAD~2"), hits);
+                cli(root, z, &["cache", "gc", "--keep", "1"]);
+                assert_eq!(query("other.Item.run", "HEAD"), hits);
+                assert_eq!(query("p.Left.Item.run", "HEAD~2"), hits);
+            }
+        }
+    }
+}
+
+#[test]
+fn java_inherited_nested_visibility_and_ambiguity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Base.java"),
+        r#"package p;
+public class Base {
+    private class Secret { public void run(){} }
+    class Local { public void run(){} }
+    protected class Shared { public void run(){} }
+    public class Open { public void run(){} }
+    public Base(){}
+}
+class Same extends Base { void f(Local x){ x.run(); } }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Child.java"),
+        r#"package q;
+import p.Base;
+class Child extends Base {
+    void f(Shared x, Open y){ x.run(); y.run(); }
+    void invalid(Local x, Secret y){ x.run(); y.run(); }
+}
+interface A { class Item { void run(){} } }
+interface B { class Item { void run(){} } }
+interface L extends A {}
+interface R extends A {}
+class Diamond implements L,R { void f(Item x){ x.run(); } }
+class Ambiguous implements A,B { void f(Item x){ x.run(); } }
+class Item { void run(){} }
+class Plain extends Base { void f(Item x){ x.run(); } }
+"#,
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        for (key, want) in [
+            ("p.Base.Secret.run", ""),
+            ("p.Base.Local.run", "Base.java:9\n"),
+            ("p.Base.Shared.run", "Child.java:4\n"),
+            ("p.Base.Open.run", "Child.java:4\n"),
+            ("q.A.Item.run", "Child.java:11\n"),
+            ("q.B.Item.run", ""),
+            ("q.Item.run", "Child.java:14\n"),
+        ] {
+            assert_eq!(cli(root, z, &["ref", key]).0, want, "{key}");
+        }
+    }
+}
+
+#[test]
+fn java_nested_constructor_and_static_receiver_use_declaring_blob() {
+    fixture(
+        &[
+            (
+                "A.java",
+                r#"package one;
+class A { public static class Tool { public Tool(){} public static void run(){} } }
+class Use extends A {
+    void f(){ new Tool().run(); }
+    Runnable r = Tool::run;
+    java.util.function.Supplier<Tool> s = Tool::new;
+}
+"#,
+            ),
+            (
+                "B.java",
+                r#"package two;
+class B { public static class Tool { public Tool(){} public static void run(){} } }
+class Use extends B {
+    void f(){ Tool.run(); }
+    Tool make(){ return new Tool(); }
+}
+class Caller { void f(Use u){ u.make().run(); } }
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "one.A.Tool.Tool", "A.java:4\nA.java:6\n");
+            c.check("ref", "two.B.Tool.Tool", "B.java:5\n");
+            c.check("ref", "Tool.Tool", "A.java:4\nA.java:6\nB.java:5\n");
+            c.check("ref", "one.A.Tool.run", "A.java:4\nA.java:5\n");
+            c.check("ref", "two.B.Tool.run", "B.java:4\nB.java:7\n");
+            c.check("ref", "one.Tool.Tool", "");
+        },
+    );
+}

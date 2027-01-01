@@ -33,6 +33,7 @@ impl Extractor {
             id,
             tags,
             links,
+            contexts: Default::default(),
             chains: HashMap::new(),
             parameters: Vec::new(),
             superclass: String::new(),
@@ -45,6 +46,13 @@ impl Extractor {
             locals: vec![],
         };
         file.walk(tree.root_node(), 0);
+        for (scopes, slot) in file.contexts.into_inner() {
+            file.links.push(Link::JavaContext {
+                blob: id,
+                slot,
+                scopes,
+            });
+        }
         for ((owner, factory, member), lines) in file.chains {
             file.links.push(Link::JavaChain {
                 blob: id,
@@ -63,6 +71,7 @@ struct File<'a> {
     id: i64,
     tags: &'a mut Tags,
     links: &'a mut Vec<Link>,
+    contexts: std::cell::RefCell<HashMap<String, usize>>,
     chains: HashMap<(String, String, &'a str), Vec<u32>>,
     parameters: Vec<(&'a str, Option<usize>)>,
     superclass: String,
@@ -82,6 +91,7 @@ struct Scope<'a> {
     fields: HashMap<&'a str, (String, bool)>,
     methods: HashMap<&'a str, bool>,
     inherits: bool,
+    has_parents: bool,
     boundary: bool,
 }
 
@@ -175,6 +185,13 @@ impl<'a> File<'a> {
                 .push((node.start_position().row + 1) as u32);
             return;
         }
+        if !def && owner.starts_with('~') {
+            self.chains
+                .entry((owner.into(), String::new(), name))
+                .or_default()
+                .push((node.start_position().row + 1) as u32);
+            return;
+        }
         let owner = erased(owner);
         if !owner.is_empty() {
             self.emit(node, &join(short(owner), name), def);
@@ -205,6 +222,40 @@ impl<'a> File<'a> {
         }
     }
 
+    // A member type inherited by the current class can shadow a package
+    // type or import. Keep the fallback and defer the choice to the snapshot.
+    fn deferred(&self, name: &str) -> String {
+        let ty = self.qualify(name);
+        if name.contains('.')
+            || !name.starts_with(char::is_uppercase)
+            || self.scopes.last().is_none_or(|s| s.owner != self.owner)
+        {
+            return ty;
+        }
+        let mut scopes = String::new();
+        for s in self.scopes.iter().rev() {
+            if s.nested.contains(&name) || short(&s.owner) == name {
+                break;
+            }
+            if s.has_parents {
+                scopes.push('|');
+                scopes.push_str(&s.owner);
+            }
+        }
+        if scopes.is_empty() {
+            return ty;
+        }
+        scopes.insert_str(0, self.package);
+        let mut contexts = self.contexts.borrow_mut();
+        let next = contexts.len();
+        let slot = contexts.entry(scopes).or_insert(next);
+        if ty == join(self.package, name) {
+            format!("~{slot}|{name}")
+        } else {
+            format!("~{slot}|={ty}")
+        }
+    }
+
     fn ty(&self, node: Node) -> String {
         self.type_name(node, 0)
     }
@@ -217,7 +268,11 @@ impl<'a> File<'a> {
         if let Some((_, slot)) = self.parameters.iter().rev().find(|(name, _)| *name == raw) {
             return slot.map_or_else(|| "?".into(), |i| format!("@{i}"));
         }
-        let base = self.qualify(raw);
+        let base = if depth == 0 {
+            self.deferred(raw)
+        } else {
+            self.qualify(raw)
+        };
         if node.kind() != "generic_type" || depth >= MAX_STEPS {
             return base;
         }
@@ -405,7 +460,7 @@ impl<'a> File<'a> {
                     return ty;
                 }
                 if name.starts_with(char::is_uppercase) {
-                    return self.qualify(name);
+                    return self.deferred(name);
                 }
                 String::new()
             }
@@ -447,7 +502,7 @@ impl<'a> File<'a> {
                 let type_qualifier = matches!(obj.kind(), "identifier" | "field_access")
                     && short(prefix).starts_with(char::is_uppercase)
                     && !self.locals.iter().any(|(id, _)| *id == prefix)
-                    && owner == self.qualify(prefix);
+                    && owner == self.deferred(prefix);
                 if type_qualifier {
                     // Private static members are only available in lexical scopes.
                     if let Some((ty, true)) = self
@@ -816,6 +871,29 @@ impl<'a> File<'a> {
                     self.emit(name, &path, true);
                 }
                 if !self.owner.is_empty() {
+                    if n.parent().is_some_and(|p| {
+                        matches!(
+                            p.kind(),
+                            "class_body" | "interface_body" | "enum_body_declarations"
+                        )
+                    }) {
+                        let access = if modifier(n, "private") {
+                            "-"
+                        } else if modifier(n, "public")
+                            || modifier(n, "protected")
+                            || n.parent().is_some_and(|p| p.kind() == "interface_body")
+                        {
+                            "+"
+                        } else {
+                            self.package
+                        };
+                        self.links.push(Link::JavaNested {
+                            blob: self.id,
+                            owner: self.owner.clone(),
+                            name: self.text(name).into(),
+                            access: access.into(),
+                        });
+                    }
                     self.emit(name, &join(short(&self.owner), self.text(name)), true);
                 }
                 restore = Some((
@@ -846,6 +924,12 @@ impl<'a> File<'a> {
                         owner: self.owner.clone(),
                         nested,
                         inherits: !self.superclass.is_empty(),
+                        has_parents: n.named_children(&mut n.walk()).any(|n| {
+                            matches!(
+                                n.kind(),
+                                "superclass" | "super_interfaces" | "extends_interfaces"
+                            )
+                        }),
                         boundary: self.static_context,
                         ..Scope::default()
                     });
@@ -1058,6 +1142,15 @@ impl<'a> File<'a> {
 
     fn constructor(&mut self, node: Node, owner: &str, def: bool) {
         let owner = erased(owner);
+        if !def && owner.starts_with('~') {
+            let name = erased(self.text(node)).trim();
+            self.emit(node, &join(name, name), false);
+            self.chains
+                .entry((owner.into(), "%new".into(), name))
+                .or_default()
+                .push((node.start_position().row + 1) as u32);
+            return;
+        }
         if !owner.is_empty() {
             let name = short(owner);
             self.emit(node, &join(name, name), def);

@@ -1,4 +1,5 @@
 //! Resolve Java inheritance and method chains against the selected snapshot.
+mod nested;
 use crate::{
     Hits, Lookup, Search,
     scoped_search::{ACTIVE, LAYERS},
@@ -22,6 +23,7 @@ struct Resolver<'a> {
     search: &'a Search<'a>,
     member: &'a str,
     definitions: HashMap<String, Hits>,
+    nested: std::cell::RefCell<nested::Nested>,
     parents: HashMap<String, Vec<(String, bool)>>,
 }
 
@@ -83,7 +85,7 @@ impl Resolver<'_> {
         }
         let args = arguments(owner);
         let mut stmt = self.search.db.prepare_cached(&format!(
-            "{LAYERS} SELECT COALESCE(r.name,'') FROM layers CROSS JOIN java_returns t CROSS JOIN files f
+            "{LAYERS} SELECT COALESCE(r.name,''),t.blob FROM layers CROSS JOIN java_returns t CROSS JOIN files f
              LEFT JOIN java_types r ON r.id=t.result
              WHERE t.owner=(SELECT id FROM java_types WHERE name=?2) AND t.method=?3 {ACTIVE}"
         ))?;
@@ -118,7 +120,7 @@ impl Resolver<'_> {
             results.insert(if declaration {
                 erased(owner).to_owned()
             } else {
-                let resolved = instantiate(ty, &args);
+                let resolved = self.normalize(row.get(1)?, instantiate(ty, &args))?;
                 // Only consult a direct slot bound once. Never expand recursive bounds.
                 if resolved == "?" && ty.starts_with('@') && !name.starts_with('@') {
                     let bounds = self.returns(owner, ty, &mut HashSet::new(), depth + 1, false)?;
@@ -263,20 +265,47 @@ impl Resolver<'_> {
         hits: &mut Hits,
     ) -> Result<()> {
         let mut stmt = self.search.db.prepare_cached(&format!(
-            "{LAYERS} SELECT o.name,t.factory,f.path,t.line FROM layers CROSS JOIN java_chains t CROSS JOIN files f
+            "{LAYERS} SELECT o.name,t.factory,f.path,t.line,t.blob FROM layers CROSS JOIN java_chains t CROSS JOIN files f
              CROSS JOIN java_types o WHERE t.member=?2 AND o.id=t.owner {ACTIVE}"
         ))?;
         let mut rows = stmt.query(params![self.search.id, self.member])?;
         let mut cache = HashMap::new();
         let mut dispatch = HashMap::new();
+        // A direct receiver retains its simple name through nested lookup.
+        fn simple(s: &str) -> &str {
+            s.rsplit('.').next().unwrap()
+        }
+        let names: HashSet<_> = descendants
+            .iter()
+            .map(|s| simple(s))
+            .chain([simple(owner)])
+            .collect();
+        let constructor = owner.rsplit('.').next() == Some(self.member);
         while let Some(row) = rows.next()? {
             let recipe = row.get_ref(1)?.as_str()?;
+            if constructor || recipe == "%new" {
+                if constructor
+                    && recipe == "%new"
+                    && self.normalize(row.get(4)?, row.get(0)?)? == owner
+                {
+                    hits.push((row.get(2)?, crate::lines::unpack(row.get_ref(3)?)?));
+                }
+                continue;
+            }
             let (path, shape) = match recipe.rsplit_once('#') {
                 Some((path, tail)) if tail.starts_with('!') => (path, tail),
                 None if recipe.starts_with('!') => ("", recipe),
                 _ => (recipe, ""),
             };
-            let Some(result) = self.resolve_chain(row.get_ref(0)?.as_str()?, path, &mut cache)?
+            let ty = row.get_ref(0)?.as_str()?;
+            if path.is_empty()
+                && ty.starts_with('~')
+                && !names.contains(erased(ty).rsplit(['.', '|', '=']).next().unwrap())
+            {
+                continue;
+            }
+            let Some(result) =
+                self.resolve_chain(&self.normalize(row.get(4)?, ty.into())?, path, &mut cache)?
             else {
                 continue;
             };
@@ -285,12 +314,12 @@ impl Resolver<'_> {
             if !descendants.contains(&result) && !exact {
                 continue;
             }
-            let key = (result.clone(), shape.to_owned());
+            let key = (result.clone(), shape.to_owned(), recipe.is_empty());
             let matched = if let Some(found) = dispatch.get(&key) {
                 *found
             } else {
-                let default =
-                    targets.contains(&result) || (exact && !self.definitions(&result)?.is_empty());
+                let default = targets.contains(&result)
+                    || (exact && (recipe.is_empty() || !self.definitions(&result)?.is_empty()));
                 let mut matched = default;
                 if !shape.is_empty() && descendants.contains(&result) {
                     let method = format!("{}{shape}", self.member);
@@ -422,15 +451,21 @@ pub(super) fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
     let Some((owner, member)) = symbol.rsplit_once('.') else {
         return Ok(hits);
     };
-    if owner.rsplit('.').next() == Some(member) {
+    if owner.rsplit('.').next() == Some(member) && (def || !owner.contains('.')) {
         return Ok(hits);
     }
     let mut r = Resolver {
         search,
         member,
         definitions: HashMap::new(),
+        nested: Default::default(),
         parents: HashMap::new(),
     };
+    if owner.rsplit('.').next() == Some(member) {
+        let empty = HashSet::new();
+        r.chains(owner, &empty, &empty, &empty, &mut hits)?;
+        return Ok(hits);
+    }
     let mut starts = HashSet::new();
     if owner.contains('.') {
         starts.insert(owner.to_owned());

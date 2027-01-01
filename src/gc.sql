@@ -22,8 +22,11 @@ DELETE FROM java_parents WHERE blob NOT IN live_blobs;
 DELETE FROM java_bindings WHERE blob NOT IN live_blobs;
 DELETE FROM java_returns WHERE blob NOT IN live_blobs;
 DELETE FROM java_chains WHERE blob NOT IN live_blobs;
+DELETE FROM java_contexts WHERE blob NOT IN live_blobs;
+DELETE FROM java_nested WHERE blob NOT IN live_blobs;
 DELETE FROM java_types WHERE id NOT IN (
     SELECT child FROM java_parents UNION SELECT parent FROM java_parents
     UNION SELECT owner FROM java_returns UNION SELECT result FROM java_returns
     UNION SELECT owner FROM java_chains
+    UNION SELECT owner FROM java_nested
 );

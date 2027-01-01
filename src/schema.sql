@@ -113,3 +113,12 @@ CREATE TABLE IF NOT EXISTS rust_routes (
 CREATE TABLE IF NOT EXISTS scope_names (
     id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 64516), name TEXT NOT NULL UNIQUE
 );
+-- Scope slots are local to a blob, so unchanged files survive parent edits.
+CREATE TABLE IF NOT EXISTS java_contexts (
+    blob INTEGER, slot INTEGER, scopes TEXT,
+    PRIMARY KEY(blob,slot)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS java_nested (
+    name TEXT, owner INTEGER, blob INTEGER, access TEXT,
+    PRIMARY KEY(name,owner,blob)
+) WITHOUT ROWID;
