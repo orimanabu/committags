@@ -51,7 +51,7 @@ impl<'a> Visitor<'a> {
         }
         let mut alternatives = Vec::new();
         for (i, part) in name.split('|').enumerate() {
-            if i >= 8 {
+            if i >= super::MAX_UNION {
                 return None;
             }
             let part = part.trim();
@@ -61,17 +61,9 @@ impl<'a> Visitor<'a> {
             ) {
                 continue;
             }
-            let ty = self.doc_atom(part)?.ty();
-            if !alternatives.contains(&ty) {
-                alternatives.push(ty);
-            }
+            alternatives.push(self.doc_atom(part)?);
         }
-        if alternatives.is_empty() {
-            return None;
-        }
-        let mut target = Target::new("", "%Union");
-        target.args = format!("<{}>", alternatives.join(","));
-        Some(target)
+        Target::union(alternatives)
     }
 
     fn doc_atom(&self, name: &'a str) -> Option<Target<'a>> {
@@ -109,200 +101,44 @@ impl<'a> Visitor<'a> {
             .then(|| Target::new(crate::type_resolution::JSDOC_SOURCE, name))
     }
 
-    // Resolve constructors in module scope after imports and classes are
-    // known. Keep these separate from bindings used during module execution.
-    pub(super) fn collect_js_constants(&mut self, program: Node) {
-        for item in program.named_children(&mut program.walk()) {
-            let decl = item.child_by_field_name("declaration").unwrap_or(item);
-            if decl.kind() != "lexical_declaration"
-                || !decl
-                    .child_by_field_name("kind")
-                    .is_some_and(|k| k.kind() == "const")
-            {
-                continue;
-            }
-            for var in decl.named_children(&mut decl.walk()) {
-                if let Some(name) = var.child_by_field_name("name")
-                    && name.kind() == "identifier"
-                    && let Some(value) = var.child_by_field_name("value")
-                    && value.kind() == "new_expression"
-                    && value
-                        .child_by_field_name("constructor")
-                        .is_some_and(|n| n.kind() == "identifier")
-                    && let Some(target) = self.js_variable(var, name)
-                {
-                    self.js_constants.insert(self.text(name), target);
-                }
-            }
-        }
-    }
-
-    // Hide forward candidates even before a local declaration executes.
-    // Visit binding positions only, not property keys or default values.
-    pub(super) fn shadow_constants(&mut self, pattern: Node) {
-        if self.js_constants.is_empty() {
-            return;
-        }
-        Self::binding_names(pattern, |n| {
-            let name = self.text(n);
-            if self.js_constants.contains_key(name) {
-                self.bindings.push((name, None));
-            }
-        });
-    }
-
-    fn binding_names(pattern: Node, mut visit: impl FnMut(Node)) {
-        let mut pending = vec![pattern];
-        while let Some(n) = pending.pop() {
-            match n.kind() {
-                "identifier" | "shorthand_property_identifier_pattern" => {
-                    visit(n);
-                }
-                "variable_declarator" => pending.extend(n.child_by_field_name("name")),
-                "pair_pattern" => pending.extend(n.child_by_field_name("value")),
-                "assignment_pattern" | "object_assignment_pattern" => {
-                    pending.extend(n.child_by_field_name("left"));
-                }
-                "formal_parameters"
-                | "array_pattern"
-                | "object_pattern"
-                | "rest_pattern"
-                | "lexical_declaration"
-                | "variable_declaration" => pending.extend(n.named_children(&mut n.walk())),
-                _ => {}
-            }
-        }
-    }
-
-    // Computed names execute at class definition time, unlike method bodies.
-    pub(super) fn in_class_method(mut node: Node) -> bool {
-        while let Some(parent) = node.parent() {
-            if parent.kind() == "method_definition"
-                && parent.child_by_field_name("body") == Some(node)
-                && parent.parent().is_some_and(|p| p.kind() == "class_body")
-            {
-                return true;
-            }
-            node = parent;
-        }
-        false
-    }
-
-    // Arrows and methods installed directly on this retain the instance.
-    pub(super) fn hides_instance_fields(&self, node: Node) -> bool {
-        match node.kind() {
-            "function_expression" => !node.parent().is_some_and(|assignment| {
-                assignment.kind() == "assignment_expression"
-                    && assignment
-                        .child_by_field_name("left")
-                        .and_then(|l| l.child_by_field_name("object"))
-                        .is_some_and(|obj| obj.kind() == "this")
-                    && self.assignment_owner(node).is_some()
-            }),
-            "function_declaration" | "generator_function" | "generator_function_declaration" => {
-                true
-            }
-            "method_definition" if node.parent().is_some_and(|p| p.kind() == "object") => true,
-            _ => Self::is_static_member(node),
-        }
-    }
-
     fn documented_type(&self, node: Node) -> Option<Target<'a>> {
         let (_, ty, _) = annotations(self.doc(node)?).find(|(tag, _, _)| *tag == "type")?;
         self.doc_type(ty)
     }
 
-    fn documented_field(&mut self, node: Node, name: Node) {
-        if name.kind() == "property_identifier"
-            && let Some(ty) = self.documented_type(node)
+    pub(super) fn descriptor_fields(&mut self, expr: Node) {
+        if !expr
+            .child_by_field_name("function")
+            .is_some_and(|n| self.text(n) == "Object.defineProperties")
         {
-            self.fields.insert(self.text(name), ty);
+            return;
+        }
+        let Some(args) = expr.child_by_field_name("arguments") else {
+            return;
+        };
+        let mut cursor = args.walk();
+        let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+        if args.next().is_some_and(|a| a.kind() == "this")
+            && let Some(props) = args.next().filter(|a| a.kind() == "object")
+        {
+            for prop in props.named_children(&mut props.walk()) {
+                if let Some(name) = prop.child_by_field_name("key") {
+                    self.documented_field(prop, name);
+                }
+            }
         }
     }
 
-    // Only inspect direct statements. A nested function may have a
-    // different receiver, and conditional initializers may disagree.
-    pub(super) fn constructor_fields(&mut self, body: Node, params: Node) {
-        let mut locals = std::collections::HashSet::new();
-        let mut hide = |n: Node| {
-            locals.insert(self.text(n));
-        };
-        Self::binding_names(params, &mut hide);
-        for stmt in body.named_children(&mut body.walk()) {
-            if matches!(stmt.kind(), "function_declaration" | "class_declaration") {
-                if let Some(name) = stmt.child_by_field_name("name") {
-                    hide(name);
-                }
-            } else if matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
-                Self::binding_names(stmt, &mut hide);
-            }
-        }
-        let mut inferred = std::collections::HashMap::new();
-        for stmt in body.named_children(&mut body.walk()) {
-            if stmt.kind() != "expression_statement" {
-                continue;
-            }
-            let Some(expr) = stmt.named_child(0) else {
-                continue;
-            };
-            match expr.kind() {
-                "assignment_expression" => {
-                    if let Some(left) = expr.child_by_field_name("left")
-                        && left
-                            .child_by_field_name("object")
-                            .is_some_and(|n| n.kind() == "this")
-                        && let Some(name) = left.child_by_field_name("property")
-                    {
-                        self.documented_field(stmt, name);
-                        if name.kind() != "property_identifier" {
-                            continue;
-                        }
-                        // A second write or an unsupported explicit annotation
-                        // makes the initializer alone insufficient evidence.
-                        let ty = expr
-                            .child_by_field_name("right")
-                            .filter(|v| v.kind() == "new_expression")
-                            .and_then(|v| v.child_by_field_name("constructor"))
-                            .filter(|c| c.kind() == "identifier" && !locals.contains(self.text(*c)))
-                            .filter(|_| {
-                                !self.doc(stmt).is_some_and(|doc| {
-                                    annotations(doc).any(|(tag, _, _)| tag == "type")
-                                })
-                            })
-                            .and_then(|c| self.binding(self.text(c)));
-                        inferred
-                            .entry(self.text(name))
-                            .and_modify(|t| *t = None)
-                            .or_insert(ty);
-                    }
-                }
-                "call_expression"
-                    if expr
-                        .child_by_field_name("function")
-                        .is_some_and(|n| self.text(n) == "Object.defineProperties") =>
-                {
-                    let Some(args) = expr.child_by_field_name("arguments") else {
-                        continue;
-                    };
-                    let mut cursor = args.walk();
-                    let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
-                    if args.next().is_some_and(|a| a.kind() == "this")
-                        && let Some(props) = args.next().filter(|a| a.kind() == "object")
-                    {
-                        for prop in props.named_children(&mut props.walk()) {
-                            if let Some(name) = prop.child_by_field_name("key") {
-                                self.documented_field(prop, name);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (name, ty) in inferred {
-            if let Some(ty) = ty {
-                self.fields.entry(name).or_insert(ty);
-            }
+    pub(super) fn has_type_doc(&self, stmt: Node) -> bool {
+        self.doc(stmt)
+            .is_some_and(|doc| annotations(doc).any(|(tag, _, _)| tag == "type"))
+    }
+
+    pub(super) fn documented_field(&mut self, node: Node, name: Node) {
+        if name.kind() == "property_identifier"
+            && let Some(ty) = self.documented_type(node)
+        {
+            self.fields.insert((false, self.text(name)), ty);
         }
     }
 
@@ -502,11 +338,6 @@ impl<'a> Visitor<'a> {
     pub(super) fn javascript(&mut self, node: Node) -> Result<()> {
         match node.kind() {
             "assignment_expression" => self.assignment(node)?,
-            "catch_clause" => {
-                if let Some(param) = node.child_by_field_name("parameter") {
-                    self.shadow_constants(param);
-                }
-            }
             "variable_declarator" => {
                 if let (Some(pattern), Some(value)) = (
                     node.child_by_field_name("name"),

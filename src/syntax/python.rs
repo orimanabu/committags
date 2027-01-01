@@ -1,5 +1,7 @@
 //! Collect Python names and deferred module links without importing project code.
-use crate::type_resolution::{INTERNAL, MAX_STEPS, chain_site, split_arguments};
+use crate::type_resolution::{
+    INTERNAL, MAX_STEPS, MAX_UNION, UNION, chain_site, split_arguments, union_args,
+};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -214,7 +216,37 @@ impl<'a> Visitor<'a, '_> {
         }
     }
 
-    // Accept only unambiguous names in annotations, including quoted forward
+    fn union_annotation(&self, parts: Vec<&'a str>, depth: usize) -> Option<Target<'a>> {
+        if parts.len() > MAX_UNION {
+            return None;
+        }
+        let mut members = parts
+            .into_iter()
+            .map(str::trim)
+            .filter(|part| *part != "None")
+            .map(|part| self.annotation(part, depth + 1));
+        let first = members.next()??;
+        let mut types = Vec::new();
+        for other in members {
+            let other = other?;
+            // Python stores the container separately from its element type.
+            // Do not project an operation onto incompatible containers.
+            if other.form != first.form {
+                return None;
+            }
+            types.push(other.ty());
+        }
+        if types.is_empty() {
+            return Some(first);
+        }
+        types.push(first.ty());
+        let mut result = Target::local(UNION);
+        result.args = union_args(types)?;
+        result.form = first.form;
+        Some(result)
+    }
+
+    // Accept only known names in annotations, including quoted forward
     // references. Never interpret arbitrary strings elsewhere in the program.
     fn annotation(&self, text: &'a str, depth: usize) -> Option<Target<'a>> {
         if depth > 32 {
@@ -227,23 +259,29 @@ impl<'a> Visitor<'a, '_> {
             }
         }
         // A union nested inside a generic argument does not split the outer type.
+        let mut parts = Vec::new();
+        let mut start = 0;
         let mut brackets = 0usize;
         for (offset, ch) in text.char_indices() {
             match ch {
                 '[' | '(' => brackets += 1,
                 ']' | ')' => brackets = brackets.checked_sub(1)?,
                 '|' if brackets == 0 => {
-                    let (left, right) = (&text[..offset], &text[offset + 1..]);
-                    return match (left.trim(), right.trim()) {
-                        ("None", other) | (other, "None") => self.annotation(other, depth + 1),
-                        _ => None,
-                    };
+                    parts.push(&text[start..offset]);
+                    if parts.len() >= MAX_UNION {
+                        return None;
+                    }
+                    start = offset + 1;
                 }
                 _ => {}
             }
         }
         if brackets != 0 {
             return None;
+        }
+        if start != 0 {
+            parts.push(&text[start..]);
+            return self.union_annotation(parts, depth);
         }
         if matches!(text, "Self" | "typing.Self" | "typing_extensions.Self") {
             return Some(Target::local(self.class.as_ref()?.name));
@@ -269,15 +307,8 @@ impl<'a> Visitor<'a, '_> {
             match wrapper {
                 "Optional" => return self.annotation(args, depth + 1),
                 "Union" => {
-                    let mut parts = args
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "None");
-                    let only = parts.next()?;
-                    if parts.next().is_some() {
-                        return None;
-                    }
-                    return self.annotation(only, depth + 1);
+                    return self
+                        .union_annotation(split_arguments(args.trim_end_matches(',')), depth);
                 }
                 "list" | "List" | "Sequence" | "MutableSequence" | "tuple" | "Tuple"
                 | "Iterable" | "Iterator" | "set" | "Set" | "dict" | "Dict" | "Mapping"
@@ -583,12 +614,20 @@ impl<'a> Visitor<'a, '_> {
             && let Some(t) = f
                 .child_by_field_name("object")
                 .and_then(|o| self.infer(o, 0))
-            && let Form::Call(steps) = &t.form
         {
+            let steps: &[&str] = match &t.form {
+                Form::Call(steps) => steps,
+                Form::Direct if t.name == UNION => &[],
+                _ => return self.direct_call(f),
+            };
             let (key, recipe) = chain_site(self.text(attr), &t.ty(), steps);
             self.site(attr, key, false, recipe);
             return;
         }
+        self.direct_call(f);
+    }
+
+    fn direct_call(&mut self, f: Node) {
         if let Some((t, member)) = self.callee(f, 0)
             && t.form == Form::Direct
         {

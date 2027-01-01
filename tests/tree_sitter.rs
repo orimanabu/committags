@@ -1307,7 +1307,7 @@ def test(a: E | None, b: None | m.Engine, c: "E", d: typing.Optional[E], e: "E |
     for z in [false, true] {
         assert_eq!(
             cli(root, z, &["ref", "engine.py#Engine.run"]).0,
-            "use.py:8\nuse.py:9\nuse.py:10\nuse.py:15\nuse.py:16\nuse.py:17\nuse.py:18\nuse.py:19\nuse.py:20\n"
+            "use.py:8\nuse.py:9\nuse.py:10\nuse.py:15\nuse.py:16\nuse.py:17\nuse.py:18\nuse.py:19\nuse.py:20\nuse.py:21\n"
         );
     }
 }

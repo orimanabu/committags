@@ -408,10 +408,10 @@ async function test(j: Job | undefined) {
         |c| {
             c.check("def", "Job.run", "types.ts:2\n");
             c.gap(
-                "return inference, nullable union and method value",
+                "return inference and method value",
                 "ref",
                 "Job.run",
-                "types.ts:10\ntypes.ts:13\ntypes.ts:14\n",
+                "types.ts:10\ntypes.ts:13\ntypes.ts:14\ntypes.ts:15\n",
                 concat!(
                     "types.ts:10\ntypes.ts:11\ntypes.ts:12\ntypes.ts:13\n",
                     "types.ts:14\ntypes.ts:15\ntypes.ts:16\n"
@@ -5510,4 +5510,242 @@ fn javascript_jsdoc_ambiguity_follows_snapshot_and_gc() {
         assert_eq!(query("HEAD"), "");
         assert_eq!(query("HEAD~1"), "use.js:2\n");
     }
+}
+
+#[test]
+fn typescript_shared_constructor_and_late_module_bindings() {
+    fixture(
+        &[
+            ("job.ts", "class Job { run() {} }\nexport default Job;\n"),
+            (
+                "use.ts",
+                r#"import Task from './job';
+class Other { run() {} }
+class Worker {
+    static task = new Other();
+    task;
+    work() {
+        this.task.run();
+        later.run();
+        this.named.run();
+        this.changed.run();
+        function inner() { this.task.run(); }
+    }
+    static work() { this.task.run(); }
+    named: Other;
+    constructor() {
+        this.task = new Task();
+        this.named = new Task();
+        this.changed = new Task();
+        this.changed = new Other();
+    }
+    local(later: Other) { later.run(); }
+    shadow({later}: any) { later.run(); }
+}
+class Hidden {
+    constructor(Task: any) { this.task = new Task(); }
+    work() { this.task.run(); }
+}
+later.run();
+const later = new Task();
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "job.ts#Job.run", "use.ts:7\nuse.ts:8\n");
+            c.check(
+                "ref",
+                "use.ts#Other.run",
+                "use.ts:9\nuse.ts:13\nuse.ts:21\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn typescript_union_receivers_preserve_origins_and_expand_return_types() {
+    fixture(
+        &[
+            ("a.ts", "export class Job { run() {} }\n"),
+            ("b.ts", "export class Job { run() {} }\n"),
+            (
+                "api.ts",
+                r#"import {Job as A} from './a';
+import {Job as B} from './b';
+export function load(): A | B { throw 0; }
+function work(x: A | null | B, jobs: (A | B)[], a: A | undefined) {
+    x?.run();
+    jobs[0].run();
+    a?.run();
+}
+function tooMany(x: A|B|A|B|A|B|A|B|A) { x.run(); }
+"#,
+            ),
+            ("use.ts", "import {load} from './api';\nload().run();\n"),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "a.ts#Job.run",
+                "api.ts:5\napi.ts:6\napi.ts:7\nuse.ts:2\n",
+            );
+            c.check("ref", "b.ts#Job.run", "api.ts:5\napi.ts:6\nuse.ts:2\n");
+        },
+    );
+}
+
+#[test]
+fn python_union_receivers_preserve_origins_and_container_boundaries() {
+    fixture(
+        &[
+            ("a.py", "class Job:\n    def run(self): pass\n"),
+            ("b.py", "class Job:\n    def run(self): pass\n"),
+            (
+                "api.py",
+                r#"from a import Job as A
+from b import Job as B
+from typing import Union as Either
+def load() -> A | B: ...
+def work(x: Either[A, B, None], jobs: list[A | B], a: A | None):
+    x.run()
+    jobs[0].run()
+    a.run()
+def mixed(x: A | list[B], y: A | B | A | B | A | B | A | B | A):
+    x.run()
+    y.run()
+"#,
+            ),
+            ("use.py", "from api import load\nload().run()\n"),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "a.py#Job.run",
+                "api.py:6\napi.py:7\napi.py:8\nuse.py:2\n",
+            );
+            c.check("ref", "b.py#Job.run", "api.py:6\napi.py:7\nuse.py:2\n");
+        },
+    );
+}
+
+#[test]
+fn javascript_and_typescript_object_methods_only_see_forwarded_fields() {
+    let source = r#"class Job { run() {} }
+class Host {
+    job = new Job();
+    api() {
+        const that = this;
+        return {
+            get current() { return that.job; },
+            good() { this.current.run(); },
+            missing() { this.job.run(); },
+        };
+    }
+}
+"#;
+    fixture(&[("app.ts", source), ("app.js", source)], |c| {
+        c.check("ref", "app.ts#Job.run", "app.ts:8\n");
+        c.check("ref", "app.js#Job.run", "app.js:8\n");
+    });
+}
+
+#[test]
+fn shared_union_return_candidates_follow_revision_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for ext in ["js", "ts", "py"] {
+        let caller = if ext == "py" {
+            "from .api import load\nload().run()\n"
+        } else {
+            "import {load} from './api';\nload().run();\n"
+        };
+        // Use separate directories to keep JS and TS resolution independent.
+        fs::create_dir(root.join(ext)).unwrap();
+        fs::write(root.join(format!("{ext}/use.{ext}")), caller).unwrap();
+    }
+    for ty in ["A | B", "B"] {
+        let classes = "export class A { run() {} }\nexport class B { run() {} }";
+        fs::write(
+            root.join("js/api.js"),
+            format!("{classes}\n/** @returns {{{ty}}} */\nexport function load() {{ throw 0; }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("ts/api.ts"),
+            format!("{classes}\nexport function load(): {ty} {{ throw 0; }}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("py/api.py"),format!("class A:\n    def run(self): pass\nclass B:\n    def run(self): pass\ndef load() -> {ty}: ...\n")).unwrap();
+        commit(root);
+        for z in [false, true] {
+            for ext in ["js", "ts", "py"] {
+                let query = |name: &str, rev: &str| {
+                    cli(
+                        root,
+                        z,
+                        &["ref", &format!("{ext}/api.{ext}#{name}.run"), "--rev", rev],
+                    )
+                    .0
+                };
+                let hit = format!("{ext}/use.{ext}:2\n");
+                assert_eq!(query("B", "HEAD"), hit);
+                if ty == "B" {
+                    assert_eq!(query("A", "HEAD"), "");
+                    cli(root, z, &["cache", "gc", "--keep", "1"]);
+                    assert_eq!(query("A", "HEAD~1"), hit);
+                    assert_eq!(query("A", "HEAD"), "");
+                } else {
+                    assert_eq!(query("A", "HEAD"), hit);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn known_gaps_union_receivers_are_not_narrowed_by_branch_conditions() {
+    fixture(
+        &[
+            (
+                "app.ts",
+                r#"class A { run() {} }
+class B { run() {} }
+function work(x: A | B) {
+    if (x instanceof A) x.run();
+    else x.run();
+}
+"#,
+            ),
+            (
+                "app.py",
+                r#"class A:
+    def run(self): pass
+class B:
+    def run(self): pass
+def work(x: A | B):
+    if isinstance(x, A):
+        x.run()
+    else:
+        x.run()
+"#,
+            ),
+        ],
+        |c| {
+            c.gap(
+                "instanceof narrowing",
+                "ref",
+                "app.ts#A.run",
+                "app.ts:4\napp.ts:5\n",
+                "app.ts:4\n",
+            );
+            c.gap(
+                "isinstance narrowing",
+                "ref",
+                "app.py#A.run",
+                "app.py:7\napp.py:9\n",
+                "app.py:7\n",
+            );
+        },
+    );
 }

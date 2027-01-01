@@ -19,6 +19,27 @@ pub(crate) const INTERNAL: char = '\x1b';
 // A JSDoc name with no lexical binding is resolved in the selected tree.
 pub(crate) const JSDOC_SOURCE: &str = "\x1bJ";
 pub(crate) const MAX_STEPS: usize = 8;
+pub(crate) const UNION: &str = "%Union";
+pub(crate) const MAX_UNION: usize = 8;
+
+// Preserve each alternative's declaring module. Collapse nested unions but
+// never truncate an oversized set, which would favor the first declaration.
+pub(crate) fn union_args(types: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut members = Vec::new();
+    for ty in types {
+        if base(&ty) == UNION {
+            members.extend(arguments(&ty).into_iter().map(str::to_owned));
+        } else {
+            members.push(ty);
+        }
+        if members.len() > MAX_UNION {
+            return None;
+        }
+    }
+    members.sort_unstable();
+    members.dedup();
+    (!members.is_empty()).then(|| format!("<{}>", members.join(",")))
+}
 
 pub(crate) fn chain_site(member: &str, root: &str, steps: &[impl AsRef<str>]) -> (String, String) {
     let mut recipe = root.to_owned();

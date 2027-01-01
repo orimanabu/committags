@@ -283,3 +283,7 @@ VS Code の同じ HEAD でも通常版を再測定した。初回構築は11.40�
 | CancellationTokenSource.dispose | 513 → 525 | 39.88 → 83.97 |
 
 15語の def と ref で既存の候補行の欠落はなく、変更後の通常版と --zstd の出力も一致した。VS Code の `src/vs/base/test/common/glob.test.ts` 1166行目の `URI.file(...).with(...).toString()` と LangChain.js の `examples/src/langchain-classic/models/chat/integration_googlevertexai-multimodal.ts` 27行目の `prompt.pipe(model).invoke(...)` が新たにヒットした。全候補の正誤は未判定。候補数がほぼ変わらない Emitter.fire などでも検索時間が約2倍になっており、検索時に照合するチェーンの絞り込みが今後の課題となる。
+
+## v48 の共通化
+
+[JS・TS の定数とフィールド、JS・TS・Python の Union 型の対応範囲と回帰テスト](cross-language-v48.md)を参照。

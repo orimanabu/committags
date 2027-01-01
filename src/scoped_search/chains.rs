@@ -249,10 +249,10 @@ impl Chains {
     }
 }
 
-// Most calls have a single target. Expand only explicit JSDoc unions,
+// Most calls have a single target. Expand explicit unions,
 // including ones returned by an intermediate method.
 fn expand_union(ty: String, out: &mut impl Extend<String>) {
-    if ty.starts_with("%Union<") {
+    if base(&ty) == crate::type_resolution::UNION {
         out.extend(arguments(&ty).into_iter().map(str::to_owned));
     } else {
         out.extend(std::iter::once(ty));

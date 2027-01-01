@@ -70,7 +70,7 @@ cargo test --locked --example rust_scopes
 | 戻り値 | `explicit_returns_follow_the_declaring_revision` | 関数・メソッドの型、as、呼び出し元を変更せずに宣言だけ変更 |
 | パッケージと別名 | `package_exports_and_local_aliases`、`tsconfig_extends_and_ordered_paths` | exports のルート・サブパス・条件、パッケージをまたぐ継承と再公開、JSONC、extends、baseUrl、paths の優先順位 |
 | 設定の境界と履歴 | `workspace_duplicates_cycles_and_path_boundaries`、`workspace_resolution_follows_config_only_deltas` | 同名パッケージ、循環設定、パッケージ外への逸脱、設定だけの差分、過去リビジョンと GC |
-| 既知の差 | `known_gaps_inferred_generic_async_and_chained_returns` | 暗黙の戻り値、実引数からの型推論、Union、関数値 |
+| 既知の差 | `known_gaps_inferred_generic_async_and_chained_returns` | 暗黙の戻り値、実引数からの型推論、関数値 |
 | 戻り値の連鎖 | `chains_await_and_collections`、`chain_boundaries_and_overrides` | await、コンテナ、8段の上限、同名型、オーバーライド |
 | 型引数 | `reexported_return`、`generic_origins_and_inherited_returns`、`deferred_generic_changes_follow_snapshots` | 再公開、継承、型引数の順序と宣言元、差分更新と GC |
 | 既知の差 | `known_gaps_inherited_results_and_anonymous_default` | 継承経由の戻り値を検証。匿名 default クラスが未解決 |
@@ -118,3 +118,7 @@ cargo test --locked --example rust_scopes
 ## v42 の TS・JS・Python
 
 `cargo test projection_` でコールバックの引数位置・明示型・JSDoc、Mapping.get の既定値、cast の別名と隠蔽を確認する。別ファイルの戻り値だけが変わるケースは通常・zstd の双方で旧リビジョンおよび GC 後も検証する。[評価と制限](cross-language-v42.md)も参照。
+
+## v48 の共通化
+
+[JS・TS の定数とフィールド、JS・TS・Python の Union 型の対応範囲と回帰テスト](cross-language-v48.md)を参照。

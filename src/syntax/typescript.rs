@@ -1,5 +1,5 @@
 //! Share one JavaScript or TypeScript syntax tree between the stock tag query and lexical analysis.
-use crate::type_resolution::{INTERNAL, MAX_STEPS, chain_site};
+use crate::type_resolution::{INTERNAL, MAX_STEPS, MAX_UNION, UNION, chain_site, union_args};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -74,9 +74,10 @@ impl Extractor {
             parent: None,
             edges: vec![],
             bindings: vec![],
-            js_constants: HashMap::new(),
+            module_constants: HashMap::new(),
             owner: None,
             fields: HashMap::new(),
+            static_context: false,
             sites: HashMap::new(),
         };
         visitor.walk(root, 0)?;
@@ -137,6 +138,16 @@ impl<'a> Target<'a> {
         }
     }
 
+    fn union(members: Vec<Self>) -> Option<Self> {
+        // Nullable annotations often leave just one usable receiver.
+        if members.len() == 1 {
+            return members.into_iter().next();
+        }
+        let mut target = Self::new("", UNION);
+        target.args = union_args(members.into_iter().map(|t| t.ty()))?;
+        Some(target)
+    }
+
     fn step(mut self, op: String) -> Option<Self> {
         if self.steps.len() >= MAX_STEPS {
             return None;
@@ -156,16 +167,18 @@ impl<'a> Target<'a> {
     }
 }
 
+mod bindings;
 mod javascript;
 struct Visitor<'a> {
     js: bool,
     bytes: &'a [u8],
     bindings: Vec<(&'a str, Option<Target<'a>>)>,
-    js_constants: HashMap<&'a str, Target<'a>>,
+    module_constants: HashMap<&'a str, Target<'a>>,
     owner: Option<Target<'a>>,
     parent: Option<Target<'a>>,
     edges: Vec<(String, Target<'a>, bool)>,
-    fields: HashMap<&'a str, Target<'a>>,
+    fields: HashMap<(bool, &'a str), Target<'a>>,
+    static_context: bool,
     sites: HashMap<(String, bool, String), Vec<u32>>,
 }
 
@@ -191,7 +204,7 @@ impl<'a> Visitor<'a> {
         }
         let (name, source) = if !target.steps.is_empty()
             || target.source == crate::type_resolution::JSDOC_SOURCE
-            || target.name == "%Union"
+            || target.name == UNION
         {
             if !member {
                 return Ok(());
@@ -276,8 +289,7 @@ impl<'a> Visitor<'a> {
             return;
         }
         // A separately exported class is also reachable through a default import.
-        if self.js
-            && let Some(value) = node.child_by_field_name("value")
+        if let Some(value) = node.child_by_field_name("value")
             && value.kind() == "identifier"
             && node
                 .children(&mut node.walk())
@@ -418,6 +430,38 @@ impl<'a> Visitor<'a> {
                 .unwrap_or_default()
         };
         match node.kind() {
+            "union_type" => {
+                let mut members = Vec::new();
+                let mut pending = vec![node];
+                let mut count = 0;
+                while let Some(part) = pending.pop() {
+                    if part.kind() == "union_type" {
+                        pending.extend(
+                            part.named_children(&mut part.walk())
+                                .filter(|n| !n.is_extra()),
+                        );
+                        if pending.len() + count > MAX_UNION {
+                            return None;
+                        }
+                    } else {
+                        count += 1;
+                        if !matches!(
+                            self.text(part),
+                            "null"
+                                | "undefined"
+                                | "void"
+                                | "never"
+                                | "boolean"
+                                | "number"
+                                | "string"
+                        ) {
+                            members.push(infer(part)?);
+                        }
+                    }
+                }
+                Target::union(members)
+            }
+            "parenthesized_type" => infer(node.named_child(0)?),
             "as_expression" => infer(node.named_children(&mut node.walk()).last()?),
             "parenthesized_expression"
             | "non_null_expression"
@@ -463,7 +507,7 @@ impl<'a> Visitor<'a> {
                 if let Some((_, target)) = self.bindings.iter().rev().find(|(s, _)| *s == name) {
                     return target.clone();
                 }
-                if let Some(target) = self.js_constants.get(name)
+                if let Some(target) = self.module_constants.get(name)
                     && Self::in_class_method(node)
                 {
                     return Some(target.clone());
@@ -487,7 +531,7 @@ impl<'a> Visitor<'a> {
                 let object = field("object").or_else(|| field("module"))?;
                 let name = self.text(field("property").or_else(|| field("name"))?);
                 if object.kind() == "this" {
-                    return self.fields.get(name).cloned();
+                    return self.fields.get(&(self.static_context, name)).cloned();
                 }
                 let ns = self.binding(self.text(object))?;
                 ((ns.commonjs || ns.name.is_empty()) && ns.args.is_empty())
@@ -593,24 +637,23 @@ impl<'a> Visitor<'a> {
                 self.bindings.push((name, Some(Target::new("", name))));
             }
         }
-        if self.js && body.kind() == "program" {
-            self.collect_js_constants(body);
+        if body.kind() == "program" {
+            self.collect_module_constants(body);
         }
     }
 
     fn is_static_member(node: Node) -> bool {
         node.kind() == "class_static_block"
-            || (matches!(node.kind(), "method_definition" | "field_definition")
-                && node
-                    .children(&mut node.walk())
-                    .any(|n| n.kind() == "static"))
+            || (matches!(
+                node.kind(),
+                "method_definition" | "field_definition" | "public_field_definition"
+            ) && node
+                .children(&mut node.walk())
+                .any(|n| n.kind() == "static"))
     }
 
     fn collect_fields(&mut self, body: Node) {
         for item in body.named_children(&mut body.walk()) {
-            if self.js && Self::is_static_member(item) {
-                continue;
-            }
             if matches!(
                 item.kind(),
                 "field_definition" | "public_field_definition" | "property_signature"
@@ -619,19 +662,18 @@ impl<'a> Visitor<'a> {
                 .or_else(|| item.child_by_field_name("property"))
                 && let Some(ty) = self.declared_field(item)
             {
-                self.fields.insert(self.text(name), ty);
+                self.fields
+                    .insert((Self::is_static_member(item), self.text(name)), ty);
             }
             if item.kind() == "method_definition"
+                && !Self::is_static_member(item)
                 && item
                     .child_by_field_name("name")
                     .is_some_and(|n| self.text(n) == "constructor")
                 && let Some(params) = item.child_by_field_name("parameters")
             {
-                if self.js
-                    && let Some(block) = item.child_by_field_name("body")
-                {
+                if let Some(block) = item.child_by_field_name("body") {
                     self.constructor_fields(block, params);
-                    continue;
                 }
                 for p in params.named_children(&mut params.walk()) {
                     if p.children(&mut p.walk())
@@ -641,7 +683,7 @@ impl<'a> Visitor<'a> {
                             .or_else(|| p.child_by_field_name("name"))
                         && let Some(ty) = self.declared(p)
                     {
-                        self.fields.insert(self.text(name), ty);
+                        self.fields.insert((false, self.text(name)), ty);
                     }
                 }
             }
@@ -656,28 +698,45 @@ impl<'a> Visitor<'a> {
         let kind = node.kind();
         let field = |k| node.child_by_field_name(k);
         let mut saved = None;
-        if self.js {
-            if self.hides_instance_fields(node) {
-                saved = Some((
-                    self.owner.clone(),
-                    self.parent.clone(),
-                    std::mem::take(&mut self.fields),
-                ));
-                if matches!(
-                    kind,
-                    "function_expression"
-                        | "function_declaration"
-                        | "generator_function"
-                        | "generator_function_declaration"
-                ) {
+        let previous_static = self.static_context;
+        if matches!(
+            kind,
+            "method_definition"
+                | "class_static_block"
+                | "field_definition"
+                | "public_field_definition"
+        ) {
+            self.static_context = Self::is_static_member(node);
+        }
+        if self.has_independent_receiver(node) {
+            saved = Some((
+                self.owner.clone(),
+                self.parent.clone(),
+                std::mem::take(&mut self.fields),
+            ));
+            if matches!(
+                kind,
+                "function_expression"
+                    | "function_declaration"
+                    | "generator_function"
+                    | "generator_function_declaration"
+            ) {
+                if self.js {
                     self.owner = self.assignment_owner(node);
-                    self.parent = None;
                 }
+                self.parent = None;
             }
+        }
+        if self.js {
             self.javascript(node)?;
         }
         match kind {
             "program" | "statement_block" => self.hoist(node),
+            "required_parameter" | "optional_parameter" => {
+                if let Some(pattern) = field("pattern").filter(|n| n.kind() != "identifier") {
+                    self.shadow_constants(pattern);
+                }
+            }
             "import_statement" => return Ok(()),
             "export_statement" => self.exports(node),
             "class_declaration"
@@ -744,6 +803,7 @@ impl<'a> Visitor<'a> {
             "catch_clause" => {
                 if let Some(param) = field("parameter") {
                     self.bindings.push((self.text(param), None));
+                    self.shadow_constants(param);
                 }
             }
             "call_expression" => {
@@ -786,8 +846,19 @@ impl<'a> Visitor<'a> {
             }
             _ => {}
         }
+        let mut forwarded =
+            (kind == "object" && !self.fields.is_empty()).then(|| self.forwarded_fields(node));
         for child in node.named_children(&mut node.walk()) {
-            if child.named_child_count() > 0 {
+            if child.named_child_count() == 0 {
+                continue;
+            }
+            if let Some(fields) = forwarded.as_mut()
+                && child.kind() == "method_definition"
+            {
+                std::mem::swap(&mut self.fields, fields);
+                self.walk(child, depth + 1)?;
+                std::mem::swap(&mut self.fields, fields);
+            } else {
                 self.walk(child, depth + 1)?;
             }
         }
@@ -811,6 +882,7 @@ impl<'a> Visitor<'a> {
             };
             self.bindings.push((self.text(name), ty));
         }
+        self.static_context = previous_static;
         if let Some((owner, parent, fields)) = saved {
             self.parent = parent;
             self.owner = owner;

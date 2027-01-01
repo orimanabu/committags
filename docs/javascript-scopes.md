@@ -193,3 +193,7 @@ CubeCamera.js の222、226、230、234、238、247行は両方の render の候�
 初回 cache stats は通常 5,046,272 → 5,091,328 bytes、zstd 3,809,280 → 3,858,432 bytes。従来の12検索と追加2検索で、構築済み通常版の CLI を交互に各9回実行した。各中央値の合計は 383.06 → 382.46 ms で、この標本では差が小さい。
 
 `cargo test javascript_jsdoc` で import 優先、同名定義の追加と旧リビジョンへの再訪、GC、配列・戻り値・Union の候補、上限を通常・zstd の双方で確認できる。
+
+## v48 の共通化
+
+[JS・TS の定数とフィールド、JS・TS・Python の Union 型の対応範囲と回帰テスト](cross-language-v48.md)を参照。
