@@ -117,6 +117,25 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         if allowed.is_empty() {
             continue;
         }
+        let mut dot_files = HashSet::new();
+        if local.starts_with(char::is_uppercase) && !imports.is_empty() {
+            let mut cache = Signatures::load_dots(search)?;
+            let candidates: Vec<_> = cache
+                .dots
+                .iter()
+                .filter(|(_, list)| list.iter().any(|p| imports.contains(p)))
+                .map(|(file, _)| file.clone())
+                .collect();
+            for file in candidates {
+                let pkg = packages.import_path(directory(&file));
+                if cache
+                    .scope(search, &packages, &file, &pkg, local)?
+                    .is_some_and(|p| imports.contains(&p))
+                {
+                    dot_files.insert(file);
+                }
+            }
+        }
 
         search.db.execute("DELETE FROM matches", [])?;
         if search.compressed {
@@ -126,7 +145,7 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         while let Some(row) = rows.next()? {
             let file: String = row.get(0)?;
             let pkg: String = package.query_row([row.get::<_, i64>(2)?], |r| r.get(0))?;
-            if allowed.contains(&(directory(&file).to_owned(), pkg)) {
+            if dot_files.contains(&file) || allowed.contains(&(directory(&file).to_owned(), pkg)) {
                 hits.push((file, lines::unpack(row.get_ref(1)?)?));
             }
         }
@@ -386,21 +405,28 @@ struct Signatures {
 }
 
 impl Signatures {
-    // Only accept a single, verified package for a bare exported result.
-    fn result(
+    fn load_dots(search: &Search) -> Result<Self> {
+        let mut cache = Self::default();
+        for row in deferred::rows(search, 'D', "", true)? {
+            cache.dots.entry(row.file).or_default().push(row.source);
+        }
+        Ok(cache)
+    }
+
+    // Dot imports apply only in the file where the bare name occurs.
+    fn scope(
         &mut self,
         search: &Search,
         paths: &Packages,
-        row: &deferred::Row,
+        file: &str,
         pkg: &str,
-    ) -> Result<String> {
-        let name = base(&row.source);
-        let local = qualify(pkg, &row.source);
-        let Some(imports) = self.dots.get(&row.file) else {
-            return Ok(local);
+        name: &str,
+    ) -> Result<Option<String>> {
+        let Some(imports) = self.dots.get(file) else {
+            return Ok(Some(pkg.into()));
         };
         if name.contains(GO) || !name.starts_with(char::is_uppercase) {
-            return Ok(local);
+            return Ok(Some(pkg.into()));
         }
         if !self.type_paths.contains_key(name) {
             let key = go::key(name, None);
@@ -419,12 +445,28 @@ impl Signatures {
         let found = &self.type_paths[name];
         let mut choices = imports.iter().filter(|p| found.contains(*p));
         let Some(path) = choices.next() else {
-            return Ok(local);
+            return Ok(Some(pkg.into()));
         };
         if choices.next().is_some() || found.contains(pkg) {
-            return Ok("?".into());
+            return Ok(None);
         }
-        Ok(qualify(pkg, &format!("{path}{GO}{}", row.source)))
+        Ok(Some(path.clone()))
+    }
+
+    fn result(
+        &mut self,
+        search: &Search,
+        paths: &Packages,
+        row: &deferred::Row,
+        pkg: &str,
+    ) -> Result<String> {
+        let Some(scope) = self.scope(search, paths, &row.file, pkg, base(&row.source))? else {
+            return Ok("?".into());
+        };
+        if scope == pkg {
+            return Ok(qualify(pkg, &row.source));
+        }
+        Ok(qualify(pkg, &format!("{scope}{GO}{}", row.source)))
     }
 
     fn lookup(
@@ -506,15 +548,27 @@ fn chained(
     targets: &HashSet<String>,
     hits: &mut Hits,
 ) -> Result<()> {
-    let mut cache = Signatures::default();
-    for row in deferred::rows(search, 'D', "", true)? {
-        cache.dots.entry(row.file).or_default().push(row.source);
-    }
+    let mut cache = Signatures::load_dots(search)?;
     'sites: for site in deferred::rows(search, 'G', last, false)? {
         let caller = paths.scope(&site.file, &site.package);
         let mut parts = site.source.split(';');
-        let mut owner = qualify(&caller, parts.next().unwrap());
+        let root = parts.next().unwrap();
+        let Some(scope) = cache.scope(search, paths, &site.file, &caller, base(root))? else {
+            continue;
+        };
+        let mut owner = if scope == caller {
+            qualify(&caller, root)
+        } else {
+            qualify(&caller, &format!("{scope}{GO}{root}"))
+        };
         for op in parts {
+            if base(&owner) == "!fn" {
+                let Some(result) = go::invoke(&owner, op) else {
+                    continue 'sites;
+                };
+                owner = result;
+                continue;
+            }
             if matches!(
                 op,
                 go::INDEX | go::RANGE_FIRST | go::RECEIVE | go::MAP_VALUE
@@ -533,7 +587,21 @@ fn chained(
                 continue;
             }
             let template = if owner.is_empty() {
-                let (path, name) = base(op).split_once(GO).unwrap_or((&caller, base(op)));
+                let resolved;
+                let (path, name) = if let Some(pair) = base(op).split_once(GO) {
+                    pair
+                } else {
+                    let bare = base(op)
+                        .split('#')
+                        .next()
+                        .unwrap()
+                        .trim_end_matches(go::TYPE_MARKER);
+                    let Some(scope) = cache.scope(search, paths, &site.file, &caller, bare)? else {
+                        continue 'sites;
+                    };
+                    resolved = scope;
+                    (resolved.as_str(), base(op))
+                };
                 let conversion = name.strip_suffix(go::TYPE_MARKER);
                 let key = conversion.unwrap_or(name);
                 match cache.lookup(search, paths, path, key)?.flatten() {

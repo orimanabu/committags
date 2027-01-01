@@ -305,10 +305,10 @@ fn go_known_gaps_import_names_and_build_constraints() {
         |c| {
             c.check("def", "example.org/app/v2.Start", "v2/api.go:2\n");
             c.gap(
-                "dot imports and package names different from path tails",
+                "package names different from path tails",
                 "ref",
                 "example.org/app/v2.Start",
-                "alias.go:3\n",
+                "alias.go:3\ndot.go:3\n",
                 "alias.go:3\ndot.go:3\nimplicit.go:3\n",
             );
             c.gap(
@@ -3050,7 +3050,11 @@ func use(job Job, jobs []Other, make func(int) []Job){
 "#,
         )],
         |c| {
-            c.check("ref", "app.Job.Run", "main.go:9\nmain.go:11\nmain.go:12\n");
+            c.check(
+                "ref",
+                "app.Job.Run",
+                "main.go:9\nmain.go:11\nmain.go:12\nmain.go:13\n",
+            );
             c.check("ref", "app.Other.Run", "main.go:8\nmain.go:14\n");
         },
     );
@@ -3293,4 +3297,149 @@ func use(xs *List, m *map[string]Item, arr *[2]Item) {
             )
         },
     );
+}
+
+#[test]
+fn go_dot_imports_resolve_direct_calls_and_receiver_chains_per_file() {
+    fixture(
+        &[
+            ("go.mod", "module sample.org/root\n"),
+            (
+                "a/api.go",
+                r#"package a
+type Client struct{}
+func New() (*Client,error) { panic(0) }
+func (Client) Open() *Client { panic(0) }
+func (Client) Close(){}
+"#,
+            ),
+            (
+                "b/api.go",
+                "package b\ntype Client struct{}\nfunc New() (*Client,error) { panic(0) }\nfunc (Client) Close(){}\n",
+            ),
+            (
+                "use.go",
+                r#"package app
+import . "sample.org/root/a"
+func run(c *Client) {
+    c.Close()
+    c.Open().Close()
+    x, _ := New()
+    x.Close()
+    New := unknown()
+    y, _ := New()
+    y.Close()
+}
+"#,
+            ),
+            (
+                "other.go",
+                "package app\nfunc other(c *Client) { c.Close() }\n",
+            ),
+            (
+                "ambiguous.go",
+                r#"package app
+import . "sample.org/root/a"
+import . "sample.org/root/b"
+func ambiguous(c *Client) {
+    c.Close()
+    x, _ := New()
+    x.Close()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "a.New", "use.go:6\n");
+            c.check("ref", "a.Client.Close", "use.go:4\nuse.go:5\nuse.go:7\n");
+            c.check("ref", "b.Client.Close", "");
+        },
+    );
+}
+
+#[test]
+fn go_named_and_returned_functions_select_the_right_result_slot() {
+    fixture(
+        &[
+            ("go.mod", "module sample.org/root\n"),
+            (
+                "api/types.go",
+                r#"package api
+type Item struct{}
+func (*Item) Run(){}
+type Factory func(int) (*Item, func() error, error)
+func Named() Factory { panic(0) }
+func Anonymous() func(int) (*Item, func() error, error) { panic(0) }
+"#,
+            ),
+            (
+                "use.go",
+                r#"package app
+import "sample.org/root/api"
+func use(f api.Factory, g func() *api.Item) {
+    a, cleanup, err := f(1)
+    a.Run()
+    cleanup.Run()
+    err.Run()
+    b, _, _ := api.Named()(2)
+    b.Run()
+    c, _, _ := api.Anonymous()(3)
+    c.Run()
+    g().Run()
+    f(1).Run()
+    h := api.Anonymous()
+    d, _, _ := h(4)
+    d.Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "api.Item.Run",
+                "use.go:5\nuse.go:9\nuse.go:11\nuse.go:12\nuse.go:16\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn go_dot_imported_factory_tracks_signature_only_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("lib")).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module demo.org/app\n").unwrap();
+    fs::write(
+        root.join("lib/types.go"),
+        "package lib\ntype A struct{}\nfunc (A) Run(){}\ntype B struct{}\nfunc (B) Run(){}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("use.go"),
+        "package app\nimport . \"demo.org/app/lib\"\nfunc use(f Factory){ f().Run() }\n",
+    )
+    .unwrap();
+    for name in ["A", "B"] {
+        fs::write(
+            root.join("lib/factory.go"),
+            format!("package lib\ntype Factory func() *{name}\n"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            assert_eq!(
+                cli(root, z, &["ref", &format!("lib.{name}.Run")]).0,
+                "use.go:3\n"
+            );
+            if name == "B" {
+                assert_eq!(cli(root, z, &["ref", "lib.A.Run"]).0, "");
+                assert_eq!(
+                    cli(root, z, &["ref", "lib.A.Run", "--rev", "HEAD~1"]).0,
+                    "use.go:3\n"
+                );
+            }
+        }
+    }
 }

@@ -175,6 +175,46 @@ fn slot(name: &str, arity: usize, index: usize) -> String {
     }
 }
 
+fn result_slots(result: Node) -> Option<Vec<Node>> {
+    let mut slots = vec![];
+    if result.kind() == "parameter_list" {
+        for decl in result
+            .named_children(&mut result.walk())
+            .filter(|n| !n.is_extra())
+        {
+            let arity = decl
+                .children_by_field_name("name", &mut decl.walk())
+                .count()
+                .max(1);
+            slots.extend(std::iter::repeat_n(
+                decl.child_by_field_name("type")?,
+                arity,
+            ));
+        }
+    } else {
+        slots.push(result)
+    }
+    Some(slots)
+}
+
+pub const CALL: &str = "!call";
+
+pub fn invoke(owner: &str, op: &str) -> Option<String> {
+    let results = arguments(owner);
+    let index = if op == CALL {
+        0
+    } else {
+        op.split_once(':')?.1.parse::<usize>().ok()?
+    };
+    if op != slot(CALL, results.len(), index) {
+        return None;
+    }
+    results
+        .get(index)
+        .filter(|r| **r != "?")
+        .map(|r| r.to_string())
+}
+
 fn unwrapped(mut n: Node) -> Node {
     while matches!(
         n.kind(),
@@ -236,6 +276,17 @@ impl<'a> Visitor<'a, '_> {
         let name = self.text(spec.child_by_field_name("name")?);
         let ty = spec.child_by_field_name("type")?;
         let list = match ty.kind() {
+            "function_type" => {
+                let slots = result_slots(ty.child_by_field_name("result")?)?;
+                let arity = slots.len();
+                for (i, result) in slots.into_iter().enumerate() {
+                    let template = result_type(spec, result, "", |t| self.path(t))
+                        .map(|s| s.replace('^', "@"));
+                    self.returns
+                        .insert(format!("{name}.{}", slot(CALL, arity, i)), template);
+                }
+                return Some(());
+            }
             "channel_type" | "map_type" | "array_type" | "slice_type" => {
                 let template = result_type(spec, ty, "", |t| self.path(t))?.replace('^', "@");
                 self.returns
@@ -306,24 +357,7 @@ impl<'a> Visitor<'a, '_> {
             self.returns.insert(key, None);
             return Some(());
         };
-        let mut slots = vec![];
-        if result.kind() == "parameter_list" {
-            for decl in result
-                .named_children(&mut result.walk())
-                .filter(|n| !n.is_extra())
-            {
-                let arity = decl
-                    .children_by_field_name("name", &mut decl.walk())
-                    .count()
-                    .max(1);
-                slots.extend(std::iter::repeat_n(
-                    decl.child_by_field_name("type")?,
-                    arity,
-                ));
-            }
-        } else {
-            slots.push(result)
-        }
+        let slots = result_slots(result)?;
         let arity = slots.len();
         for (index, ty) in slots.into_iter().enumerate() {
             let result = result_type(n, ty, &owner, |t| self.path(t));
@@ -333,6 +367,24 @@ impl<'a> Visitor<'a, '_> {
     }
     fn path(&self, n: Node) -> Option<String> {
         match n.kind() {
+            "function_type" => {
+                // Keep the result tuple, including unknown slots, for one anonymous call.
+                let slots = result_slots(n.child_by_field_name("result")?)?;
+                let results = slots
+                    .into_iter()
+                    .map(|ty| {
+                        named_type(ty, &[], 0, &|t| {
+                            if t.kind() == "function_type" {
+                                None
+                            } else {
+                                self.path(t)
+                            }
+                        })
+                        .unwrap_or_else(|| "?".into())
+                    })
+                    .collect::<Vec<_>>();
+                Some(format!("!fn<{}>", results.join(",")))
+            }
             "channel_type" => {
                 let send_only = n
                     .children(&mut n.walk())
@@ -455,6 +507,15 @@ impl<'a> Visitor<'a, '_> {
                     "identifier" if self.local(self.text(f)).is_none() => {
                         package_call(self.text(f))
                     }
+                    "identifier" | "call_expression" => {
+                        let owner = self.infer(f, depth + 1)?;
+                        let op = slot(CALL, arity, index);
+                        if base(&owner) == "!fn" {
+                            invoke(&owner, &op)
+                        } else {
+                            self.call(&owner, &op, &[])
+                        }
+                    }
                     "index_expression" => {
                         let name = f.child_by_field_name("operand")?;
                         let arg = self.ty(f.child_by_field_name("index")?)?;
@@ -519,6 +580,13 @@ impl<'a> Visitor<'a, '_> {
             "selector_expression" => self.ty(value).or_else(|| self.infer(value, 0))?,
             _ => self.infer(value, 0)?,
         };
+        // Bare receivers in dot-importing files need the snapshot to identify their package.
+        if self.members.contains_key("D+")
+            && owner.starts_with(char::is_uppercase)
+            && !base(&owner).contains(GO)
+        {
+            return defer(&owner, method, &[]);
+        }
         Some(member(&owner, ".", method))
     }
     fn bind(&mut self, n: Node) {
