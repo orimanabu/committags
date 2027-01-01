@@ -111,13 +111,45 @@ impl<'a> Visitor<'a> {
         self.declared(node)
     }
 
+    // Arrows inherit this. Stop at the nearest independent receiver, even
+    // when the enclosing class is still visible to the visitor.
+    fn constructor_owner(&self, assignment: Node) -> Option<Target<'a>> {
+        let mut node = assignment.parent()?;
+        loop {
+            match node.kind() {
+                "method_definition" => {
+                    if node.parent()?.kind() != "class_body"
+                        || self.text(node.child_by_field_name("name")?) != "constructor"
+                        || node
+                            .children(&mut node.walk())
+                            .any(|c| c.kind() == "static")
+                    {
+                        return None;
+                    }
+                    return self.owner.clone();
+                }
+                "function_expression"
+                | "function_declaration"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "class_body" => return None,
+                _ => node = node.parent()?,
+            }
+        }
+    }
+
     pub(super) fn assignment_owner(&self, node: Node) -> Option<Target<'a>> {
         let assignment = node
             .parent()
             .filter(|p| p.kind() == "assignment_expression")?;
-        let obj = assignment
-            .child_by_field_name("left")?
-            .child_by_field_name("object")?;
+        let left = assignment.child_by_field_name("left")?;
+        let obj = left.child_by_field_name("object")?;
+        if obj.kind() == "this" {
+            if left.child_by_field_name("property")?.kind() != "property_identifier" {
+                return None;
+            }
+            return self.constructor_owner(assignment);
+        }
         let owner = self.text(obj);
         let owner = owner.strip_suffix(".prototype").unwrap_or(owner);
         (identifier(owner) && owner != "this" && owner != "exports").then(|| Target::new("", owner))
@@ -195,11 +227,8 @@ impl<'a> Visitor<'a> {
         }
         if export {
             self.record(prop, Target::new("", name), false, true)?;
-        } else {
-            let owner = base.strip_suffix(".prototype").unwrap_or(base);
-            if identifier(owner) && owner != "this" {
-                self.record(prop, Target::new("", owner), true, true)?;
-            }
+        } else if let Some(owner) = self.assignment_owner(right) {
+            self.record(prop, owner, true, true)?;
         }
         Ok(())
     }

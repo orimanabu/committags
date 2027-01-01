@@ -607,12 +607,13 @@ impl<'a> Visitor<'a> {
         let mut saved = None;
         if self.js {
             if matches!(kind, "function_expression" | "function_declaration") {
+                let owner = self.assignment_owner(node);
                 saved = Some((
                     self.owner.take(),
                     self.parent.take(),
                     std::mem::take(&mut self.fields),
                 ));
-                self.owner = self.assignment_owner(node);
+                self.owner = owner;
             }
             self.javascript(node)?;
         }

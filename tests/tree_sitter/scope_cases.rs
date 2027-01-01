@@ -5174,3 +5174,58 @@ fn projection_results_follow_producer_revision_after_gc() {
         }
     }
 }
+
+#[test]
+fn javascript_constructor_assignments_preserve_receiver_and_jsdoc() {
+    fixture(
+        &[
+            (
+                "api.js",
+                r#"export class Job { run() {} }
+export class Renderer {
+    constructor() {
+        /** @param {Job} job @returns {this} */
+        this.render = function(job) {
+            job.run();
+            this.clear();
+            return this;
+        };
+        this.clear = () => {};
+        this.load = async function() { this.clear(); };
+        function nested() { this.fake = function() {}; }
+        const obj = { constructor() { this.fake = () => {}; } };
+        this.data = 42;
+        this['computed'] = () => {};
+    }
+    reset() { this.fake = () => {}; }
+    static constructor() { this.fake = () => {}; }
+}
+"#,
+            ),
+            (
+                "use.js",
+                r#"import {Renderer} from './api.js';
+const r = new Renderer();
+r.render(null).clear();
+r.load();
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "api.js#Renderer.render", "api.js:5\n");
+            c.check("def", "api.js#Renderer.clear", "api.js:10\n");
+            c.check("def", "api.js#Renderer.load", "api.js:11\n");
+            c.check("ref", "api.js#Renderer.render", "use.js:3\n");
+            c.check(
+                "ref",
+                "api.js#Renderer.clear",
+                "api.js:7\napi.js:11\nuse.js:3\n",
+            );
+            c.check("ref", "api.js#Renderer.load", "use.js:4\n");
+            c.check("ref", "api.js#Job.run", "api.js:6\n");
+            for name in ["fake", "data", "computed"] {
+                c.check("def", &format!("api.js#Renderer.{name}"), "");
+            }
+        },
+    );
+}

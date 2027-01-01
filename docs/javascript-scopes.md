@@ -89,3 +89,11 @@ Python のメモリ内 SQLite で内部キーを除く頻出100語の参照行�
 zstd 版では HEAD から第一親を2回遡り、各世代2語の def と ref を比較した。3世代の容量は Express が 304 → 280 KiB、LangChain.js が 3388 → 2956 KiB、VS Code が 70460 → 52176 KiB。three.js は src/ の単一スナップショットのみ。いずれも結果が一致し、cache gc --keep 1 後も最後に検索した世代の ref が変わらないことを確認した。
 
 [three.js 全体での v42 評価と改善候補](javascript-three-v42.md)
+
+## JS4 コンストラクタで代入するメソッド（v43）
+
+名前付きクラスのコンストラクタで `this.render = function (...) { ... }` や `this.clear = () => ...` をクラスのメソッドとして登録する。通常の関数式の本体でも所有クラスを使い、直前の JSDoc の引数型や `@returns {this}` を既存の呼び出し列に反映する。入れ子の通常関数やオブジェクトメソッド、static constructor、コンストラクタ以外のメソッドでの代入は対象外。動的なプロパティ名や変数経由の関数代入は追跡しない。解析設定を v43 に更新した。
+
+[three.js の v42 評価](javascript-three-v42.md) と同じコミット・候補行で再測定した。通常版と zstd 版で関数代入の修飾名 def が 0/80 → 80/80、通常メソッドは 162/162 を維持した。80個の修飾名のうち ref が返ったものは 0 → 24 個、各検索の参照行数の合計は 0 → 40 行で、両形式の出力は一致した。例として WebGLRenderer.clear は4行、LoadingManager.getHandler は5行。WebGLRenderer.render は1665行の定義を検出し、参照は0行のまま。型が特定できない renderer を名前だけで WebGLRenderer とみなすことはしない。
+
+回帰テストは `cargo test javascript_constructor_assignments` で実行できる。
