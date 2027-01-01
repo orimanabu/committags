@@ -1,4 +1,5 @@
 //! Share one JavaScript or TypeScript syntax tree between the stock tag query and lexical analysis.
+use super::bindings::{visible, visible_at};
 use crate::type_resolution::{INTERNAL, MAX_STEPS, MAX_UNION, UNION, chain_site, union_args};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
@@ -189,12 +190,7 @@ impl<'a> Visitor<'a> {
         std::str::from_utf8(&self.bytes[n.byte_range()]).unwrap_or("")
     }
     fn binding(&self, name: &str) -> Option<Target<'a>> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|(s, _)| *s == name)?
-            .1
-            .clone()
+        visible(&self.bindings, name)?.clone()
     }
     fn record(&mut self, n: Node, target: Target<'a>, member: bool, def: bool) -> Result<()> {
         if target.name.is_empty() && !target.args.is_empty() {
@@ -244,14 +240,7 @@ impl<'a> Visitor<'a> {
     // Only the original import binding denotes the imported value itself.
     fn imported_value(&self, name: &str) -> Option<Target<'a>> {
         let index = *self.value_imports.get(name)?;
-        let (_, target) = self.bindings.get(index)?;
-        if self.bindings[index + 1..]
-            .iter()
-            .any(|(local, _)| *local == name)
-        {
-            return None;
-        }
-        target.clone()
+        visible_at(&self.bindings, name, index)?.clone()
     }
 
     fn bind_import(&mut self, local: &'a str, target: Target<'a>, type_only: bool) {
@@ -532,7 +521,7 @@ impl<'a> Visitor<'a> {
                     t.args = slot;
                     return Some(t);
                 }
-                if let Some((_, target)) = self.bindings.iter().rev().find(|(s, _)| *s == name) {
+                if let Some(target) = visible(&self.bindings, name) {
                     return target.clone();
                 }
                 if let Some(target) = self.module_constants.get(name)

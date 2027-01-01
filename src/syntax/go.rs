@@ -1,4 +1,5 @@
 //! Go names are relative to the declaring package or an explicit import path.
+use super::bindings::visible;
 use crate::{
     deferred::Sites,
     modules::Link,
@@ -255,11 +256,7 @@ impl<'a> Visitor<'a, '_> {
         Ok(())
     }
     fn local(&self, name: &str) -> Option<&Option<String>> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|(n, _)| *n == name)
-            .map(|(_, t)| t)
+        visible(&self.bindings, name)
     }
     fn ty(&self, n: Node) -> Option<String> {
         named_type(n, &[], 0, &|n| self.path(n))

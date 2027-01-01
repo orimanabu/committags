@@ -1,5 +1,5 @@
 //! JavaScript-specific bindings for the shared scope visitor.
-use super::{Node, Result, Target, Visitor};
+use super::{Node, Result, Target, Visitor, visible};
 
 fn identifier(s: &str) -> bool {
     !s.is_empty()
@@ -11,7 +11,7 @@ impl<'a> Visitor<'a> {
     fn required(&self, call: Node) -> Option<&'a str> {
         if call.kind() != "call_expression"
             || self.text(call.child_by_field_name("function")?) != "require"
-            || self.bindings.iter().any(|(name, _)| *name == "require")
+            || visible(&self.bindings, "require").is_some()
         {
             return None;
         }
@@ -94,7 +94,7 @@ impl<'a> Visitor<'a> {
         if !identifier(name) {
             return None;
         }
-        if let Some((_, binding)) = self.bindings.iter().rev().find(|(s, _)| *s == name) {
+        if let Some(binding) = visible(&self.bindings, name) {
             return binding.clone();
         }
         name.starts_with(char::is_uppercase)

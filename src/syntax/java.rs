@@ -1,4 +1,5 @@
 //! Java declarations and syntactic receiver types, independent of the checkout.
+use super::bindings::visible;
 use crate::type_resolution::{MAX_STEPS, base as erased};
 use crate::{modules::Link, parser::Tags};
 use anyhow::{Context, Result};
@@ -312,7 +313,7 @@ impl<'a> File<'a> {
         if raw == "var" || raw.ends_with("[]") {
             return String::new();
         }
-        if let Some((_, slot)) = self.parameters.iter().rev().find(|(name, _)| *name == raw) {
+        if let Some(slot) = visible(&self.parameters, raw) {
             return slot.map_or_else(|| "?".into(), |i| format!("@{i}"));
         }
         let base = if depth == 0 {
@@ -407,7 +408,7 @@ impl<'a> File<'a> {
             return 'R';
         }
         let raw = erased(self.text(ty)).trim();
-        if self.parameters.iter().any(|(name, _)| *name == raw) {
+        if visible(&self.parameters, raw).is_some() {
             return '?';
         }
         let name = self.imports.get(raw).copied().unwrap_or(raw);
@@ -540,7 +541,7 @@ impl<'a> File<'a> {
                 .map(|t| self.ty(t))
                 .unwrap_or_default(),
             "identifier" => {
-                if let Some((_, ty)) = self.locals.iter().rev().find(|(n, _)| *n == name) {
+                if let Some(ty) = visible(&self.locals, name) {
                     return ty.clone();
                 }
                 if let Some((_, ty)) = self.field(name, false)
@@ -580,7 +581,7 @@ impl<'a> File<'a> {
                                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
                     })
                     && let Some(first) = prefix.split('.').next()
-                    && !self.locals.iter().any(|(id, _)| *id == first)
+                    && visible(&self.locals, first).is_none()
                     && !self.scopes.iter().any(|s| s.fields.contains_key(first))
                     && !self.statics.contains_key(first)
                 {
@@ -592,7 +593,7 @@ impl<'a> File<'a> {
                 }
                 let type_qualifier = matches!(obj.kind(), "identifier" | "field_access")
                     && short(prefix).starts_with(char::is_uppercase)
-                    && !self.locals.iter().any(|(id, _)| *id == prefix)
+                    && visible(&self.locals, prefix).is_none()
                     && owner == self.deferred(prefix);
                 if type_qualifier {
                     // Private static members are only available in lexical scopes.
@@ -1187,7 +1188,7 @@ impl<'a> File<'a> {
                 if let Some(parent) = n.parent()
                     && parent.child_by_field_name("name") != Some(n)
                     && parent.child_by_field_name("field") != Some(n)
-                    && !self.locals.iter().any(|(id, _)| *id == key)
+                    && visible(&self.locals, key).is_none()
                 {
                     if let Some((owner, ty)) = self.field(key, false)
                         && (!ty.contains("#%")

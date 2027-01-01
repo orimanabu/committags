@@ -1,3 +1,4 @@
+mod bindings;
 mod c_family;
 pub(crate) mod go;
 pub(crate) mod java;
