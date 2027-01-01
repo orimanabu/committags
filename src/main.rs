@@ -32,6 +32,12 @@ struct Cli {
     /// Use the separate experimental zstd cache
     #[arg(long, global = true)]
     zstd: bool,
+    /// Report C++ resolution limits on stderr for qualified reference queries
+    #[arg(long, global = true)]
+    cpp_diagnostics: bool,
+    /// Also search the Git tree root for quoted C++ includes
+    #[arg(long, global = true)]
+    cpp_include_root: bool,
     /// Target uncompressed block size in KiB
     #[arg(long,global=true,default_value_t=16,requires="zstd",value_parser=clap::value_parser!(u16).range(1..=1024))]
     block_kib: u16,
@@ -216,6 +222,8 @@ fn main() -> Result<()> {
         db: &tx,
         id,
         compressed: cli.zstd,
+        cpp_diagnostics: cli.cpp_diagnostics,
+        cpp_include_root: cli.cpp_include_root,
         jobs,
         tree_sitter: cli.parser == parser::Mode::TreeSitter,
     };
@@ -235,6 +243,8 @@ fn main() -> Result<()> {
 }
 
 struct Search<'a> {
+    cpp_diagnostics: bool,
+    cpp_include_root: bool,
     db: &'a Connection,
     id: i64,
     compressed: bool,

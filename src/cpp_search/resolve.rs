@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use rusqlite::params;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
 };
 
 fn text<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
@@ -47,6 +47,8 @@ type Relations = BTreeMap<String, BTreeSet<String>>;
 #[derive(Default)]
 pub(super) struct Resolver {
     names: BTreeMap<String, Relations>,
+    pub(super) base_cycles: usize,
+    pub(super) base_cutoffs: usize,
 }
 
 impl Resolver {
@@ -111,6 +113,54 @@ impl Resolver {
         }))
     }
 
+    // Resolve each return type relative to its own declaration. The second
+    // method must belong to the intermediate type, not an enclosing namespace.
+    fn chain(&mut self, search: &Search, scope: &str, recipe: &str) -> Result<Option<String>> {
+        let Some((factory, rest)) = recipe.split_once("()") else {
+            return Ok(None);
+        };
+        let Some((ns, ret)) = self.resolve(search, 'r', scope, factory)? else {
+            return Ok(None);
+        };
+        let Some(ty) = self.return_target(search, &ns, &ret, rest.starts_with("->"))? else {
+            return Ok(None);
+        };
+        if rest.is_empty() || rest == "->" {
+            return Ok(Some(ty));
+        }
+        let Some(next) = rest.strip_prefix("->").or_else(|| rest.strip_prefix('.')) else {
+            return Ok(None);
+        };
+        let Some((method, op)) = next.split_once("()") else {
+            return Ok(None);
+        };
+        let Some(types) = self.load(search, 'r', method)?.get(&ty) else {
+            return Ok(None);
+        };
+        if types.len() != 1 {
+            return Ok(None);
+        }
+        let ret = types.first().unwrap().clone();
+        self.return_target(search, &ty, &ret, op == "->")
+    }
+
+    fn return_target(
+        &mut self,
+        search: &Search,
+        scope: &str,
+        ret: &str,
+        arrow: bool,
+    ) -> Result<Option<String>> {
+        if let Some(inner) = ret.strip_prefix("->") {
+            if !arrow {
+                return Ok(None);
+            }
+            self.target(search, scope, inner)
+        } else {
+            self.target(search, scope, ret)
+        }
+    }
+
     fn method(
         &mut self,
         search: &Search,
@@ -118,7 +168,8 @@ impl Resolver {
         mut ty: String,
     ) -> Result<Option<String>> {
         // Bound cycles and malformed inheritance graphs.
-        for _ in 0..16 {
+        let mut visited = Vec::new();
+        for step in 0..16 {
             if declared.contains(&ty) {
                 return Ok(Some(ty));
             }
@@ -133,6 +184,15 @@ impl Resolver {
             let Some(next) = self.target(search, ns, &base)? else {
                 break;
             };
+            if next == ty || visited.contains(&next) {
+                self.base_cycles += 1;
+                break;
+            }
+            if step == 15 {
+                self.base_cutoffs += 1;
+                break;
+            }
+            visited.push(ty);
             ty = next;
         }
         Ok(None)
@@ -155,6 +215,7 @@ pub(super) fn calls(
     owner: &str,
     member: &str,
     fields: &mut Vec<(i64, String, String)>,
+    resolver: &mut Resolver,
 ) -> Result<Option<Hits>> {
     let mut declared = BTreeSet::new();
     let mut definitions = BTreeSet::new();
@@ -176,7 +237,7 @@ pub(super) fn calls(
     if !definitions.iter().any(|s| matches_owner(owner, s)) {
         return Ok(None);
     }
-    let mut resolver = Resolver::default();
+
     let mut hits = vec![];
     records(search, &format!("C?{member}"), |blob, mut data| {
         let mut found = vec![];
@@ -201,12 +262,8 @@ pub(super) fn calls(
                     current = split(current).0;
                 }
             } else {
-                let ty = if let Some(factory) = receiver.strip_suffix("()") {
-                    if let Some((ns, ret)) = resolver.resolve(search, 'r', scope, factory)? {
-                        resolver.target(search, &ns, &ret)?
-                    } else {
-                        None
-                    }
+                let ty = if receiver.contains("()") {
+                    resolver.chain(search, scope, receiver)?
                 } else {
                     resolver.target(search, scope, receiver)?
                 };
@@ -241,19 +298,6 @@ fn paths(search: &Search, blob: i64) -> Result<Vec<String>> {
     Ok(stmt
         .query_map(params![search.id, blob], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
-}
-
-fn relative(caller: &str, path: &str) -> Option<PathBuf> {
-    let mut base = Path::new(caller).parent()?.to_owned();
-    for part in Path::new(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::Normal(name) => base.push(name),
-            Component::ParentDir if base.pop() => {}
-            _ => return None,
-        }
-    }
-    Some(base)
 }
 
 #[derive(Default)]
@@ -300,6 +344,7 @@ impl Targets {
         member: &str,
         wanted: &str,
         hits: &mut Hits,
+        graph: &mut super::includes::Graph,
     ) -> Result<()> {
         search.db.execute("DELETE FROM matches", [])?;
         if search.compressed {
@@ -316,28 +361,19 @@ impl Targets {
         let mut rows = includes.query([search.id])?;
         while let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
-            let mut targets = BTreeSet::new();
-            let mut quoted = false;
-            if let Some(mut data) = row.get_ref(2)?.as_blob_or_null()? {
-                let mut path_bytes = Vec::new();
-                while !data.is_empty() {
-                    quoted = true;
-                    let prefix = usize::from(data[0]);
-                    anyhow::ensure!(prefix <= path_bytes.len(), "invalid include path prefix");
-                    path_bytes.truncate(prefix);
-                    data = &data[1..];
-                    path_bytes.extend_from_slice(field(&mut data)?);
-                    let spec = std::str::from_utf8(&path_bytes)?;
-                    if let Some(file) = relative(&path, spec)
-                        && let Some(types) = self.files.get(&file)
-                    {
-                        targets.extend(types.iter());
-                    }
+            let data = row.get_ref(2)?.as_blob_or_null()?;
+            let targets = if let Some(data) = data.filter(|_| !(self.macro_alias && self.unique()))
+            {
+                let Some(mut visible) = graph.visible(search, &path, data, &self.files)? else {
+                    continue;
+                };
+                if visible.is_empty() && self.macro_alias {
+                    visible.extend(&self.all);
                 }
-            }
-            if targets.is_empty() && (!quoted || self.macro_alias) {
-                targets.extend(&self.all);
-            }
+                visible
+            } else {
+                self.all.iter().collect()
+            };
             if targets.len() == 1 && targets.iter().any(|target| matches_owner(wanted, target)) {
                 hits.push((path, lines::unpack(row.get_ref(1)?)?));
             }

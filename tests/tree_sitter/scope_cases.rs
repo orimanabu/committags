@@ -6801,3 +6801,269 @@ void Holder::f() { job->run(); }
         |c| c.check("ref", "api::Job::run", "use.cc:8\n"),
     );
 }
+
+#[test]
+fn cpp_multiline_struct_header_and_c_callbacks() {
+    fixture(
+        &[
+            ("worker.h", "struct Worker {\n void run() {}\n};"),
+            (
+                "callbacks.h",
+                "/* struct Fake { void run() {} }; */\nstruct Ops {\n void (*run)(int);\n};\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid invoke(void);\n#ifdef __cplusplus\n}\n#endif",
+            ),
+        ],
+        |c| {
+            c.check("def", "Worker::run", "worker.h:2\n");
+            c.check("def", "Ops::run", "");
+            c.check("def", "Fake::run", "");
+        },
+    );
+}
+
+#[test]
+fn cpp_limit_diagnostics_are_opt_in() {
+    let mut src = String::from("struct Root { void run() {} };\n");
+    for i in 0..256 {
+        src.push_str(&format!("using Alias{i} = Root;\n"));
+    }
+    src.push_str("using D0 = Root;\nstruct C1 : Root {};\n");
+    for i in 2..=16 {
+        src.push_str(&format!("struct C{i} : C{} {{}};\n", i - 1));
+    }
+    src.push_str("struct X : Y {}; struct Y : X {};\nvoid f(C15 a,C16 b,X x){ a.run();\nb.run();\nx.run(); }");
+    fixture(&[("limits.hpp", &src)], |c| {
+        let (out, log) = cli(c.root, c.compressed, &["ref", "Root::run"]);
+        assert!(!log.contains("cpp_alias_skipped"));
+        let (hits, log) = cli(
+            c.root,
+            c.compressed,
+            &["ref", "Root::run", "--cpp-diagnostics"],
+        );
+        assert_eq!(hits, out);
+        assert_eq!(hits.lines().count(), 1);
+        for key in [
+            "cpp_alias_skipped=1",
+            "cpp_base_cutoffs=1",
+            "cpp_base_cycles=1",
+        ] {
+            assert!(log.contains(key), "{log}");
+        }
+    });
+}
+
+#[test]
+fn cpp_two_step_and_smart_returns_follow_declaration_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cc")), "// empty").unwrap();
+    }
+    fs::write(
+        root.join("use.cc"),
+        r#"#include "types.hpp"
+void f(api::Factory& factory) {
+  factory.get().child().run();
+  api::make().child().run();
+  factory.smart()->run();
+  factory.smart().reset();
+  factory.get().shared()->run();
+  factory.ptr()->child().run();
+  auto p = factory.smart();
+  p->run();
+  p.reset();
+  factory.get().again().child().run();
+  factory.get().ambiguous(1).run();
+}"#,
+    )
+    .unwrap();
+    for (ty, other) in [("A", "B"), ("B", "A")] {
+        fs::write(
+            root.join("types.hpp"),
+            format!(
+                r#"namespace api {{
+struct A {{ void run() {{}} void reset() {{}} }};
+struct B {{ void run() {{}} void reset() {{}} }};
+struct Node {{
+  {ty} child();
+  std::shared_ptr<{ty}> shared();
+  Node again();
+  A ambiguous(int);
+  B ambiguous(double);
+}};
+Node make();
+struct Factory {{
+  Node get();
+  std::unique_ptr<{ty}> smart();
+  std::shared_ptr<Node> ptr();
+}};
+}}"#
+            ),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let expected = "use.cc:3\nuse.cc:4\nuse.cc:5\nuse.cc:7\nuse.cc:8\nuse.cc:10\n";
+            let (hits, log) = cli(root, z, &["ref", &format!("api::{ty}::run")]);
+            assert_eq!(hits, expected);
+            assert_eq!(cli(root, z, &["ref", &format!("api::{other}::run")]).0, "");
+            assert_eq!(cli(root, z, &["ref", &format!("api::{ty}::reset")]).0, "");
+            if ty == "B" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(root, z, &["ref", "api::A::run", "--rev", "HEAD~1"]).0,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpp_two_hop_includes_prefer_local_and_direct_paths() {
+    fixture(
+        &[
+            (
+                "types.hpp",
+                "struct A { void run() {} }; struct B { void run() {} };",
+            ),
+            ("a/alias.h", "using Handle = A*;"),
+            ("b/alias.h", "using Handle = B*;"),
+            ("a/mid.h", "#include \"alias.h\"\n#include \"mid.h\""),
+            ("b/mid.h", "#include \"alias.h\"\n#include \"mid.h\""),
+            (
+                "a/use.cc",
+                "#include \"mid.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+            (
+                "b/use.cc",
+                "#include \"mid.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+            (
+                "amb.cc",
+                "#include \"a/mid.h\"\n#include \"b/mid.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+            (
+                "direct.cc",
+                "#include \"a/alias.h\"\n#include \"b/mid.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+            ("mid.h", "#include \"b/alias.h\""),
+            (
+                "src/root.cc",
+                "#include \"a/mid.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+            ("src/skip.h", "#include \"../a/mid.h\""),
+            (
+                "src/deep.cc",
+                "#include \"skip.h\"\nvoid f(Handle h){ h->run(); }",
+            ),
+        ],
+        |c| {
+            c.check("ref", "A::run", "a/use.cc:2\ndirect.cc:3\n");
+            c.check("ref", "B::run", "b/use.cc:2\n");
+            assert_eq!(
+                cli(
+                    c.root,
+                    c.compressed,
+                    &["ref", "A::run", "--cpp-include-root"]
+                )
+                .0,
+                "a/use.cc:2\ndirect.cc:3\nsrc/root.cc:2\n"
+            );
+            assert_eq!(
+                cli(
+                    c.root,
+                    c.compressed,
+                    &["ref", "B::run", "--cpp-include-root"]
+                )
+                .0,
+                "b/use.cc:2\n"
+            );
+        },
+    );
+}
+
+#[test]
+fn cpp_indirect_header_move_follows_revision_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cc")), "// empty").unwrap();
+    }
+    fs::write(root.join("types.hpp"), "struct Job { void run() {} };").unwrap();
+    fs::write(root.join("alias.h"), "using Handle = Job*;").unwrap();
+    fs::write(root.join("mid.h"), "#include \"alias.h\"").unwrap();
+    fs::write(
+        root.join("use.cc"),
+        "#include \"mid.h\"\nvoid f(Handle h){ h->run(); }",
+    )
+    .unwrap();
+    commit(root);
+    for z in [false, true] {
+        assert_eq!(cli(root, z, &["ref", "Job::run"]).0, "use.cc:2\n");
+    }
+    fs::rename(root.join("mid.h"), root.join("other.h")).unwrap();
+    commit(root);
+    for z in [false, true] {
+        let (hits, log) = cli(root, z, &["ref", "Job::run"]);
+        assert_eq!(hits, "");
+        assert!(log.contains("parsed=0 kind=delta"), "{log}");
+        cli(root, z, &["cache", "gc", "--keep", "2"]);
+        assert_eq!(
+            cli(root, z, &["ref", "Job::run", "--rev", "HEAD~1"]).0,
+            "use.cc:2\n"
+        );
+    }
+}
+
+#[test]
+fn cpp_include_budget_never_chooses_a_partial_match() {
+    let mut source = String::from("#include \"alias.h\"\n");
+    for i in 0..255 {
+        source.push_str(&format!("#include \"missing{i}.h\"\n"));
+    }
+    let caller = "void use(Handle h){ h->run(); }";
+    let exact = format!("{source}{caller}");
+    let over = format!("{source}#include \"extra.h\"\n{caller}");
+    fixture(
+        &[
+            ("alias.h", "using Handle = Job*;"),
+            ("types.hpp", "struct Job {void run() {}};"),
+            ("exact.cc", &exact),
+            ("over.cc", &over),
+        ],
+        |c| {
+            let (hits, log) = cli(
+                c.root,
+                c.compressed,
+                &["ref", "Job::run", "--cpp-diagnostics"],
+            );
+            assert_eq!(hits, "exact.cc:257\n");
+            assert!(log.contains("cpp_include_cutoffs=1"), "{log}");
+        },
+    );
+}
+
+#[test]
+fn cpp_chain_resolves_relative_to_each_return_declaration() {
+    fixture(
+        &[(
+            "types.hpp",
+            r#"namespace lib {
+struct Item { void use() {} };
+struct Producer { Item build(); };
+}
+namespace api { lib::Producer make(); }
+namespace caller {
+struct Item { void use() {} };
+void run() { api::make().build().use(); }
+}"#,
+        )],
+        |c| {
+            c.check("ref", "lib::Item::use", "types.hpp:8\n");
+            c.check("ref", "caller::Item::use", "");
+        },
+    );
+}

@@ -13,3 +13,4 @@
 (identifier) @value
 (field_identifier) @member
 (type_identifier) @type
+(preproc_include path: (string_literal) @quoted_include)

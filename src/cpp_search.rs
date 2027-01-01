@@ -1,4 +1,5 @@
 //! C++ receiver names and type relationships are resolved in the selected tree.
+mod includes;
 mod resolve;
 use crate::{
     Search, lines,
@@ -364,14 +365,18 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
     let Some((owner, member)) = name.rsplit_once("::") else {
         return Ok(vec![]);
     };
+    let mut resolver = resolve::Resolver::default();
     let mut field_calls = Vec::new();
-    let Some(mut hits) = resolve::calls(search, owner, member, &mut field_calls)? else {
+    let Some(mut hits) = resolve::calls(search, owner, member, &mut field_calls, &mut resolver)?
+    else {
         return Ok(vec![]);
     };
     let mut seen = BTreeSet::from([owner.to_owned()]);
     let mut pending = vec![owner.to_owned()];
     let mut fields = BTreeSet::new();
-    let mut resolver = resolve::Resolver::default();
+
+    let mut skipped = 0;
+    let mut graph = includes::Graph::default();
     let mut followed = 0;
     while let Some(ty) = pending.pop() {
         let (ns, short) = split(&ty);
@@ -415,6 +420,7 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
             if !receiver.contains('.') {
                 // Bound transitive aliases independently of the number of fields.
                 if followed >= 256 {
+                    skipped += 1;
                     continue;
                 }
                 followed += 1;
@@ -422,11 +428,17 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
                 if targets.unique() {
                     pending.push(receiver.clone());
                 }
-                targets.append(search, &receiver, member, &ty, &mut hits)?;
+                targets.append(search, &receiver, member, &ty, &mut hits, &mut graph)?;
             } else {
                 fields.insert(receiver);
             }
         }
+    }
+    if search.cpp_diagnostics {
+        eprintln!(
+            "cpp_include_cutoffs={} cpp_alias_skipped={skipped} cpp_base_cutoffs={} cpp_base_cycles={}",
+            graph.cutoffs, resolver.base_cutoffs, resolver.base_cycles
+        );
     }
     for (blob, receiver, rows) in field_calls {
         // Raw pointers use the ordinary field key. Smart pointers only

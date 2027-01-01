@@ -73,7 +73,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v58\n");
+    let mut key = String::from("tree-sitter-v59\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -87,6 +87,7 @@ pub fn config() -> String {
 }
 
 pub struct Worker {
+    header_probe: Option<tree_sitter::Parser>,
     pub links: Vec<crate::modules::Link>,
     compressed: bool,
     configs: BTreeMap<Language, Extractor>,
@@ -97,6 +98,7 @@ impl Worker {
     pub fn new(compressed: bool) -> Self {
         Self {
             compressed,
+            header_probe: None,
             links: Vec::new(),
             configs: BTreeMap::new(),
             source: Vec::new(),
@@ -147,7 +149,7 @@ impl Worker {
             }
             return Ok(());
         }
-        let language = if blob.ext == "h" && cpp::header(&self.source) {
+        let language = if blob.ext == "h" && cpp::header(&self.source, &mut self.header_probe)? {
             Language::Cpp
         } else {
             Language::from_ext(&blob.ext).context("unsupported extension")?
@@ -180,6 +182,7 @@ impl Worker {
             Extractor::Java(parser) => parser.collect(&self.source, blob.id, tags, &mut self.links),
             Extractor::CFamily(parser) => parser.collect(
                 &self.source,
+                blob.ext == "h",
                 blob.id,
                 tags,
                 self.compressed,

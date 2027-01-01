@@ -5,9 +5,11 @@ use anyhow::Result;
 use tree_sitter::Node;
 
 // Prefer C for ambiguous headers. Do not switch on C++ compatibility guards.
-pub(super) fn header(source: &[u8]) -> bool {
-    source.split(|b| *b == b'\n').any(|line| {
+pub(super) fn header(source: &[u8], probe: &mut Option<tree_sitter::Parser>) -> Result<bool> {
+    let mut possible = false;
+    if source.split(|b| *b == b'\n').any(|line| {
         let line = line.trim_ascii_start();
+        possible |= line.starts_with(b"struct ") || line.starts_with(b"typedef struct ");
         [
             b"class ".as_slice(),
             b"enum class ",
@@ -28,8 +30,41 @@ pub(super) fn header(source: &[u8]) -> bool {
             || line.strip_prefix(b"typedef ").is_some_and(|rest| {
                 rest.first().is_some_and(u8::is_ascii_uppercase) && rest.contains(&b'*')
             })
-            || (line.starts_with(b"struct ") && line.contains(&b'{') && line.contains(&b'('))
-    })
+    }) {
+        return Ok(true);
+    }
+    if !possible || !source.contains(&b'(') || !source.contains(&b'{') {
+        return Ok(false);
+    }
+    let parser = probe.get_or_insert_with(tree_sitter::Parser::new);
+    if parser.language().is_none() {
+        parser.set_language(&tree_sitter_cpp::LANGUAGE.into())?;
+    }
+    Ok(parser
+        .parse(source, None)
+        .is_some_and(|tree| has_method(tree.root_node(), 0)))
+}
+
+// A C function pointer has a parenthesized declarator, not a method name.
+fn has_method(n: Node, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if n.kind() == "field_declaration_list" {
+        return n.named_children(&mut n.walk()).any(|child| {
+            child.kind() == "function_definition"
+                || (child.kind() == "field_declaration"
+                    && child
+                        .children_by_field_name("declarator", &mut child.walk())
+                        .any(|d| {
+                            d.kind() == "function_declarator"
+                                && d.child_by_field_name("declarator")
+                                    .is_some_and(|name| name.kind() == "field_identifier")
+                        }))
+        });
+    }
+    n.named_children(&mut n.walk())
+        .any(|c| c.named_child_count() > 0 && has_method(c, depth + 1))
 }
 
 // A leading annotation before a qualified return type can make the parser
@@ -178,20 +213,44 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
     }
 
     fn inferred(&self, n: Node) -> Option<String> {
+        self.infer_step(n, 2)
+    }
+
+    fn infer_step(&self, n: Node, remaining: u8) -> Option<String> {
+        if remaining == 0 {
+            return None;
+        }
         match n.kind() {
             "compound_literal_expression" => self.binding(n.child_by_field_name("type")?),
             "call_expression" => {
                 let f = n.child_by_field_name("function")?;
                 if f.kind() == "field_expression" {
                     let obj = f.child_by_field_name("argument")?;
-                    if obj.kind() != "identifier" {
-                        return None;
-                    }
-                    let ty = visible(&self.locals, self.text(obj))?.as_deref()?;
-                    if ty.starts_with("->") || ty.ends_with("()") {
-                        return None;
-                    }
+                    let nested;
+                    let ty = match obj.kind() {
+                        "identifier" => visible(&self.locals, self.text(obj))?.as_deref()?,
+                        "call_expression" => {
+                            nested = self.infer_step(obj, remaining - 1)?;
+                            nested.as_str()
+                        }
+                        _ => return None,
+                    };
                     let (method, _) = self.path(f.child_by_field_name("field")?, 0)?;
+                    let op = self.text(f.child_by_field_name("operator")?);
+                    if ty.ends_with("()") {
+                        // Keep the operator so a smart pointer's own methods
+                        // cannot be attributed to its pointee during lookup.
+                        return (!ty.contains("().") && !ty.contains("()->"))
+                            .then(|| format!("{ty}{op}{method}()"));
+                    }
+                    let ty = if let Some(inner) = ty.strip_prefix("->") {
+                        if op != "->" {
+                            return None;
+                        }
+                        inner
+                    } else {
+                        ty
+                    };
                     return Some(format!("{ty}::{method}()"));
                 }
                 let (name, _) = self.path(f, 0)?;
@@ -222,7 +281,7 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
 
     fn returns(&mut self, d: Node, scope: &str, ty: Option<Node>) {
         if Self::function(d)
-            && let Some(t) = ty.and_then(|t| self.ty(t))
+            && let Some(t) = ty.and_then(|t| self.binding(t))
             && let Some((name, _)) = self.path(d, 0)
         {
             self.index.relation('r', &qualify(scope, &name), &t);
@@ -342,6 +401,10 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             };
             let line = leaf.start_position().row + 1;
             let scope = if owner.is_empty() { scope } else { owner };
+            if ty.ends_with("()") && arrow {
+                self.index.candidate(&name, scope, &format!("{ty}->"), line);
+                return Ok(());
+            }
             self.index.candidate(&name, scope, ty, line);
             if ty.starts_with('.') || ty.ends_with("()") {
                 return Ok(());

@@ -32,12 +32,14 @@ impl Extractor {
     pub(super) fn collect(
         &mut self,
         source: &[u8],
+        header: bool,
         id: i64,
         tags: &mut Tags,
         compressed: bool,
         links: &mut Vec<crate::modules::Link>,
     ) -> Result<()> {
         let mut local = Tags::new();
+        let mut index = crate::cpp_search::Index::new(compressed);
         let compact = self.cpp && !compressed;
         let mut insert = |bytes: &[u8], def: bool, row: usize| -> Result<()> {
             if !bytes.is_empty() {
@@ -74,6 +76,15 @@ impl Extractor {
                 continue;
             }
             match kind {
+                "quoted_include" => {
+                    // A forwarding header may have no C++ syntax of its own.
+                    if header
+                        && !self.cpp
+                        && let Ok(path) = std::str::from_utf8(&source[node.byte_range()])
+                    {
+                        index.include(path.trim_matches('"'));
+                    }
+                }
                 "macro" => {
                     let rest = &source[node.end_byte()..];
                     let len = directive_len(rest);
@@ -113,7 +124,7 @@ impl Extractor {
             } else {
                 tree
             };
-            let mut index = crate::cpp_search::Index::new(compressed);
+
             index.simple(local, tags);
             super::cpp::collect(
                 tree.root_node(),
@@ -121,6 +132,8 @@ impl Extractor {
                 &mut index,
                 compressed.then(|| super::qualified_tags(tags, id, true)),
             )?;
+        }
+        if self.cpp || header {
             index.store(id, links);
         }
         Ok(())
@@ -317,7 +330,7 @@ mod tests {
             ] {
                 let source = source.as_bytes();
                 let mut expected = Tags::new();
-                extractor.collect(source, 1, &mut expected, false, &mut Vec::new())?;
+                extractor.collect(source, false, 1, &mut expected, false, &mut Vec::new())?;
                 let mut actual = Tags::new();
                 for (name, def, row) in numeric_macros(source).unwrap() {
                     actual
@@ -337,11 +350,25 @@ mod tests {
         let mut source = "// padding\n".repeat(7000);
         source.push_str("#define FIRST 0x10UL\n");
         let mut tags = Tags::new();
-        extractor.collect(source.as_bytes(), 1, &mut tags, false, &mut Vec::new())?;
+        extractor.collect(
+            source.as_bytes(),
+            false,
+            1,
+            &mut tags,
+            false,
+            &mut Vec::new(),
+        )?;
         assert_eq!(tags[&("FIRST".into(), true, 1)], [7001]);
 
         source.push_str("#define SECOND FIRST\n");
-        extractor.collect(source.as_bytes(), 2, &mut tags, false, &mut Vec::new())?;
+        extractor.collect(
+            source.as_bytes(),
+            false,
+            2,
+            &mut tags,
+            false,
+            &mut Vec::new(),
+        )?;
         assert_eq!(tags[&("FIRST".into(), true, 2)], [7001]);
         assert_eq!(tags[&("FIRST".into(), false, 2)], [7002]);
         assert_eq!(tags[&("SECOND".into(), true, 2)], [7002]);
