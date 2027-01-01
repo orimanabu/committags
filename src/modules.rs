@@ -507,3 +507,62 @@ pub(crate) fn fixture_root(file: &str) -> Option<&str> {
     }
     None
 }
+
+// Type aliases are file-local. Follow the owner only in the declaring blob;
+// a matching name in another crate must not supply methods for this alias.
+pub(crate) fn alias_hits(
+    search: &crate::Search,
+    key: &str,
+    def: bool,
+    short: bool,
+) -> Result<crate::Hits> {
+    let Some((owner, method)) = key.rsplit_once("::") else {
+        return Ok(vec![]);
+    };
+    let name = owner.rsplit("::").next().unwrap();
+    let mut stmt =
+        search
+            .db
+            .prepare_cached(&format!(
+        "{LAYERS} SELECT f.path,l.path FROM layers CROSS JOIN rust_links l CROSS JOIN files f
+         WHERE l.name GLOB '@?*' AND l.name=?2 AND f.blob=l.blob AND {VISIBLE}"))?;
+    let mut rows = stmt.query(params![search.id, format!("@={name}")])?;
+    let mut targets = HashMap::<(String, String), HashSet<String>>::new();
+    while let Some(row) = rows.next()? {
+        let path = row.get_ref(1)?.as_str()?;
+        if let Some((alias, target)) = path.split_once('=')
+            && (owner == alias || (short && owner == name))
+        {
+            targets
+                .entry((format!("{target}::{method}"), format!("{alias}::{method}")))
+                .or_default()
+                .insert(row.get(0)?);
+        }
+    }
+    let mut hits = vec![];
+    for ((target, alias), files) in targets {
+        let definitions = search.lookup(&target, true, crate::Lookup::ImportedCall)?;
+        if def {
+            hits.extend(
+                definitions
+                    .into_iter()
+                    .filter(|(file, _)| files.contains(file)),
+            );
+        } else {
+            let live: HashSet<_> = definitions
+                .into_iter()
+                .map(|(f, _)| f)
+                .filter(|f| files.contains(f))
+                .collect();
+            if !live.is_empty() {
+                hits.extend(
+                    search
+                        .lookup(&alias, false, crate::Lookup::ImportedCall)?
+                        .into_iter()
+                        .filter(|(file, _)| live.contains(file)),
+                );
+            }
+        }
+    }
+    Ok(hits)
+}

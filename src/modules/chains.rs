@@ -241,6 +241,7 @@ fn bind(module: &str, ty: &str) -> String {
 struct Signatures {
     routes: HashMap<(usize, String), Option<String>>,
     // Keep the defining file only for unambiguous, identity-returning factories.
+    non_identity_new: HashSet<String>,
     factories: HashMap<String, Option<(String, bool)>>,
 }
 
@@ -304,6 +305,9 @@ fn signatures(
         if let Some((owner, _)) = path.rsplit_once("::") {
             let file = (matches!(ty, "%this" | "%convert") || ty == owner)
                 .then(|| (row.file.clone(), ty == "%convert"));
+            if name == "new" && file.is_none() {
+                results.non_identity_new.insert(path.into());
+            }
             results
                 .factories
                 .entry(path.into())
@@ -348,6 +352,17 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
         }
         relative = tail;
     }
+    if paths.is_empty()
+        && !rooted
+        && !wanted.contains("::")
+        && sites.iter().any(|site| site.source.ends_with(";new"))
+    {
+        for (file, _) in search.lookup(key, true, Lookup::Normal)? {
+            if file.ends_with(".rs") {
+                paths.insert(PathBuf::from(file));
+            }
+        }
+    }
     if paths.is_empty() {
         return Ok(vec![]);
     }
@@ -362,12 +377,38 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
         }
     }
     let short = !rooted && !wanted.contains("::");
-    if targets.is_empty() && !short {
+    if targets.is_empty() && rooted {
         return Ok(vec![]);
     }
     let mut cache = HashMap::new();
     let mut hits = vec![];
     for site in sites {
+        // Preserve the short constructor hint even for unlinked callers,
+        // unless an explicit signature contradicts the inferred owner.
+        if !rooted
+            && let Some(owner) = site.source.strip_suffix(";new")
+            && !owner.contains(';')
+            && (base(owner).trim_start_matches("crate::") == wanted
+                || (short && base(owner).rsplit("::").next() == Some(wanted)))
+        {
+            if !cache.contains_key("new") {
+                cache.insert("new".to_owned(), signatures(search, &locations, "new")?);
+            }
+            let factory = format!("{}::new", base(owner).trim_start_matches("crate::"));
+            let local = format!("{}::new", base(owner).rsplit("::").next().unwrap());
+            if !cache["new"].non_identity_new.contains(&factory)
+                && !cache["new"].non_identity_new.contains(&local)
+                && !crate::syntax::standard_path(base(owner))
+                && paths.iter().any(|p| {
+                    crate::modules::fixture_root(p.to_str().unwrap()).is_none_or(|fixture| {
+                        Some(fixture) == crate::modules::fixture_root(&site.file)
+                    })
+                })
+            {
+                hits.push((site.file, site.lines));
+                continue;
+            }
+        }
         // Handle one associated call only. Require both methods in the same
         // file and never project a short-name match onto a rooted query.
         if short
@@ -410,7 +451,11 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
                 if !cache.contains_key(leaf) {
                     cache.insert(leaf.to_owned(), signatures(search, &locations, leaf)?);
                 }
-                let Some(Some(template)) = cache[leaf].routes.get(&(loc.root, call.clone())) else {
+                let resolved = cache[leaf].routes.get(&(loc.root, call.clone()));
+                if resolved.is_none() && op == "new" && !owner.is_empty() {
+                    continue;
+                }
+                let Some(Some(template)) = resolved else {
                     continue 'location;
                 };
                 if matches!(template.as_str(), "%this" | "%convert") {

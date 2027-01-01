@@ -7855,3 +7855,303 @@ fn f(e: Entity<Job>, v: Option<Job>, job: Job) {
         |c| c.check("ref", "Job::run", "lib.rs:7\n"),
     );
 }
+
+#[test]
+fn rust_async_outputs_require_exactly_one_await() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job;
+impl Job {
+ fn run(&self) {}
+ async fn new()->Self { Job }
+ async fn next(&self)->Result<Self,()> { Ok(Job) }
+}
+async fn build<T>() -> T { todo!() }
+fn sync() -> Job { Job }
+async fn test() {
+ Job::new().run();
+ Job::new().await.run();
+ let f = build::<Job>();
+ f.run();
+ f.await.run();
+ Job::new().await.next().await?.run();
+ sync().await.run();
+ Job::new().await.await.run();
+}
+"#,
+        )],
+        |c| c.check("ref", "Job::run", "lib.rs:11\nlib.rs:14\nlib.rs:15\n"),
+    );
+}
+
+#[test]
+fn rust_async_signatures_follow_revision_without_caller_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..24 {
+        fs::write(root.join(format!("empty{i}.rs")), "").unwrap();
+    }
+    fs::write(root.join("lib.rs"), "mod jobs; mod client;").unwrap();
+    fs::write(
+        root.join("client.rs"),
+        r#"use crate::jobs::Job;
+async fn f(){
+ Job::new().run();
+ Job::new().await.run();
+ let p=crate::jobs::make();
+ p?.run();
+ p.await?.run();
+ p.await.await?.run();
+}
+"#,
+    )
+    .unwrap();
+    for modifier in ["", "async "] {
+        fs::write(root.join("jobs.rs"),format!("pub struct Job; impl Job {{ pub fn run(&self){{}} pub {modifier}fn new()->Self{{Job}} }} pub {modifier}fn make()->Result<Job,()>{{todo!()}}")).unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", "crate::jobs::Job::run"]);
+            let sync = "client.rs:3\nclient.rs:6\n";
+            if modifier.is_empty() {
+                assert_eq!(hits, sync)
+            } else {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert_eq!(hits, "client.rs:4\nclient.rs:7\n");
+                assert_eq!(cli(root, z, &["ref", "Job::run"]).0, hits);
+                assert_eq!(
+                    cli(root, z, &["ref", "Job::run", "--rev", "HEAD~1"]).0,
+                    sync
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_aliases_follow_fixed_arguments_and_preserve_the_declaration() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"mod api {
+    type Public = Resource;
+    fn f(item: Public) {
+        item.id();
+        Public::id();
+        Resource::id();
+    }
+    type Resource = Counter<0>;
+    struct Counter<const N: u8>;
+    impl<const N: u8> Counter<N> { fn id() {} }
+}
+mod unrelated {
+    struct Counter;
+    impl Counter { fn id() {} }
+    fn f() { Counter::id(); }
+}
+"#,
+        )],
+        |c| {
+            c.check("def", "api::Public", "lib.rs:2\n");
+            c.check("def", "Public::id", "lib.rs:10\n");
+            c.check("def", "crate::api::Resource::id", "lib.rs:10\n");
+            c.check("ref", "api::Counter::id", "lib.rs:4\nlib.rs:5\nlib.rs:6\n");
+            c.check("ref", "Public::id", "lib.rs:5\n");
+            c.check("ref", "unrelated::Counter::id", "lib.rs:15\n");
+        },
+    );
+}
+
+#[test]
+fn rust_generic_aliases_reorder_slots_and_project_awaited_results() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job {fn run(&self){}}
+struct Other; impl Other {fn run(&self){}}
+type Maybe<T> = Option<T>;
+type Wrapped<T> = Result<Maybe<T>,Other>;
+type Flip<A,B> = Pair<B,A>;
+struct Pair<A,B>(A,B);
+impl<A,B> Pair<A,B> {fn first(&self) -> &A { &self.0 }}
+async fn make<T>() -> Wrapped<T> { todo!() }
+async fn f(x: Flip<Other,Job>, y: Maybe<Other>, z: Vec<Maybe<Job>>) {
+    x.first().run();
+    y.unwrap().run();
+    make::<Job>().await?.unwrap().run();
+    z[0].unwrap().run();
+    make::<Job>().unwrap().run();
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "Job::run", "lib.rs:10\nlib.rs:12\nlib.rs:13\n");
+            c.check("ref", "Other::run", "lib.rs:11\n");
+        },
+    );
+}
+
+#[test]
+fn rust_ambiguous_recursive_aliases_do_not_escape_their_module() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job { fn run(&self){} }
+struct Other; impl Other { fn run(&self){} }
+type A = B;
+type B = A;
+type Cycle<T> = Cycle<(T,T)>;
+type Unknown = Job;
+type Unknown = Other;
+fn f(a:A, b:Cycle<Job>, c:Unknown) { a.run(); b.run(); c.run(); }
+mod inner {
+ use super::Other as A;
+ fn f(a: A) { a.run(); }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "Job::run", "");
+            c.check("ref", "Other::run", "lib.rs:11\n");
+            c.check("def", "Unknown::run", "");
+        },
+    );
+}
+
+#[test]
+fn rust_generic_aliases_respect_shadowing_and_explicit_arguments() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job; impl Job {fn run(&self) {}}
+type J = Job;
+type Result<T> = std::result::Result<T, ()>;
+fn make<T>() -> T { todo!() }
+fn shadow<J>(job:J) { job.run(); }
+fn f(result: Result<J>) {
+ result.unwrap().run();
+ make::<J>().run();
+}
+"#,
+        )],
+        |c| c.check("ref", "Job::run", "lib.rs:7\nlib.rs:8\n"),
+    );
+}
+
+#[test]
+fn rust_async_generic_output_substitutes_before_projection_across_files() {
+    fixture(
+        &[
+            ("lib.rs", "mod model; mod caller;"),
+            (
+                "model.rs",
+                r#"pub struct Job; impl Job { pub fn run(&self) {} }
+type Wrapped<T> = Result<T, ()>;
+pub async fn make<T>() -> Wrapped<T> { todo!() }
+pub struct Container<T>(T);
+impl<T> Container<T> { pub async fn take(self) -> T { self.0 } }
+"#,
+            ),
+            (
+                "caller.rs",
+                r#"use crate::model::{Job, Container};
+async fn f(c: Container<Job>) {
+ crate::model::make::<Job>().await?.run();
+ c.take().run();
+ c.take().await.run();
+ crate::model::make::<Job>()?.run();
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "crate::model::Job::run",
+                "caller.rs:3\ncaller.rs:5\n",
+            )
+        },
+    );
+}
+
+#[test]
+fn rust_alias_impl_remains_visible_to_callers_using_its_declared_name() {
+    fixture(
+        &[
+            (
+                "lib.rs",
+                r#"pub struct Root<T>(T);
+pub struct Dom<T>(T);
+pub type DomRoot<T> = Root<Dom<T>>;
+impl<T> DomRoot<T> { pub fn from_ref(_: &T) -> Self {todo!()} }
+fn local(){ DomRoot::from_ref(&0); }
+"#,
+            ),
+            ("external.rs", "fn external(){ DomRoot::from_ref(&0); }"),
+        ],
+        |c| {
+            c.check("def", "DomRoot::from_ref", "lib.rs:4\n");
+            c.check("ref", "DomRoot::from_ref", "external.rs:1\nlib.rs:5\n");
+            c.check("ref", "Root::from_ref", "lib.rs:5\n");
+        },
+    );
+}
+
+#[test]
+fn rust_aliases_share_nominal_methods_but_keep_distinct_calls() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Counter<const K: usize>;
+impl<const K: usize> Counter<K> {fn id(){}}
+type A = Counter<0>;
+type B = Counter<1>;
+fn f() {
+ A::id();
+ B::id();
+ assert_eq!(A::id(), 0);
+ stringify!(B::id());
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "A::id", "lib.rs:6\nlib.rs:8\n");
+            c.check("ref", "B::id", "lib.rs:7\n");
+            c.check("ref", "Counter::id", "lib.rs:6\nlib.rs:7\nlib.rs:8\n");
+        },
+    );
+}
+
+#[test]
+fn rust_alias_only_edits_retarget_unchanged_awaited_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..24 {
+        fs::write(root.join(format!("empty{i}.rs")), "").unwrap();
+    }
+    fs::write(root.join("lib.rs"), "mod model; mod client;").unwrap();
+    fs::write(
+        root.join("client.rs"),
+        "async fn f(){crate::model::load().await.run();}",
+    )
+    .unwrap();
+    for item in ["First", "Second"] {
+        fs::write(root.join("model.rs"),format!("pub struct First; impl First {{ pub fn run(&self) {{}} }}\npub struct Second; impl Second {{ pub fn run(&self) {{}} }}\ntype Current={item};\npub async fn load()->Current {{todo!()}}")).unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("{item}::run")]);
+            assert_eq!(hits, "client.rs:1\n");
+            if item == "Second" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert_eq!(cli(root, z, &["ref", "First::run"]).0, "");
+                assert_eq!(cli(root, z, &["def", "Current::run"]).0, "model.rs:2\n");
+                assert_eq!(
+                    cli(root, z, &["def", "Current::run", "--rev", "HEAD~1"]).0,
+                    "model.rs:1\n"
+                );
+            }
+        }
+    }
+}

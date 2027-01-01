@@ -73,7 +73,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v62\n");
+    let mut key = String::from("tree-sitter-v63\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -194,7 +194,7 @@ impl Worker {
 
 // Standard-library paths must not satisfy short queries for a project type.
 // Keep exact lookups available in both posting formats.
-fn standard_path(name: &str) -> bool {
+pub(crate) fn standard_path(name: &str) -> bool {
     name.starts_with("std::")
         || name.starts_with("alloc::")
         || [

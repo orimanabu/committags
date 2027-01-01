@@ -26,6 +26,11 @@ pub(crate) const INDEX: &str = "%index";
 pub(crate) const TRY: &str = "%try";
 
 pub(crate) fn project(owner: &str, op: &str) -> Option<String> {
+    if op == "%await" {
+        return (base(owner) == "%future")
+            .then(|| project_argument(owner, 1, 0))
+            .flatten();
+    }
     if base(owner) == "!tuple" {
         let (arity, index) = op.strip_prefix("%tuple")?.split_once('.')?;
         return project_argument(owner, arity.parse().ok()?, index.parse().ok()?);
@@ -52,7 +57,58 @@ fn projection(owner: &str, op: &str) -> Option<String> {
     }
 }
 
+#[derive(Default)]
+struct Aliases(HashMap<String, Option<(usize, String)>>);
+
+impl Aliases {
+    fn expand(&self, ty: String) -> Option<String> {
+        if self.0.is_empty() {
+            return Some(ty);
+        }
+        self.expand_inner(&ty, 0, &mut 128)
+    }
+
+    fn expand_inner(&self, ty: &str, depth: usize, budget: &mut usize) -> Option<String> {
+        *budget = budget.checked_sub(1)?;
+        if depth > MAX_STEPS || ty.len() > 16384 {
+            return None;
+        }
+        let name = base(ty);
+        let args = crate::type_resolution::arguments(ty);
+        if let Some(alias) = self.0.get(name) {
+            let (arity, template) = alias.as_ref()?;
+            // A bare generic alias can name an associated function even
+            // when its arguments cannot be inferred at the call site.
+            if !args.is_empty() && args.len() != *arity {
+                return None;
+            }
+            let next = crate::type_resolution::substitute(template, &args, None);
+            if next == "?" {
+                return None;
+            }
+            return self.expand_inner(&next, depth + 1, budget);
+        }
+        if args.is_empty() {
+            return Some(ty.into());
+        }
+        let mut out = format!("{name}<");
+        for (i, arg) in args.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str(&self.expand_inner(arg, depth + 1, budget)?);
+            if out.len() >= 16384 {
+                return None;
+            }
+        }
+        out.push('>');
+        Some(out)
+    }
+}
+
 pub struct Analysis<'a> {
+    aliases: Aliases,
+    pub alias_targets: Vec<(String, String)>,
     source: &'a str,
     trait_methods: HashMap<String, Option<usize>>,
     callbacks: Returns,
@@ -124,12 +180,21 @@ impl<'a> Analysis<'a> {
     }
 
     fn ty(&self, node: Node, scope: &Scope) -> Option<String> {
-        named_type(node, &[], 0, &|n| self.type_path(n, scope))
+        self.aliases
+            .expand(named_type(node, &[], 0, &|n| self.type_path(n, scope))?)
+    }
+
+    fn call_args(&self, node: Node, scope: &Scope) -> Vec<String> {
+        explicit_args(node, |n| self.type_path(n, scope))
+            .into_iter()
+            .map(|ty| self.aliases.expand(ty).unwrap_or_else(|| "?".into()))
+            .collect()
     }
 
     // Keep declaration keys independent of the receiver projection markers.
     fn impl_type(&self, node: Node, scope: &Scope) -> Option<String> {
-        named_type(node, &[], 0, &|n| self.path(n, scope))
+        self.aliases
+            .expand(named_type(node, &[], 0, &|n| self.path(n, scope))?)
     }
 
     // A final impl Fn*(...) argument describes the closure independently
@@ -171,21 +236,47 @@ impl<'a> Analysis<'a> {
         let name = self.text(node.child_by_field_name("name")?);
         let key = join(owner.map(base).unwrap_or(&scope.module), name);
 
+        let asynchronous = node.named_children(&mut node.walk()).any(|n| {
+            n.kind() == "function_modifiers"
+                && self.text(n).split_whitespace().any(|s| s == "async")
+        });
         let ty = node.child_by_field_name("return_type").and_then(|ty| {
-            if node.named_children(&mut node.walk()).any(|n| {
-                n.kind() == "function_modifiers"
-                    && self.text(n).split_whitespace().any(|s| s == "async")
-            }) {
-                return None;
-            }
-            if owner.is_some() && self.text(ty).trim_start_matches('&') == "Self" {
+            if !asynchronous && owner.is_some() && self.text(ty).trim_start_matches('&') == "Self" {
                 return Some("%this".into());
             }
             result_type(node, ty, owner.unwrap_or_default(), |n| {
+                if self.text(n) == "Self"
+                    && let Some(owner) = owner
+                {
+                    let count = crate::type_resolution::arguments(owner).len();
+                    return Some(if count == 0 {
+                        owner.into()
+                    } else {
+                        format!(
+                            "{}<{}>",
+                            base(owner),
+                            (0..count)
+                                .map(|i| format!("@{i}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    });
+                }
                 self.type_path(n, scope)
             })
         });
-        if let Some(template) = self.callback_signature(node, scope, owner) {
+        let ty = ty.and_then(|ty| self.aliases.expand(ty));
+        // Keep the pending value opaque until an explicit await. An unknown
+        // output only needs a posting to suppress the constructor fallback.
+        let ty = if asynchronous && (ty.is_some() || name == "new") {
+            Some(format!("%future<{}>", ty.as_deref().unwrap_or("?")))
+        } else {
+            ty
+        };
+        if let Some(template) = self
+            .callback_signature(node, scope, owner)
+            .and_then(|ty| self.aliases.expand(ty))
+        {
             let unique = !self.returns.declares(&key);
             self.callbacks
                 .insert(key.clone(), unique.then_some(template));
@@ -194,6 +285,52 @@ impl<'a> Analysis<'a> {
         }
         self.returns.insert(key, ty);
         Some(())
+    }
+
+    // Collect aliases before signatures so forward references and chains
+    // are independent of source order. Do not treat associated types as aliases.
+    fn collect_aliases(&mut self, node: Node, scope: &Scope, local_types: &HashSet<&str>) {
+        for decl in node
+            .named_children(&mut node.walk())
+            .filter(|n| n.kind() == "type_item")
+        {
+            let (Some(name), Some(rhs)) = (
+                decl.child_by_field_name("name"),
+                decl.child_by_field_name("type"),
+            ) else {
+                continue;
+            };
+            let name = self.text(name);
+            if local_types.contains(name)
+                || scope
+                    .imports
+                    .get(name)
+                    .is_some_and(|path| path != &join(&scope.module, name))
+            {
+                continue;
+            }
+            let mut params = vec![];
+            if let Some(list) = decl.child_by_field_name("type_parameters") {
+                for param in list
+                    .named_children(&mut list.walk())
+                    .filter(|n| n.kind() == "type_parameter")
+                {
+                    if let Some(id) = param
+                        .child_by_field_name("name")
+                        .and_then(|n| self.path(n, scope))
+                    {
+                        params.push(id);
+                    }
+                }
+            }
+            let slots: Vec<_> = params.iter().map(String::as_str).collect();
+            let template = named_type(rhs, &slots, 0, &|n| self.type_path(n, scope));
+            self.aliases
+                .0
+                .entry(join(&scope.module, name))
+                .and_modify(|old| *old = None)
+                .or_insert_with(|| template.map(|t| (slots.len(), t)));
+        }
     }
 
     fn signatures(&mut self, node: Node, scope: &Scope) {
@@ -210,6 +347,7 @@ impl<'a> Analysis<'a> {
                 set.insert(self.text(id));
             }
         }
+        self.collect_aliases(node, scope, &local_types);
         for child in node.named_children(&mut node.walk()) {
             match child.kind() {
                 "function_item" => {
@@ -371,6 +509,9 @@ impl<'a> Analysis<'a> {
                 .unwrap_or_else(|| join(&scope.module, first)),
             _ => return None,
         };
+        if prefix == "?" {
+            return None;
+        }
         for part in parts {
             if !prefix.is_empty() {
                 prefix.push_str("::");
@@ -380,13 +521,25 @@ impl<'a> Analysis<'a> {
         Some(prefix)
     }
 
+    fn alias_call(&self, path: &str) -> Option<String> {
+        let (owner, method) = path.rsplit_once("::")?;
+        if !self.aliases.0.contains_key(owner) {
+            return None;
+        }
+        let target = self.aliases.expand(owner.into())?;
+        Some(join(base(&target), method))
+    }
+
     fn target(&self, mut node: Node, scope: &Scope, depth: usize) -> Option<String> {
         if node.kind() == "generic_function" {
             node = node.child_by_field_name("function")?;
         }
         match node.kind() {
             "identifier" if !scope.bindings.contains_key(self.text(node)) => self.path(node, scope),
-            "scoped_identifier" => self.path(node, scope),
+            "scoped_identifier" => {
+                let path = self.path(node, scope)?;
+                self.alias_call(&path).or(Some(path))
+            }
             "field_expression" => {
                 let receiver = node.child_by_field_name("value")?;
                 let owner = match receiver.kind() {
@@ -409,14 +562,19 @@ impl<'a> Analysis<'a> {
             return None;
         }
         match value.kind() {
-            "parenthesized_expression" | "reference_expression" | "try_expression" => {
+            "parenthesized_expression"
+            | "reference_expression"
+            | "try_expression"
+            | "await_expression" => {
                 let child = value.child_by_field_name("value").or_else(|| {
                     value
                         .named_children(&mut value.walk())
                         .find(|n| !n.is_extra())
                 })?;
                 let owner = self.infer(child, scope, depth + 1)?;
-                if value.kind() == "try_expression" {
+                if value.kind() == "await_expression" {
+                    projection(&owner, "%await")
+                } else if value.kind() == "try_expression" {
                     projection(&owner, TRY)
                 } else {
                     Some(owner)
@@ -455,7 +613,7 @@ impl<'a> Analysis<'a> {
             "self" => scope.owner.clone(),
             "call_expression" if depth < MAX_STEPS => {
                 let mut f = value.child_by_field_name("function")?;
-                let params = explicit_args(f, |n| self.type_path(n, scope));
+                let params = self.call_args(f, scope);
                 if f.kind() == "generic_function" {
                     f = f.child_by_field_name("function")?;
                 }
@@ -522,7 +680,7 @@ impl<'a> Analysis<'a> {
                 if self.returns.declares(&key) {
                     self.returns.resolve(&key, &owner, &params)
                 } else if key.ends_with("::new") && !owner.is_empty() {
-                    Some(owner)
+                    defer(&owner, "new", &params)
                 } else {
                     crate::type_resolution::defer("", &key, &params)
                 }
@@ -658,8 +816,11 @@ impl<'a> Analysis<'a> {
                         .step_by(2)
                         .map(|n| self.text(*n));
                     if let Some(target) = self.resolve_path(tokens[first], parts, scope) {
-                        self.calls
-                            .push((tokens[i - 1].start_position().row + 1, Some(target)));
+                        let line = tokens[i - 1].start_position().row + 1;
+                        if let Some(canonical) = self.alias_call(&target) {
+                            self.calls.push((line, Some(canonical)));
+                        }
+                        self.calls.push((line, Some(target)));
                     }
                 }
             }
@@ -680,11 +841,9 @@ impl<'a> Analysis<'a> {
         let function = args.parent()?.child_by_field_name("function")?;
         if function.kind() != "field_expression" {
             let key = self.target(function, scope, 0)?;
-            return self.callbacks.resolve(
-                &key,
-                "",
-                &explicit_args(function, |n| self.type_path(n, scope)),
-            );
+            return self
+                .callbacks
+                .resolve(&key, "", &self.call_args(function, scope));
         }
         let method = self.text(function.child_by_field_name("field")?);
         let receiver = function.child_by_field_name("value")?;
@@ -885,6 +1044,19 @@ impl<'a> Analysis<'a> {
                     && let Some(name) = field("name")
                 {
                     let prefix = scope.owner.as_ref().unwrap_or(&scope.module);
+                    // An impl written on an alias also exposes its original
+                    // spelling to callers that cannot see this file's aliases.
+                    if inherent
+                        && let Some(ty) = parent.and_then(|n| n.child_by_field_name("type"))
+                        && let Some(original) = self.path(ty, scope)
+                        && original != *prefix
+                        && self.aliases.0.contains_key(&original)
+                    {
+                        self.definitions
+                            .entry(join(&original, self.text(name)))
+                            .or_default()
+                            .push(name.start_position().row + 1);
+                    }
                     self.definitions
                         .entry(join(prefix, self.text(name)))
                         .or_default()
@@ -950,12 +1122,36 @@ impl<'a> Analysis<'a> {
                         .child_by_field_name("field")
                         .or_else(|| f.child_by_field_name("name"))
                         .unwrap_or(f);
+                    // A qualified alias call is searchable by either spelling.
+                    // A sibling alias of the same nominal type is not a match.
+                    if !self.aliases.0.is_empty()
+                        && f.kind() == "scoped_identifier"
+                        && let Some(original) = self.path(f, scope)
+                        && target.as_ref().is_some_and(|t| *t != original)
+                    {
+                        self.calls
+                            .push((name.start_position().row + 1, Some(original)));
+                    }
                     self.calls.push((name.start_position().row + 1, target));
                 }
                 scope
             }
             _ => scope,
         };
+        // A method or impl parameter can shadow a module-level alias.
+        if !self.aliases.0.is_empty()
+            && matches!(node.kind(), "function_item" | "impl_item")
+            && let Some(params) = field("type_parameters")
+        {
+            for param in params.named_children(&mut params.walk()) {
+                if let Some(id) = param.child_by_field_name("name") {
+                    let name = self.text(id);
+                    if self.aliases.0.contains_key(&join(&scope.module, name)) {
+                        Rc::make_mut(&mut scope.imports).insert(name, "?".into());
+                    }
+                }
+            }
+        }
         if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
             for child in node.named_children(&mut node.walk()) {
                 // Local items shadow prelude names even before their definition.
@@ -1007,6 +1203,8 @@ impl<'a> Analysis<'a> {
         let mut result = Self {
             source,
             definitions: HashMap::new(),
+            aliases: Aliases::default(),
+            alias_targets: vec![],
             trait_methods: HashMap::new(),
             callbacks: Returns::default(),
             returns: Returns::default(),
@@ -1019,11 +1217,22 @@ impl<'a> Analysis<'a> {
                 result.definitions.entry(key).or_insert_with(|| vec![line]);
             }
         }
+        for alias in result.aliases.0.keys() {
+            if let Some(target) = result.aliases.expand(alias.clone()) {
+                let owner = base(&target);
+                if !owner.starts_with(['%', '!', '?']) && result.definitions.contains_key(owner) {
+                    result.alias_targets.push((alias.clone(), owner.into()));
+                }
+            }
+        }
         // Only deferred recipes need the distinction between rooted and
         // file-relative paths. Preserve the existing direct posting keys.
         for (_, call) in &mut result.calls {
             let Some(path) = call else { continue };
-            if path.starts_with("!seq::") || path.starts_with("!tuple::") {
+            if path.starts_with("%future::")
+                || path.starts_with("!seq::")
+                || path.starts_with("!tuple::")
+            {
                 *call = None;
                 continue;
             }

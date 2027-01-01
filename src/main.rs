@@ -466,6 +466,14 @@ impl Search<'_> {
                     || modules::fixture_root(file).is_some_and(|root| fixture_roots.contains(root))
             });
         }
+        if self.tree_sitter && mode != Lookup::ImportedCall && name.contains("::") {
+            hits.extend(modules::alias_hits(
+                self,
+                name,
+                def,
+                mode == Lookup::Normal,
+            )?);
+        }
         Ok(hits)
     }
 }

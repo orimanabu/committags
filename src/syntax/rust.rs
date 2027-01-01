@@ -66,6 +66,14 @@ impl Extractor {
         };
         crate::modules::declarations(root, source, id, links);
         let analysis = Analysis::from_root(root, source);
+        // One link per local alias rather than copies of every method posting.
+        for (alias, target) in analysis.alias_targets {
+            links.push(crate::modules::Link::Rust {
+                blob: id,
+                name: format!("@={}", alias.rsplit("::").next().unwrap()),
+                path: format!("{alias}={target}"),
+            });
+        }
         let mut add = super::qualified_tags(tags, super::Language::Rust, id, compressed);
         for (name, lines) in analysis.definitions {
             for line in lines {
