@@ -23,6 +23,17 @@ pub(crate) fn arguments(owner: &str) -> Vec<&str> {
     split_arguments(args)
 }
 
+// Select a known element only when the container has the expected shape.
+// Nested type arguments keep their own commas and substitution slots.
+pub(crate) fn project_argument(ty: &str, arity: usize, index: usize) -> Option<String> {
+    let args = arguments(ty);
+    if args.len() != arity {
+        return None;
+    }
+    let value = *args.get(index)?;
+    (!matches!(value, "" | "?")).then(|| value.to_owned())
+}
+
 pub(crate) fn split_arguments(args: &str) -> Vec<&str> {
     let mut depth = 0usize;
     args.split(|c| match c {
@@ -269,5 +280,24 @@ impl Returns {
         } else {
             defer(owner, name, params)
         }
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::project_argument;
+
+    #[test]
+    fn select_only_known_arguments_at_the_expected_arity() {
+        let ty = "Map<Key,Pair<A,B>>";
+        assert_eq!(project_argument(ty, 2, 1).as_deref(), Some("Pair<A,B>"));
+        assert_eq!(project_argument(ty, 1, 0), None);
+        assert_eq!(project_argument(ty, 2, 2), None);
+        assert_eq!(
+            project_argument("Result<@0,?>", 2, 0).as_deref(),
+            Some("@0")
+        );
+        assert_eq!(project_argument("Result<@0,?>", 2, 1), None);
+        assert_eq!(project_argument("Vec<>", 1, 0), None);
     }
 }

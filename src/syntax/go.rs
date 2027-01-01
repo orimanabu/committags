@@ -38,15 +38,13 @@ pub const RECEIVE: &str = "!recv";
 pub const CONTAINER: &str = "!container";
 
 pub fn project(ty: &str, op: &str) -> Option<String> {
-    let index = match (base(ty), op) {
-        ("!chan", RECEIVE | RANGE_FIRST) | ("!map", RANGE_FIRST) | ("!seq", INDEX) => 0,
-        ("!map", INDEX | MAP_VALUE) => 1,
+    let (arity, index) = match (base(ty), op) {
+        ("!chan", RECEIVE | RANGE_FIRST) | ("!seq", INDEX) => (1, 0),
+        ("!map", RANGE_FIRST) => (2, 0),
+        ("!map", INDEX | MAP_VALUE) => (2, 1),
         _ => return None,
     };
-    arguments(ty)
-        .get(index)
-        .filter(|s| **s != "?")
-        .map(|s| s.to_string())
+    crate::type_resolution::project_argument(ty, arity, index)
 }
 
 pub fn manifest(source: &[u8], blob: i64, links: &mut Vec<Link>) {

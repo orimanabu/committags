@@ -4847,3 +4847,209 @@ class Use {
         },
     );
 }
+
+#[test]
+fn rust_borrow_index_and_standard_wrapper_receivers() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"use std::option::Option as Maybe;
+struct Job;
+impl Job { fn run(&self) {} }
+struct Error;
+impl Error { fn run(&self) {} }
+fn load() -> Option<Job> { None }
+fn test(j: Job, xs: Vec<Job>, opt: Maybe<Job>, res: Result<Job, Error>, ys: &[Job], array: [Job; 2]) {
+    j.run();
+    (j).run();
+    (&j).run();
+    xs[0].run();
+    ys[0].run();
+    opt.unwrap().run();
+    res.expect("job").run();
+    load().unwrap().run();
+    array[1].run();
+    xs[..].run();
+    xs[(0..1)].run();
+    xs.run();
+}
+fn fallible(r: Result<Vec<Job>, Error>) -> Result<(), Error> {
+    r?[0].run();
+    Ok(())
+}
+fn maybe(x: Option<Job>) -> Option<()> {
+    x?.run();
+    Some(())
+}
+fn wrong(o: Option<Job>) {
+    o.unwrap(1).run();
+    o.expect().run();
+}
+"#,
+        )],
+        |c| {
+            c.check("ref","Job::run","lib.rs:8\nlib.rs:9\nlib.rs:10\nlib.rs:11\nlib.rs:12\nlib.rs:13\nlib.rs:14\nlib.rs:15\nlib.rs:16\nlib.rs:22\nlib.rs:26\n");
+            c.check("ref", "Error::run", "");
+            // The standard library definition is outside this fixture.
+            c.check("ref", "std::option::Option::unwrap", "");
+        },
+    );
+}
+
+#[test]
+fn rust_standard_wrappers_do_not_override_user_types() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct Job;
+impl Job {fn run(&self) {}}
+struct Other;
+impl Other {fn run(&self) {}}
+fn test(o: Option<Job>, r: Result<Job, ()>, v: Vec<Job>) {
+    o.unwrap().run();
+    r.expect("msg").run();
+    v[0].run();
+}
+struct Option<T>(T);
+impl<T> Option<T> {fn unwrap(self) -> Other { Other }}
+struct Result<T,E>(T,E);
+impl<T,E> Result<T,E> {fn expect(self, msg: &str) -> Other { Other }}
+struct Vec<T>(T);
+fn standard(o: core::option::Option<Job>) { o.unwrap().run(); }
+mod client {
+    use crate::Option as Maybe;
+    use crate::Job;
+    fn f(o: Maybe<Job>) { o.unwrap().run(); }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "Job::run", "lib.rs:15\n");
+            c.check("ref", "Other::run", "lib.rs:6\nlib.rs:7\nlib.rs:19\n");
+        },
+    );
+}
+
+#[test]
+fn rust_projections_follow_the_declaring_module_and_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for n in 0..30 {
+        fs::write(root.join(format!("F{n}.rs")), format!("struct F{n};")).unwrap();
+    }
+    fs::write(root.join("lib.rs"), "mod factory; mod client;").unwrap();
+    fs::write(
+        root.join("client.rs"),
+        r#"use crate::factory::{jobs, array, fallible, pick, custom};
+struct A;
+impl A {fn run(&self){}}
+fn use_it() -> Result<(), ()> {
+    jobs()[0].run();
+    let first = array()[0];
+    first.run();
+    fallible()?.run();
+    pick().expect("job").run();
+    custom().unwrap().run();
+    jobs()[..].run();
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    for ty in ["A", "B"] {
+        fs::write(
+            root.join("factory.rs"),
+            format!(
+                r#"use core::option::Option as Maybe;
+pub struct A;
+impl A {{pub fn run(&self){{}}}}
+pub struct B;
+impl B {{pub fn run(&self){{}}}}
+pub struct Option<T>(T);
+impl<T> Option<T> {{pub fn unwrap(self)->B {{B}}}}
+pub fn jobs() -> Vec<{ty}> {{todo!()}}
+pub fn array() -> [{ty}; 2] {{todo!()}}
+pub fn fallible() -> Result<{ty}, ()> {{todo!()}}
+pub fn pick() -> Maybe<{ty}> {{todo!()}}
+pub fn custom() -> Option<A> {{todo!()}}
+"#
+            ),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let query = |owner: &str, rev: &str| {
+                cli(
+                    root,
+                    z,
+                    &["ref", &format!("crate::{owner}::run"), "--rev", rev],
+                )
+                .0
+            };
+            let calls = "client.rs:5\nclient.rs:7\nclient.rs:8\nclient.rs:9\n";
+            assert_eq!(query("client::A", "HEAD"), "");
+            if ty == "A" {
+                assert_eq!(query("factory::A", "HEAD"), calls);
+                assert_eq!(query("factory::B", "HEAD"), "client.rs:10\n");
+            } else {
+                assert_eq!(query("factory::A", "HEAD"), "");
+                assert_eq!(
+                    query("factory::B", "HEAD"),
+                    format!("{calls}client.rs:10\n")
+                );
+                assert_eq!(query("factory::A", "HEAD~1"), calls);
+                cli(root, z, &["cache", "gc", "--keep", "1"]);
+                assert_eq!(query("factory::A", "HEAD"), "");
+                assert_eq!(query("factory::A", "HEAD~1"), calls);
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_projection_markers_stay_out_of_definition_and_macro_keys() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"impl<T> Vec<T> { fn len(&self) -> usize { 0 } }
+impl<T> Option<T> { fn unwrap(self) -> T { todo!() } }
+fn jobs() -> Vec<Job> { todo!() }
+fn job() -> Option<Job> { todo!() }
+struct Job;
+fn test() {
+    assert_eq!(jobs().len(), 0);
+    dbg!(job().unwrap());
+}
+"#,
+        )],
+        |c| {
+            c.check("def", "Vec::len", "lib.rs:1\n");
+            c.check("def", "Option::unwrap", "lib.rs:2\n");
+            c.check("ref", "Vec::len", "lib.rs:7\n");
+            c.check("ref", "Option::unwrap", "lib.rs:8\n");
+        },
+    );
+}
+
+#[test]
+fn rust_globs_do_not_guess_prelude_types() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"use external::*;
+struct Job;
+impl Job {fn run(&self) {}}
+fn test(v: Vec<Job>, o: Option<Job>, a: &[Job], b: std::vec::Vec<Job>) {
+    v[0].run();
+    o.unwrap().run();
+    a[0].run();
+    b[0].run();
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "Job::run", "lib.rs:7\nlib.rs:8\n");
+        },
+    );
+}

@@ -19,6 +19,8 @@ cargo test --locked --example rust_scopes
 
 ## Rust
 
+[v41 の要素型推論](rust-projections-v41.md) は `rust_borrow_index_and_standard_wrapper_receivers`、`rust_standard_wrappers_do_not_override_user_types`、`rust_projections_follow_the_declaring_module_and_revision`、`rust_projection_markers_stay_out_of_definition_and_macro_keys`、`rust_globs_do_not_guess_prelude_types` で検証する。
+
 [スコープ解析](tree-sitter-scopes.md)・[モジュール解決](rust-scope-storage.md) と照合した。表のテスト名には `rust_` が付く。試作の3件を除く。
 
 | 観点 | テスト名 | 確認内容 |

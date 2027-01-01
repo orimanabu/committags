@@ -3,6 +3,7 @@
 use super::Graph;
 use crate::{
     Hits, Lookup, Search, deferred,
+    syntax::rust_scopes,
     type_resolution::{arguments, base, substitute},
 };
 use anyhow::{Context, Result};
@@ -215,7 +216,11 @@ fn qualify(mut module: &str, mut name: &str) -> String {
         module = module.rsplit_once("::").map_or("", |(p, _)| p);
         name = path;
     }
-    if module.is_empty() || name.is_empty() || name.starts_with(['@', '^', '?', '%']) {
+    if name == "!seq"
+        || module.is_empty()
+        || name.is_empty()
+        || name.starts_with(['@', '^', '?', '%'])
+    {
         name.into()
     } else {
         format!("{module}::{name}")
@@ -302,6 +307,13 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
             let mut parts = site.source.split(';');
             let mut owner = bind(&loc.module, parts.next().unwrap());
             for op in parts {
+                if let Some(element) = rust_scopes::project(&owner, op) {
+                    owner = element;
+                    continue;
+                }
+                if matches!(op, rust_scopes::INDEX | rust_scopes::TRY) {
+                    continue 'location;
+                }
                 let call = if owner.is_empty() {
                     qualify(&loc.module, base(op))
                 } else {
