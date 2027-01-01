@@ -350,11 +350,15 @@ impl<'a> File<'a> {
     }
 
     fn returns(&mut self, name: Node, result: String) {
+        self.record_signature(self.text(name).into(), result)
+    }
+
+    fn record_signature(&mut self, method: String, result: String) {
         if !self.owner.is_empty() {
             self.links.push(Link::JavaReturn {
                 blob: self.id,
                 owner: self.owner.clone(),
-                method: self.text(name).into(),
+                method,
                 result,
             });
         }
@@ -554,12 +558,7 @@ impl<'a> File<'a> {
     fn signature(&mut self, method: String, ty: Node) {
         let result = self.ty(ty);
         if !result.is_empty() {
-            self.links.push(Link::JavaReturn {
-                blob: self.id,
-                owner: self.owner.clone(),
-                method,
-                result,
-            });
+            self.record_signature(method, result);
         }
     }
 
@@ -584,17 +583,43 @@ impl<'a> File<'a> {
     }
 
     fn sam(&mut self, node: Node, body: Node) {
-        // Inherited abstract methods require a separate interface merge.
-        if node
-            .named_children(&mut node.walk())
-            .any(|c| c.kind() == "extends_interfaces")
-        {
-            return;
-        }
         let mut cursor = body.walk();
         let mut methods = body.named_children(&mut cursor).filter(|m| {
             m.kind() == "method_declaration" && m.child_by_field_name("body").is_none()
         });
+        // Only forward through a single parent without additional abstract methods.
+        if let Some(ext) = node
+            .named_children(&mut node.walk())
+            .find(|c| c.kind() == "extends_interfaces")
+        {
+            if methods.next().is_some() {
+                return;
+            }
+            let Some(list) = ext
+                .named_children(&mut ext.walk())
+                .find(|n| n.kind() == "type_list")
+            else {
+                return;
+            };
+            let mut cursor = list.walk();
+            let mut parents = list.named_children(&mut cursor).filter(|n| !n.is_extra());
+            let Some(parent) = parents.next() else { return };
+            if parents.next().is_some() {
+                return;
+            }
+            self.signature("%sam:parent".into(), parent);
+            for method in body.named_children(&mut body.walk()) {
+                if method.kind() == "method_declaration"
+                    && modifier(method, "default")
+                    && let Some(id) = method.child_by_field_name("name")
+                    && let Some(params) = method.child_by_field_name("parameters")
+                {
+                    let arity = Self::parameters_of(params).len();
+                    self.record_signature(format!("%sam:default:{arity}"), self.text(id).into());
+                }
+            }
+            return;
+        }
         let Some(m) = methods.next() else { return };
         if methods.next().is_some() || m.child_by_field_name("type_parameters").is_some() {
             return;
@@ -602,10 +627,10 @@ impl<'a> File<'a> {
         let Some(params) = m.child_by_field_name("parameters") else {
             return;
         };
-        let args: Vec<_> = params
-            .named_children(&mut params.walk())
-            .filter(|p| !p.is_extra())
-            .collect();
+        let args = Self::parameters_of(params);
+        if let Some(id) = m.child_by_field_name("name") {
+            self.record_signature(format!("%sam:name:{}", args.len()), self.text(id).into());
+        }
         for (i, arg) in args.iter().enumerate() {
             if arg.kind() == "formal_parameter"
                 && let Some(t) = arg.child_by_field_name("type")
@@ -615,41 +640,45 @@ impl<'a> File<'a> {
         }
     }
 
-    // Record the parameter type without guessing whether it is a functional
-    // interface. That declaration can live in another blob or change independently.
-    fn single_argument(&mut self, name: Node, params: Node) {
-        let mut cursor = params.walk();
-        let mut args = params.named_children(&mut cursor).filter(|a| !a.is_extra());
-        let Some(arg) = args.next() else { return };
-        if args.next().is_none()
-            && arg.kind() == "formal_parameter"
-            && arg.child_by_field_name("dimensions").is_none()
-            && let Some(ty) = arg.child_by_field_name("type")
-            && matches!(
-                ty.kind(),
-                "type_identifier" | "generic_type" | "scoped_type_identifier"
-            )
-        {
-            self.signature(format!("%arg:{}", self.text(name)), ty);
+    fn parameters_of(params: Node<'_>) -> Vec<Node<'_>> {
+        params
+            .named_children(&mut params.walk())
+            .filter(|p| !p.is_extra() && p.kind() != "receiver_parameter")
+            .collect()
+    }
+
+    // Keep positions even for primitive arguments. The functional interface
+    // may be declared in another blob or change in a later revision.
+    fn argument_types(&mut self, name: Node, params: Node) {
+        let args = Self::parameters_of(params);
+        if args.iter().any(|p| p.kind() != "formal_parameter") {
+            return;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            if arg.child_by_field_name("dimensions").is_none()
+                && let Some(ty) = arg.child_by_field_name("type")
+                && matches!(
+                    ty.kind(),
+                    "type_identifier" | "generic_type" | "scoped_type_identifier"
+                )
+            {
+                self.signature(format!("%arg:{}:{}:{i}", self.text(name), args.len()), ty);
+            }
         }
     }
 
     fn lambda_target(&self, lambda: Node) -> Option<String> {
+        let mut expr = lambda;
         let mut parent = lambda.parent()?;
         while parent.kind() == "parenthesized_expression" {
+            expr = parent;
             parent = parent.parent()?;
         }
         let decl = match parent.kind() {
             "cast_expression" => parent,
             "argument_list" => {
-                if parent
-                    .named_children(&mut parent.walk())
-                    .filter(|a| !a.is_extra())
-                    .count()
-                    != 1
-                {
-                    return None;
-                }
+                let args = Self::parameters_of(parent);
+                let i = args.iter().position(|n| *n == expr)?;
                 let call = parent.parent()?;
                 if call.kind() != "method_invocation" {
                     return None;
@@ -659,7 +688,11 @@ impl<'a> File<'a> {
                 if owner.is_empty() || owner.matches('#').count() + 2 > MAX_RECEIVER_STEPS {
                     return None;
                 }
-                return Some(format!("{owner}#%arg:{}", self.text(name)));
+                return Some(format!(
+                    "{owner}#%arg:{}:{}:{i}",
+                    self.text(name),
+                    args.len()
+                ));
             }
             "variable_declarator" => parent.parent()?,
             "return_statement" => loop {
@@ -851,7 +884,7 @@ impl<'a> File<'a> {
                             .unwrap_or_default();
                         let params = field("parameters")
                             .map(|p| {
-                                self.single_argument(name, p);
+                                self.argument_types(name, p);
                                 self.shape(p, true)
                             })
                             .unwrap_or_default();

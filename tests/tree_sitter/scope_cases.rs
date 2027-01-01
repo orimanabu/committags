@@ -4230,7 +4230,7 @@ class Call {
             c.check(
                 "ref",
                 "p.B.run",
-                "Call.java:5\nCall.java:7\nCall.java:10\nCall.java:11\n",
+                "Call.java:5\nCall.java:7\nCall.java:9\nCall.java:10\nCall.java:11\n",
             );
         },
     );
@@ -4275,6 +4275,121 @@ class Api {{ static void accept(Op<{ty}> op){{}} }}"
                     cli(root, z, &["ref", "p.A.run", "--rev", "HEAD~1"]).0,
                     "Use.java:6\n"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn java_lambda_argument_slots_respect_arity_and_ambiguity() {
+    fixture(
+        &[(
+            "Calls.java",
+            r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+interface Visit<T> { void go(T x); }
+interface Other { void go(B x); }
+class Calls {
+    void pair(Visit<A> left, Other right){}
+    void pair(Other only){}
+    void pair(int n, Other right, String label){}
+    void ambiguous(int n, Visit<A> x){}
+    void ambiguous(String s, Other x){}
+    void many(Visit<A> x, String... args){}
+    void use(){
+        pair(x -> x.run(),
+            /* second */ (y -> y.run()));
+        pair(x -> x.run());
+        pair(1, x -> x.run(), "label");
+        ambiguous(1, x -> x.run());
+        many(x -> x.run(), "label");
+    }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "p.A.run", "Calls.java:14\n");
+            c.check(
+                "ref",
+                "p.B.run",
+                "Calls.java:15\nCalls.java:16\nCalls.java:17\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn java_inherited_sam_rejects_default_overrides_multiple_parents_and_cycles() {
+    fixture(
+        &[(
+            "Types.java",
+            r#"package p;
+class Item { void run(){} }
+interface Parent<T> { void accept(T x); }
+interface Intermediate<T> extends Parent<T> { default void helper(T x){} }
+interface Good extends Intermediate<Item> { default void accept(){} }
+interface Replaced extends Parent<Item> { default void accept(Item x){} }
+interface Indirect extends Replaced {}
+interface Extra extends Parent<Item> { void another(); }
+interface Mixed extends Parent<Item>, Runnable {}
+interface Loop extends Cycle {}
+interface Cycle extends Loop {}
+class Use {
+    Good ok = x -> x.run();
+    Replaced bad = x -> x.run();
+    Indirect badToo = x -> x.run();
+    Extra extra = x -> x.run();
+    Mixed multiple = x -> x.run();
+    Loop loop = x -> x.run();
+    void call(int n, Good visit){}
+    void test(){ call(1, x -> x.run()); }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "p.Item.run", "Types.java:13\nTypes.java:20\n");
+        },
+    );
+}
+
+#[test]
+fn java_inherited_sam_tracks_parent_only_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+interface Child extends Parent { default void apply(A a){} }
+class Use {
+    void visit(String key, Child c){}
+    void f(){ visit("key", x -> x.run()); }
+    Child field = x -> x.run();
+}
+"#,
+    )
+    .unwrap();
+    for (ty, name) in [("A", "accept"), ("B", "accept"), ("A", "apply")] {
+        fs::write(
+            root.join("Parent.java"),
+            format!("package p; interface Parent {{ void {name}({ty} value); }}"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let query = |k: &str, rev: &str| cli(root, z, &["ref", k, "--rev", rev]).0;
+            let hits = "Use.java:7\nUse.java:8\n";
+            assert_eq!(
+                query(&format!("p.{ty}.run"), "HEAD"),
+                if name == "apply" { "" } else { hits }
+            );
+            if name == "apply" {
+                assert_eq!(query("p.B.run", "HEAD"), "");
+                assert_eq!(query("p.B.run", "HEAD~1"), hits);
+                assert_eq!(query("p.A.run", "HEAD~2"), hits);
             }
         }
     }

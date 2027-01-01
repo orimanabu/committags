@@ -149,12 +149,44 @@ impl Resolver<'_> {
         Ok(results)
     }
 
+    // Resolve forwarding at query time so editing only a parent interface
+    // changes the inferred type without reindexing unchanged descendants.
+    fn sam_types(&self, target: &str, sam: &str) -> Result<HashSet<String>> {
+        let Some((arity, _)) = sam.strip_prefix("%sam:").and_then(|s| s.split_once(':')) else {
+            return Ok(HashSet::new());
+        };
+        let mut current = target.to_owned();
+        let mut seen = HashSet::new();
+        let mut defaults = HashSet::new();
+        while seen.len() < 64 && seen.insert(erased(&current).to_owned()) {
+            let lookup = |key: &str| self.returns(&current, key, &mut HashSet::new(), 0, false);
+            let types = lookup(sam)?;
+            if !types.is_empty() {
+                // Conservatively reject a possible override of the same name
+                // and arity, even when the erased parameter types may differ.
+                if !defaults.is_empty()
+                    && !defaults.is_disjoint(&lookup(&format!("%sam:name:{arity}"))?)
+                {
+                    return Ok(HashSet::new());
+                }
+                return Ok(types);
+            }
+            let parents = lookup("%sam:parent")?;
+            if parents.len() != 1 {
+                break;
+            }
+            defaults.extend(lookup(&format!("%sam:default:{arity}"))?);
+            current = parents.into_iter().next().unwrap();
+        }
+        Ok(HashSet::new())
+    }
+
     // Ignore non-functional overloads (e.g. source(String)), but never choose
     // between two indexed functional interfaces of the same lambda arity.
     fn lambda_parameter(&self, targets: HashSet<String>, sam: &str) -> Result<Option<String>> {
         let mut found = None;
         for target in targets {
-            let types = self.returns(&target, sam, &mut HashSet::new(), 0, false)?;
+            let types = self.sam_types(&target, sam)?;
             if types.is_empty() {
                 continue;
             }
@@ -195,8 +227,11 @@ impl Resolver<'_> {
             let step = match cache.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let results =
-                        self.returns(&e.key().0, method, &mut HashSet::new(), 0, false)?;
+                    let results = if method.starts_with("%sam:") {
+                        self.sam_types(&current, method)?
+                    } else {
+                        self.returns(&current, method, &mut HashSet::new(), 0, false)?
+                    };
                     // Type.Member can also name a nested type. Prefer a declared field.
                     let result = if let Some(sam) = sam {
                         self.lambda_parameter(results, sam)?
