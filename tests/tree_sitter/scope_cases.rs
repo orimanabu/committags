@@ -7067,3 +7067,52 @@ void run() { api::make().build().use(); }
         },
     );
 }
+
+#[test]
+fn cpp_frequent_member_prefetch_respects_scopes_and_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cc")), "// empty").unwrap();
+    }
+    let mut calls = String::from("#include \"types.hpp\"\n");
+    let mut types =
+        String::from("namespace api { struct A { void size() {} }; struct B { void size() {} };\n");
+    for i in 0..32 {
+        types.push_str(&format!("struct Item{i} : A {{}}; Item{i} make{i}();\n"));
+        calls.push_str(&format!(
+            "void f{i}(api::Item{i} v) {{ v.size(); api::make{i}().size(); }}\n"
+        ));
+    }
+    types.push('}');
+    fs::write(root.join("call.cc"), calls).unwrap();
+    let expected = (2..=33)
+        .map(|i| format!("call.cc:{i}\n"))
+        .collect::<String>();
+    for (current, other) in [("A", "B"), ("B", "A")] {
+        fs::write(
+            root.join("types.hpp"),
+            types.replace(": A", &format!(": {current}")),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (out, log) = cli(
+                root,
+                z,
+                &["ref", &format!("api::{current}::size"), "--cpp-diagnostics"],
+            );
+            assert_eq!(out, expected);
+            assert!(log.contains("cpp_candidate_sites=64 "), "{log}");
+            assert_eq!(cli(root, z, &["ref", &format!("api::{other}::size")]).0, "");
+            if current == "B" {
+                cli(root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(root, z, &["ref", "api::A::size", "--rev", "HEAD~1"]).0,
+                    expected
+                );
+            }
+        }
+    }
+}

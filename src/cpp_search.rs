@@ -265,29 +265,35 @@ pub(crate) fn compress(
     Ok(())
 }
 
+fn compressed_records(
+    search: &Search,
+    keys: &[String],
+    mut read: impl FnMut(&str, i64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut active = search.db.prepare_cached(&format!(
+        "{LAYERS}, t(blob) AS (VALUES(?2))
+             SELECT EXISTS(SELECT 1 FROM layers CROSS JOIN t CROSS JOIN files f WHERE 1 {ACTIVE})"
+    ))?;
+    let mut buf = Vec::new();
+    crate::blocks::lookup_many(search.db, keys, |symbol, blob, _, data| {
+        if active.query_row(params![search.id, blob], |r| r.get::<_, bool>(0))? {
+            buf.clear();
+            buf.extend(data.iter().map(|&b| if b == 255 { 0 } else { b }));
+            read(&symbol[INTERNAL.len_utf8()..], blob, &buf)?;
+        }
+        Ok(())
+    })
+}
+
 fn records(
     search: &Search,
     key: &str,
     mut read: impl FnMut(i64, &[u8]) -> Result<()>,
 ) -> Result<()> {
     if search.compressed {
-        let mut active = search.db.prepare_cached(&format!(
-            "{LAYERS}, t(blob) AS (VALUES(?2))
-             SELECT EXISTS(SELECT 1 FROM layers CROSS JOIN t CROSS JOIN files f WHERE 1 {ACTIVE})"
-        ))?;
-        let mut buf = Vec::new();
-        return crate::blocks::lookup_many(
-            search.db,
-            &[format!("{INTERNAL}{key}")],
-            |_, blob, _, data| {
-                if active.query_row(params![search.id, blob], |r| r.get::<_, bool>(0))? {
-                    buf.clear();
-                    buf.extend(data.iter().map(|&b| if b == 255 { 0 } else { b }));
-                    read(blob, &buf)?;
-                }
-                Ok(())
-            },
-        );
+        return compressed_records(search, &[format!("{INTERNAL}{key}")], |_, blob, data| {
+            read(blob, data)
+        });
     }
     let mut stmt = search.db.prepare_cached(&format!(
         "{LAYERS} SELECT t.blob,t.data FROM deferred t WHERE t.symbol=?2
@@ -436,8 +442,8 @@ pub(super) fn references(search: &Search, name: &str) -> Result<crate::Hits> {
     }
     if search.cpp_diagnostics {
         eprintln!(
-            "cpp_include_cutoffs={} cpp_alias_skipped={skipped} cpp_base_cutoffs={} cpp_base_cycles={}",
-            graph.cutoffs, resolver.base_cutoffs, resolver.base_cycles
+            "cpp_candidate_sites={} cpp_include_cutoffs={} cpp_alias_skipped={skipped} cpp_base_cutoffs={} cpp_base_cycles={}",
+            resolver.candidate_lines, graph.cutoffs, resolver.base_cutoffs, resolver.base_cycles
         );
     }
     for (blob, receiver, rows) in field_calls {

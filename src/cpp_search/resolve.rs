@@ -47,27 +47,124 @@ type Relations = BTreeMap<String, BTreeSet<String>>;
 #[derive(Default)]
 pub(super) struct Resolver {
     names: BTreeMap<String, Relations>,
+    pub(super) candidate_lines: usize,
     pub(super) base_cycles: usize,
     pub(super) base_cutoffs: usize,
 }
 
 impl Resolver {
+    fn collect(
+        search: &Search,
+        key: &str,
+        entries: &mut Relations,
+        blob: i64,
+        mut data: &[u8],
+    ) -> Result<()> {
+        let mut cache = None;
+        while !data.is_empty() {
+            let scope = expand(search, blob, &mut cache, text(&mut data)?)?;
+            let ty = if key.starts_with("Ct") {
+                ""
+            } else {
+                text(&mut data)?
+            };
+            entries.entry(scope.into()).or_default().insert(ty.into());
+        }
+        Ok(())
+    }
+
     fn load(&mut self, search: &Search, kind: char, name: &str) -> Result<&Relations> {
         let key = format!("C{kind}{name}");
         if !self.names.contains_key(&key) {
             let mut entries = Relations::new();
-            records(search, &key, |blob, mut data| {
-                let mut cache = None;
-                while !data.is_empty() {
-                    let scope = expand(search, blob, &mut cache, text(&mut data)?)?;
-                    let ty = if kind == 't' { "" } else { text(&mut data)? };
-                    entries.entry(scope.into()).or_default().insert(ty.into());
-                }
-                Ok(())
+            records(search, &key, |blob, data| {
+                Self::collect(search, &key, &mut entries, blob, data)
             })?;
             self.names.insert(key.clone(), entries);
         }
         Ok(&self.names[&key])
+    }
+
+    // Common members can have hundreds of unrelated receiver types. Probe
+    // their exact keys together so a shared block is decompressed only once.
+    fn prefetch(&mut self, search: &Search, mut keys: BTreeSet<String>) -> Result<()> {
+        // For a small set the extra range scan can outweigh the savings.
+        const MIN_KEYS: usize = 12;
+        keys.retain(|key| !self.names.contains_key(key));
+        if keys.len() < MIN_KEYS {
+            return Ok(());
+        }
+        let keys: Vec<_> = keys
+            .into_iter()
+            .map(|key| {
+                let symbol = format!("{}{key}", super::INTERNAL);
+                // Cache negative results too.
+                self.names.entry(key).or_default();
+                symbol
+            })
+            .collect();
+        super::compressed_records(search, &keys, |key, blob, data| {
+            Self::collect(
+                search,
+                key,
+                self.names
+                    .get_mut(key)
+                    .context("unexpected C++ prefetch key")?,
+                blob,
+                data,
+            )
+        })
+    }
+
+    fn candidates(
+        &mut self,
+        search: &Search,
+        member: &str,
+        declared: &BTreeSet<String>,
+        mut read: impl FnMut(i64, &[u8], &mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let key = format!("C?{member}");
+        if !search.compressed {
+            return records(search, &key, |blob, data| read(blob, data, self));
+        }
+        // Limit staging by raw payload size, allowing one oversized blob.
+        const BATCH_BYTES: usize = 512 * 1024;
+        let mut bytes = 0;
+        let mut buffered = Vec::new();
+        let mut keys = BTreeSet::new();
+        records(search, &key, |blob, mut data| {
+            bytes += data.len();
+            buffered.push((blob, data.to_vec()));
+            while !data.is_empty() {
+                let scope = text(&mut data)?;
+                let receiver = text(&mut data)?;
+                field(&mut data)?;
+                if receiver.is_empty() {
+                    if !declared.contains(scope) {
+                        keys.insert(format!("Cb{}", split(scope).1));
+                    }
+                } else if let Some((factory, _)) = receiver.split_once("()") {
+                    keys.insert(format!("Cr{}", split(factory).1));
+                } else if !receiver.starts_with('.') {
+                    let short = split(receiver).1;
+                    keys.insert(format!("Ct{short}"));
+                    keys.insert(format!("Cb{short}"));
+                }
+            }
+            if bytes >= BATCH_BYTES {
+                self.prefetch(search, std::mem::take(&mut keys))?;
+                for (id, buf) in buffered.drain(..) {
+                    read(id, &buf, self)?;
+                }
+                bytes = 0;
+            }
+            Ok(())
+        })?;
+        self.prefetch(search, keys)?;
+        for (blob, data) in buffered {
+            read(blob, &data, self)?;
+        }
+        Ok(())
     }
 
     fn resolve(
@@ -239,13 +336,16 @@ pub(super) fn calls(
     }
 
     let mut hits = vec![];
-    records(search, &format!("C?{member}"), |blob, mut data| {
+    resolver.candidates(search, member, &declared, |blob, mut data, resolver| {
         let mut found = vec![];
         let mut cache = None;
         while !data.is_empty() {
             let scope = expand(search, blob, &mut cache, text(&mut data)?)?;
             let receiver = text(&mut data)?;
             let rows = text(&mut data)?;
+            if search.cpp_diagnostics {
+                resolver.candidate_lines += rows.split(',').count();
+            }
             // Delay field matching until reverse aliases are known. This uses
             // the same member lookup for every possible field receiver.
             if receiver.starts_with('.') {
