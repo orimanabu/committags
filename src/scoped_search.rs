@@ -6,6 +6,7 @@ use rusqlite::{Connection, params};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
+    rc::Rc,
 };
 
 struct Imports<'a> {
@@ -133,7 +134,11 @@ struct Resolver<'a> {
     suffix: &'a str,
     sites: rusqlite::CachedStatement<'a>,
     reader: dictionary::Reader,
-    stars: Vec<Edge>,
+    stars: Rc<[Edge]>,
+    star_indices: HashMap<PathBuf, Vec<usize>>,
+    barrels: HashMap<PathBuf, Vec<usize>>,
+    forward: HashMap<String, Rc<[Edge]>>,
+    default_indices: HashMap<PathBuf, Vec<usize>>,
     definitions: HashMap<Item, Vec<u32>>,
     loaded: HashSet<String>,
     visited: HashSet<(Item, String, String)>,
@@ -157,6 +162,26 @@ impl Resolver<'_> {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Many wildcard paths revisit the same name. Cache only snapshot
+    // data, since the set of visited paths varies between traversals.
+    fn forward_edges(&mut self, name: &str) -> Result<Rc<[Edge]>> {
+        if let Some(edges) = self.forward.get(name) {
+            return Ok(Rc::clone(edges));
+        }
+        let edges: Rc<[Edge]> = self.edges(name, false)?.into();
+        // Every default export shares a name, even across unrelated modules.
+        if name == "default" {
+            for (i, edge) in edges.iter().enumerate() {
+                self.default_indices
+                    .entry(edge.file.clone())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        self.forward.insert(name.into(), Rc::clone(&edges));
+        Ok(edges)
     }
 
     fn inherited(&self) -> bool {
@@ -214,7 +239,26 @@ impl Resolver<'_> {
             }
         }
         let mut explicit = HashSet::new();
-        for edge in self.edges(name, false)? {
+        let forward = self.forward_edges(name)?;
+        let candidates = || {
+            file.into_iter()
+                .chain(paths.iter().flatten().map(PathBuf::as_path))
+        };
+        let restricted = file.is_some() || from.is_some();
+        let mut selected = Vec::new();
+        let all = if name == "default" && restricted {
+            for path in candidates() {
+                if let Some(group) = self.default_indices.get(path) {
+                    selected.extend_from_slice(group);
+                }
+            }
+            selected.sort_unstable();
+            selected.dedup();
+            &[][..]
+        } else {
+            forward.as_ref()
+        };
+        for edge in all.iter().chain(selected.into_iter().map(|i| &forward[i])) {
             // An unrestricted lookup already includes every file with this name.
             if file.is_none() && from.is_none() && edge.target == name {
                 continue;
@@ -234,17 +278,50 @@ impl Resolver<'_> {
             {
                 continue;
             }
-            found.extend(self.roots(&edge.target, None, Some(&edge), depth + 1)?);
+            found.extend(self.roots(&edge.target, None, Some(edge), depth + 1)?);
         }
-        if name != "default" && (file.is_some() || from.is_some()) {
-            let stars: Vec<_> = self
-                .stars
-                .iter()
-                .filter(|e| matches(&e.file) && !explicit.contains(&e.file))
-                .cloned()
-                .collect();
+        if name != "default"
+            && restricted
+            && candidates().any(|p| self.star_indices.contains_key(p))
+        {
+            // Only the candidate modules can contribute wildcard exports.
+            // Keep the original edge order for cycle and ambiguity checks.
+            let mut indices = Vec::new();
+            if self.barrels.is_empty() {
+                // Forward lookups have no reverse path index yet.
+                for path in candidates() {
+                    if !explicit.contains(path)
+                        && let Some(group) = self.star_indices.get(path)
+                    {
+                        indices.extend_from_slice(group);
+                    }
+                }
+            } else {
+                // A wildcard can only lead to a declaration, an explicit
+                // edge for this name, or another wildcard. Include every
+                // such path so competing exports still cause ambiguity.
+                let candidates = self
+                    .definitions
+                    .keys()
+                    .filter(|i| i.name == name)
+                    .map(|i| &i.file)
+                    .chain(forward.iter().map(|e| &e.file))
+                    .chain(self.star_indices.keys());
+                for path in candidates {
+                    if let Some(group) = self.barrels.get(path) {
+                        indices.extend(group.iter().copied().filter(|&i| {
+                            let path = &self.stars[i].file;
+                            matches(path) && !explicit.contains(path)
+                        }));
+                    }
+                }
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            let stars = Rc::clone(&self.stars);
             let mut via_star = HashSet::new();
-            for edge in stars {
+            for index in indices {
+                let edge = &stars[index];
                 let here = Item {
                     file: edge.file.clone(),
                     name: name.into(),
@@ -256,7 +333,7 @@ impl Resolver<'_> {
                 {
                     continue;
                 }
-                via_star.extend(self.roots(name, None, Some(&edge), depth + 1)?);
+                via_star.extend(self.roots(name, None, Some(edge), depth + 1)?);
             }
             if via_star.len() == 1 {
                 found.extend(via_star);
@@ -268,11 +345,9 @@ impl Resolver<'_> {
     fn references(&mut self, roots: HashSet<Item>) -> Result<Hits> {
         let mut hits = Vec::new();
         // Expand wildcard paths once, even when a base class has thousands of descendants.
-        let mut barrels: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
-        let stars = self.stars.clone();
-        for edge in &stars {
+        for (index, edge) in self.stars.iter().enumerate() {
             self.imports.resolves(&edge.file, &edge.source, |path| {
-                barrels.entry(path.to_owned()).or_default().push(&edge.file);
+                self.barrels.entry(path.to_owned()).or_default().push(index);
                 false
             })?;
         }
@@ -314,10 +389,10 @@ impl Resolver<'_> {
             }
             if name != "default" {
                 for path in &files {
-                    for &barrel in barrels.get(path).into_iter().flatten() {
+                    for &index in self.barrels.get(path).into_iter().flatten() {
                         next.push((
                             Item {
-                                file: barrel.clone(),
+                                file: self.stars[index].file.clone(),
                                 name: name.clone(),
                             },
                             true,
@@ -384,12 +459,23 @@ pub fn search(db: &Connection, id: i64, symbol: &str, def: bool) -> Result<Hits>
         suffix,
         sites,
         reader: dictionary::Reader::default(),
-        stars: vec![],
+        stars: Rc::default(),
+        star_indices: HashMap::new(),
+        barrels: HashMap::new(),
+        forward: HashMap::new(),
+        default_indices: HashMap::new(),
         definitions: HashMap::new(),
         loaded: HashSet::new(),
         visited: HashSet::new(),
     };
-    resolver.stars = resolver.edges("*", true)?;
+    resolver.stars = resolver.edges("*", true)?.into();
+    for (index, edge) in resolver.stars.iter().enumerate() {
+        resolver
+            .star_indices
+            .entry(edge.file.clone())
+            .or_default()
+            .push(index);
+    }
     let roots = resolver.roots(name, file, None, 0)?;
     if roots.is_empty() {
         return Ok(Vec::new());

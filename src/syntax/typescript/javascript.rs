@@ -109,21 +109,28 @@ impl<'a> Visitor<'a> {
         if self.js_constants.is_empty() {
             return;
         }
+        Self::binding_names(pattern, |n| {
+            let name = self.text(n);
+            if self.js_constants.contains_key(name) {
+                self.bindings.push((name, None));
+            }
+        });
+    }
+
+    fn binding_names(pattern: Node, mut visit: impl FnMut(Node)) {
         let mut pending = vec![pattern];
         while let Some(n) = pending.pop() {
             match n.kind() {
                 "identifier" | "shorthand_property_identifier_pattern" => {
-                    let name = self.text(n);
-                    if self.js_constants.contains_key(name) {
-                        self.bindings.push((name, None));
-                    }
+                    visit(n);
                 }
                 "variable_declarator" => pending.extend(n.child_by_field_name("name")),
                 "pair_pattern" => pending.extend(n.child_by_field_name("value")),
                 "assignment_pattern" | "object_assignment_pattern" => {
                     pending.extend(n.child_by_field_name("left"));
                 }
-                "array_pattern"
+                "formal_parameters"
+                | "array_pattern"
                 | "object_pattern"
                 | "rest_pattern"
                 | "lexical_declaration"
@@ -181,7 +188,22 @@ impl<'a> Visitor<'a> {
 
     // Only inspect direct statements. A nested function may have a
     // different receiver, and conditional initializers may disagree.
-    pub(super) fn constructor_fields(&mut self, body: Node) {
+    pub(super) fn constructor_fields(&mut self, body: Node, params: Node) {
+        let mut locals = std::collections::HashSet::new();
+        let mut hide = |n: Node| {
+            locals.insert(self.text(n));
+        };
+        Self::binding_names(params, &mut hide);
+        for stmt in body.named_children(&mut body.walk()) {
+            if matches!(stmt.kind(), "function_declaration" | "class_declaration") {
+                if let Some(name) = stmt.child_by_field_name("name") {
+                    hide(name);
+                }
+            } else if matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
+                Self::binding_names(stmt, &mut hide);
+            }
+        }
+        let mut inferred = std::collections::HashMap::new();
         for stmt in body.named_children(&mut body.walk()) {
             if stmt.kind() != "expression_statement" {
                 continue;
@@ -198,6 +220,26 @@ impl<'a> Visitor<'a> {
                         && let Some(name) = left.child_by_field_name("property")
                     {
                         self.documented_field(stmt, name);
+                        if name.kind() != "property_identifier" {
+                            continue;
+                        }
+                        // A second write or an unsupported explicit annotation
+                        // makes the initializer alone insufficient evidence.
+                        let ty = expr
+                            .child_by_field_name("right")
+                            .filter(|v| v.kind() == "new_expression")
+                            .and_then(|v| v.child_by_field_name("constructor"))
+                            .filter(|c| c.kind() == "identifier" && !locals.contains(self.text(*c)))
+                            .filter(|_| {
+                                !self.doc(stmt).is_some_and(|doc| {
+                                    annotations(doc).any(|(tag, _, _)| tag == "type")
+                                })
+                            })
+                            .and_then(|c| self.binding(self.text(c)));
+                        inferred
+                            .entry(self.text(name))
+                            .and_modify(|t| *t = None)
+                            .or_insert(ty);
                     }
                 }
                 "call_expression"
@@ -221,6 +263,11 @@ impl<'a> Visitor<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (name, ty) in inferred {
+            if let Some(ty) = ty {
+                self.fields.entry(name).or_insert(ty);
             }
         }
     }

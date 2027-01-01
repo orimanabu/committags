@@ -272,6 +272,21 @@ impl<'a> Visitor<'a> {
             }
             return;
         }
+        // A separately exported class is also reachable through a default import.
+        if self.js
+            && let Some(value) = node.child_by_field_name("value")
+            && value.kind() == "identifier"
+            && node
+                .children(&mut node.walk())
+                .any(|n| n.kind() == "default")
+            && let Some(target) = self.binding(self.text(value))
+            && target.steps.is_empty()
+            && target.name == self.text(value)
+            && target.source.is_empty()
+        {
+            self.edges.push(("default".into(), target, false));
+            return;
+        }
         let source = node
             .child_by_field_name("source")
             .map(|s| self.text(s).trim_matches(['\'', '"']));
@@ -612,7 +627,7 @@ impl<'a> Visitor<'a> {
                 if self.js
                     && let Some(block) = item.child_by_field_name("body")
                 {
-                    self.constructor_fields(block);
+                    self.constructor_fields(block, params);
                     continue;
                 }
                 for p in params.named_children(&mut params.walk()) {

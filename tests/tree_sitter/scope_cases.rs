@@ -5326,3 +5326,114 @@ class Other { work() { this.job.run(); } }
         },
     );
 }
+
+#[test]
+fn javascript_constructor_initializers_respect_annotations_and_scopes() {
+    fixture(
+        &[
+            ("api.js", "export class Job { run() {} }\n"),
+            (
+                "use.js",
+                r#"import { Job as Task } from './api.js';
+class Other { run() {} }
+class Worker {
+    work() {
+        this.job.run();
+        this.manual.run();
+        this.changed.run();
+        this.conditional.run();
+        this.union.run();
+    }
+    constructor() {
+        this.job = new Task();
+        /** @type {Other} */
+        this.manual = new Task();
+        this.changed = new Task();
+        this.changed = new Other();
+        if (true) this.conditional = new Task();
+        /** @type {Other|Task} */
+        this.union = new Task();
+        this.job.run();
+    }
+}
+class Shadow {
+    constructor({Task}) { this.job = new Task(); }
+    work() { this.job.run(); }
+}
+class Local {
+    constructor() { const Task = Other; this.job = new Task(); }
+    work() { this.job.run(); }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "api.js#Job.run", "use.js:5\nuse.js:20\n");
+            c.check("ref", "use.js#Other.run", "use.js:6\n");
+        },
+    );
+}
+
+#[test]
+fn javascript_wildcard_paths_distinguish_inheritance_overrides_and_ambiguity() {
+    fixture(
+        &[
+            ("base.js", "export class Base { run() {} }\n"),
+            (
+                "left.js",
+                "import {Base} from './base.js';\nexport class Child extends Base {}\n",
+            ),
+            ("right.js", "export class Child { run() {} }\n"),
+            (
+                "all.js",
+                "export * from './left.js';\nexport * from './right.js';\n",
+            ),
+            (
+                "chosen.js",
+                "export * from './right.js';\nexport {Child} from './left.js';\n",
+            ),
+            ("barrel.js", "export * from './chosen.js';\n"),
+            (
+                "use.js",
+                r#"import { Child as Ambiguous } from './all.js';
+import { Child as Good } from './barrel.js';
+import { Child } from './right.js';
+new Ambiguous().run();
+new Good().run();
+new Child().run();
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "all.js#Child.run", "");
+            c.check("def", "barrel.js#Child.run", "base.js:1\n");
+            c.check("ref", "base.js#Base.run", "use.js:5\n");
+            c.check("ref", "right.js#Child.run", "use.js:6\n");
+        },
+    );
+}
+
+#[test]
+fn javascript_constructor_field_follows_separate_default_export() {
+    fixture(
+        &[
+            (
+                "timer.js",
+                "class Timer { update() {} }\nexport default Timer;\n",
+            ),
+            (
+                "other.js",
+                "class Timer { update() {} }\nexport default Timer;\n",
+            ),
+            (
+                "audio.js",
+                "import Clock from './timer.js';\nclass Listener {\n constructor() { this.clock = new Clock(); }\n tick() { this.clock.update(); }\n}\n",
+            ),
+        ],
+        |c| {
+            c.check("ref", "timer.js#Timer.update", "audio.js:4\n");
+            c.check("ref", "other.js#Timer.update", "");
+            c.check("def", "timer.js#default.update", "timer.js:1\n");
+        },
+    );
+}

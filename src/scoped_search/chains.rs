@@ -1,6 +1,6 @@
 //! Follow annotated TypeScript and Python results in the active snapshot. Only caller
 //! sites ending in the requested member need to be evaluated.
-use super::{Edge, Item, Resolver};
+use super::{Item, Resolver};
 use crate::{
     Hits, lines,
     type_resolution::{INTERNAL, arguments, base, instantiate, substitute},
@@ -57,8 +57,6 @@ fn parts(atom: &str) -> (&str, &str) {
 struct Chains {
     names: Names,
     sites: HashMap<String, HashMap<PathBuf, Vec<String>>>,
-    edges: HashMap<String, Vec<Edge>>,
-    stars: HashMap<PathBuf, Vec<Edge>>,
     steps: HashMap<(String, String), Vec<String>>,
 }
 
@@ -129,13 +127,10 @@ impl Chains {
                 if self.sites[&symbol].contains_key(&file) {
                     continue;
                 }
-                if !self.edges.contains_key(name) {
-                    self.edges.insert(name.into(), r.edges(name, false)?);
-                }
                 let parent_key = format!("{INTERNAL}P{name}");
                 self.load(r, &parent_key)?;
                 let mut explicit = false;
-                for edge in self.edges[name].iter().filter(|e| e.file == file) {
+                for edge in r.forward_edges(name)?.iter().filter(|e| e.file == file) {
                     explicit = true;
                     let mut target = edge.target.clone();
                     if !edge.source.is_empty() {
@@ -162,9 +157,10 @@ impl Chains {
                 }
                 if !explicit
                     && name != "default"
-                    && let Some(stars) = self.stars.get(&file)
+                    && let Some(stars) = r.star_indices.get(&file)
                 {
-                    for edge in stars {
+                    for &index in stars {
+                        let edge = &r.stars[index];
                         let target = self.names.bind(&file, &format!("{name}|{}", edge.source));
                         todo.push(format!("{target}{}", &ty[base(&ty).len()..]));
                     }
@@ -229,13 +225,6 @@ pub(super) fn references(r: &mut Resolver, targets: &HashSet<Item>, hits: &mut H
         false,
     )?;
     let mut chains = Chains::default();
-    for edge in &r.stars {
-        chains
-            .stars
-            .entry(edge.file.clone())
-            .or_default()
-            .push(edge.clone());
-    }
     // IDs include the declaring file and import source. Generic arguments
     // no longer affect matching once the final receiver has been resolved.
     let mut matches = HashMap::new();

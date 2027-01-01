@@ -134,3 +134,32 @@ Object3D.js:1116 の children[i].traverse() は Array<Object3D> と注釈され�
 3. JS9 は import されていない JSDoc 型名を一意に解決できる場合に補う。build/ の重複定義に注意する。
 4. JS10 は JSDoc の Union 型を扱う。CubeCamera.js の Renderer と WebGLRenderer の組は render 呼び出しが6行ある。src/ で縦棒を含む @param は462行。
 5. JS11 の別インスタンスのフィールドと JS12 の戻り値推論は検索時間と容量を見て判断する。JS13 の HTML 内スクリプト解析は後回しにする。new THREE.WebGLRenderer( を含むファイルは HTML 524件、JS 14件だった。
+
+## JS8 と JS7 の実装と評価（v46）
+
+### JS8 初期化式によるフィールド型推論
+
+コンストラクタ直下の `this.x = new Type(...)` で、単純な識別子 Type の束縛を使う。明示的な @type を優先し、コンストラクタ引数や直下のローカル変数が Type を隠す場合、同じプロパティに直下で複数回代入する場合、未対応の型注釈がある場合は初期化式から推定しない。別ファイルのクラスを既定 import して使うため、JS の独立した `export default ClassName;` もローカル宣言と結び付ける。条件分岐や後からの再代入を追う制御フロー解析は行わない。解析設定を v46 に更新した。
+
+[three.js 評価](javascript-three-v42.md) と同じ a4b7d83da1 の src/ から、タブ2段で始まる this.field = new Type( のうち、直前の空白を除いた文字列がブロックコメント末尾で終わらない行を選んだ。同じファイルの this.field.method( を Type.method の ref と照合した。修飾名・ファイル・行で重複を除いた137候補中、v45 は5件、初期化式のみの試作は21件、既定 export 対応後は93件が一致した。既存5件は維持。型名とクラスの同一性を人手で全件確認した正解率ではない。
+
+- AudioListener.js の179、183行で Timer.update と Timer.getDelta を検出した。
+- 未一致44件のうち33件は Map、WeakMap、AbortController。残る11件は Vector4 と ShaderNode。WebGLState.js:141 のような new Vector4().fromArray(...) は初期化式がメソッド呼び出しのため対象外。
+- 初回の cache stats は通常 5,033,984 → 5,046,272 bytes、zstd 3,768,320 → 3,809,280 bytes。ページ割り当ての変動を含む。
+
+### JS7 ワイルドカード再エクスポートの探索
+
+初期計測で EventDispatcher.dispatchEvent の探索約100 msのうち約93 msがワイルドカード経由の確認だった。検索ごとにファイル別に export * と default を索引化し、名前別の前方の辺を呼び出し列の解決と共有する。参照検索では逆引きを使い、宣言・明示的な辺・次のワイルドカードのいずれにも到達しない経路を省く。曖昧な公開と明示的な上書きを区別するため、競合する候補と元の辺の順序を維持する。DB に索引は追加しない。
+
+JS8 の同一データで JS7 前後の通常版と JS7 後の zstd 版を比較し、フィールドの候補と従来の12検索を合わせた77種類の ref の行集合が一致した。JS8 で既定 export が増えたため、以下は最終的な利用者への影響を測るための v45 と v46 の比較。通常版の構築済み DB に対し release CLI の起動順を交互に変え、各11回の中央値を記録した。負荷が変わるため別の測定回の絶対値とは直接比較しない。
+
+| ref | v45 ms | v46 ms |
+|---|---:|---:|
+| EventDispatcher.dispatchEvent | 151.90 | 52.52 |
+| BufferGeometry.setAttribute | 93.02 | 19.66 |
+| Material.dispose | 65.61 | 26.76 |
+| Object3D.traverse | 44.03 | 25.19 |
+| Vector3.copy | 17.31 | 16.07 |
+| Vector3.add | 37.68 | 40.80 |
+
+従来の12検索では Material.dispose が4行増え、ほかの11検索は変化なし。軽い検索では速度差の方向が一定しない。回帰テストは `cargo test javascript_constructor` と `cargo test javascript_wildcard` で実行できる。
