@@ -539,6 +539,12 @@ impl<'a> Visitor<'a, '_> {
                 }
             }
             "selector_expression" if depth < MAX_STEPS => {
+                if let Some(path) = self.path(n) {
+                    let (pkg, name) = path.split_once(GO)?;
+                    return name
+                        .starts_with(char::is_uppercase)
+                        .then(|| defer("", &format!("{pkg}{GO}!var:{name}"), &[]))?;
+                }
                 let owner = self.infer(n.child_by_field_name("operand")?, depth + 1)?;
                 let field = self.text(n.child_by_field_name("field")?);
                 self.returns.call(&owner, ".", &format!("%{field}"), &[])
@@ -577,7 +583,16 @@ impl<'a> Visitor<'a, '_> {
                     self.infer(value, 0)?
                 }
             }
-            "selector_expression" => self.ty(value).or_else(|| self.infer(value, 0))?,
+            "selector_expression" => {
+                // pkg.Name.Method can also be a method expression on a type.
+                let inferred = self.infer(value, 0)?;
+                if let Some(path) = self.path(value) {
+                    self.sites.record(&member(&inferred, ".", method), line);
+                    path
+                } else {
+                    inferred
+                }
+            }
             _ => self.infer(value, 0)?,
         };
         // Bare receivers in dot-importing files need the snapshot to identify their package.
@@ -643,9 +658,9 @@ impl<'a> Visitor<'a, '_> {
                 (self.text(*name), inferred)
             })
             .collect();
-        // Store explicit package types as zero-argument recipes. The snapshot
+        // Store package types or initializer recipes. The snapshot
         // supplies the package identity, including external test packages.
-        if n.kind() == "var_spec" && ty.is_some() {
+        if n.kind() == "var_spec" {
             let mut parent = n.parent();
             if parent.is_some_and(|p| p.kind() == "var_spec_list") {
                 parent = parent.and_then(|p| p.parent());

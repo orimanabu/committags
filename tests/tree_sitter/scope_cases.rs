@@ -2752,6 +2752,20 @@ func use(a A,b B,c C,d D,e E,f F,g G,h H,v Diamond){
             c.check("ref", "lib.Base.Run", "use.go:15\nuse.go:16\nuse.go:18\n");
             c.check("ref", "lib.Other.Run", "use.go:17\n");
             c.check("ref", "app.F.Run", "use.go:20\n");
+            // Fully qualified direct queries must preserve the same ambiguity rules.
+            c.check("def", "example.org/app/lib.Base.Run", "lib/base.go:3\n");
+            c.check(
+                "ref",
+                "example.org/app/lib.Base.Run",
+                "use.go:15\nuse.go:16\nuse.go:18\n",
+            );
+            c.check("ref", "example.org/app/lib.Other.Run", "use.go:17\n");
+            c.check("ref", "example.org/app.F.Run", "use.go:20\n");
+            c.check(
+                "ref",
+                "example.org/app.B.Run",
+                "use.go:15\nuse.go:16\nuse.go:18\n",
+            );
         },
     );
 }
@@ -3442,4 +3456,251 @@ fn go_dot_imported_factory_tracks_signature_only_changes() {
             }
         }
     }
+}
+
+#[test]
+fn go_embedded_dot_imports_follow_the_declaration_for_calls_and_results() {
+    fixture(
+        &[
+            ("go.mod", "module demo.org/app\n"),
+            (
+                "api/model.go",
+                r#"package api
+type Base struct{}
+type Result struct{}
+func (*Base) Open() Result { panic(0) }
+func (Result) Run(){}
+"#,
+            ),
+            (
+                "other/type.go",
+                "package other\ntype Base struct{}\nfunc (*Base) Open() {}\n",
+            ),
+            (
+                "wrap/type.go",
+                "package wrap\nimport . \"demo.org/app/api\"\ntype Wrapper struct{ *Base }\n",
+            ),
+            (
+                "wrap/ambiguous.go",
+                "package wrap\nimport . \"demo.org/app/api\"\nimport . \"demo.org/app/other\"\ntype Unknown struct{ *Base }\n",
+            ),
+            (
+                "use.go",
+                r#"package app
+import "demo.org/app/wrap"
+func use(w wrap.Wrapper, u wrap.Unknown) {
+    w.Open().Run()
+    u.Open().Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "wrap.Wrapper.Open", "api/model.go:4\n");
+            c.check("ref", "api.Base.Open", "use.go:4\n");
+            c.check("ref", "api.Result.Run", "use.go:4\n");
+            c.check("ref", "other.Base.Open", "");
+        },
+    );
+}
+
+#[test]
+fn go_imported_package_variables_follow_initializers_and_stop_at_cycles() {
+    fixture(
+        &[
+            ("go.mod", "module demo.org/app\n"),
+            (
+                "api/model.go",
+                r#"package api
+type Item struct{}
+func (Item) Run(){}
+func (Item) Next() Item { panic(0) }
+func New() *Item { panic(0) }
+func Pair() (Item, error) { panic(0) }
+"#,
+            ),
+            (
+                "config/main.go",
+                r#"package config
+import model "demo.org/app/api"
+var (
+    Direct *model.Item
+    Literal = &model.Item{}
+    Created = model.New()
+    First, Err = model.Pair()
+    Cycle = Other
+)
+"#,
+            ),
+            (
+                "config/more.go",
+                r#"package config
+var Other = Cycle
+var Chained = Created.Next()
+func here(){ Created.Run() }
+"#,
+            ),
+            (
+                "use.go",
+                r#"package app
+import cfg "demo.org/app/config"
+func use(){
+    cfg.Direct.Run()
+    cfg.Literal.Run()
+    cfg.Created.Next().Run()
+    cfg.First.Run()
+    cfg.Err.Run()
+    cfg.Cycle.Run()
+    v := cfg.Chained
+    v.Run()
+    cfg := unknown()
+    cfg.Direct.Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "api.Item.Run",
+                "config/more.go:4\nuse.go:4\nuse.go:5\nuse.go:6\nuse.go:7\nuse.go:11\n",
+            );
+            c.check("ref", "api.Item.Next", "config/more.go:3\nuse.go:6\n");
+        },
+    );
+}
+
+#[test]
+fn go_initializer_follows_changes_to_the_imported_factory_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("lib")).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module demo.org/app\n").unwrap();
+    fs::write(
+        root.join("lib/types.go"),
+        "package lib\ntype A struct{}\nfunc (A) Run(){}\ntype B struct{}\nfunc (B) Run(){}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("init.go"),
+        "package app\nimport \"demo.org/app/lib\"\nvar current = lib.New()\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("use.go"),
+        "package app\nfunc run(){ current.Run() }\n",
+    )
+    .unwrap();
+    for name in ["A", "B"] {
+        fs::write(
+            root.join("lib/new.go"),
+            format!("package lib\nfunc New() *{name} {{panic(0)}}\n"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            assert_eq!(
+                cli(root, z, &["ref", &format!("lib.{name}.Run")]).0,
+                "use.go:2\n"
+            );
+            if name == "B" {
+                assert_eq!(cli(root, z, &["ref", "lib.A.Run"]).0, "");
+                assert_eq!(
+                    cli(root, z, &["ref", "lib.A.Run", "--rev", "HEAD~1"]).0,
+                    "use.go:2\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn go_qualified_direct_methods_keep_competing_parents_and_same_named_types_separate() {
+    fixture(
+        &[
+            ("go.mod", "module demo.org/app\n"),
+            (
+                "left/base.go",
+                "package left\ntype Base struct{}\nfunc (Base) Run(){}\n",
+            ),
+            (
+                "right/base.go",
+                "package right\ntype Base struct{}\nfunc (Base) Run(){}\n",
+            ),
+            (
+                "use.go",
+                r#"package app
+import "demo.org/app/left"
+import "demo.org/app/right"
+type A struct{ left.Base }
+type B struct{ right.Base }
+type C struct{ A; B }
+type D struct{ A; *D }
+type E struct{ A }
+func (E) Run(){}
+func use(a A, b B, c C, d D, e E) {
+    a.Run()
+    b.Run()
+    c.Run()
+    d.Run()
+    e.Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "demo.org/app/left.Base.Run",
+                "use.go:11\nuse.go:14\n",
+            );
+            c.check("ref", "demo.org/app/right.Base.Run", "use.go:12\n");
+            c.check("ref", "demo.org/app.E.Run", "use.go:15\n");
+            c.check("def", "demo.org/app.C.Run", "");
+        },
+    );
+}
+
+#[test]
+fn go_repeated_chains_keep_package_file_and_generic_contexts_separate() {
+    fixture(
+        &[
+            ("go.mod", "module demo.org/app\n"),
+            (
+                "api/api.go",
+                "package api\ntype Item struct{}\nfunc (Item) Run(){}\nfunc New() Item { panic(0) }\nfunc Make[T any]() T { panic(0) }\n",
+            ),
+            (
+                "other/other.go",
+                "package other\ntype Item struct{}\nfunc (Item) Run(){}\nfunc New() Item { panic(0) }\n",
+            ),
+            (
+                "one/a.go",
+                "package one\nimport . \"demo.org/app/api\"\nfunc a(){ New().Run() }\n",
+            ),
+            (
+                "one/b.go",
+                "package one\nimport . \"demo.org/app/other\"\nfunc b(){ New().Run() }\n",
+            ),
+            (
+                "one/c.go",
+                "package one\nimport \"demo.org/app/api\"\ntype Local struct{}\nfunc (Local) Run(){}\nfunc c(){ api.Make[Local]().Run()\napi.New().Run() }\n",
+            ),
+            (
+                "two/d.go",
+                "package two\nimport \"demo.org/app/api\"\ntype Local struct{}\nfunc (Local) Run(){}\nfunc d(){ api.Make[Local]().Run()\napi.New().Run()\napi.New().Run() }\n",
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "api.Item.Run",
+                "one/a.go:3\none/c.go:6\ntwo/d.go:6\ntwo/d.go:7\n",
+            );
+            c.check("ref", "other.Item.Run", "one/b.go:3\n");
+            c.check("ref", "one.Local.Run", "one/c.go:5\n");
+            c.check("ref", "two.Local.Run", "two/d.go:5\n");
+        },
+    );
 }

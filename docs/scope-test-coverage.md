@@ -47,9 +47,11 @@ cargo test --locked --example rust_scopes
 | スコープ | `control_flow_shadows_and_restores_receivers` | if、range、関数リテラル、switch、組み込み new の遮蔽、単純名での検索 |
 | 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・メソッド、ポインタ、名前付き戻り値、型引数、複数戻り値を単独の値として使うケースの除外 |
 | 戻り値と履歴 | `result_positions_imports_and_field_chains`、`result_type_arguments_keep_caller_and_declaration_packages`、`dot_imported_result_and_ambiguous_candidates`、`imported_result_tracks_declaration_only_changes` | 戻り値位置、宣言元と呼び出し元の型引数、ドット import、宣言だけを変えた差分と GC |
-| 埋め込み | `promoted_methods_ambiguity_cycles_and_overrides`、`promoted_field_and_interface_result`、`deep_diamond_does_not_select_a_shared_ancestor` | 直接宣言、深さ、経路の競合、循環、昇格したフィールドとインターフェース |
+| 埋め込み | `promoted_methods_ambiguity_cycles_and_overrides`、`qualified_direct_methods_keep_competing_parents_and_same_named_types_separate`、`promoted_field_and_interface_result`、`deep_diamond_does_not_select_a_shared_ancestor` | 直接宣言、深さ、経路の競合、循環、昇格したフィールドとインターフェース |
 | 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、メソッド値（埋め込みとフィールドは解決済み） |
 | 既知の差 | `known_gaps_import_names_and_build_constraints` | 末尾とパッケージ名の不一致、ビルドタグ |
+| 呼び出し列の再利用 | `repeated_chains_keep_package_file_and_generic_contexts_separate` | 異なるドット import、同名の型引数、複数ファイルの検索位置 |
+| 埋め込み型と変数の初期化 | `embedded_dot_imports_follow_the_declaration_for_calls_and_results`、`imported_package_variables_follow_initializers_and_stop_at_cycles`、`initializer_follows_changes_to_the_imported_factory_only` | 昇格メソッド、別パッケージの変数、循環、シャドーイング、戻り値の変更と履歴 |
 | ドット import と関数型 | `dot_imports_resolve_direct_calls_and_receiver_chains_per_file`、`named_and_returned_functions_select_the_right_result_slot`、`dot_imported_factory_tracks_signature_only_changes` | 曖昧な名前、隠蔽、連続呼び出し、複数戻り値、宣言変更と履歴 |
 | 添字・range | `index_range_and_comma_ok_keep_key_value_and_bool_distinct`、`named_collection_shapes_and_imported_results`、`collection_shadowing_and_generic_calls`、`named_collection_changes_follow_snapshots_and_gc` | 配列、スライス、マップ、キーと値、名前付き型、スコープ、宣言変更時の差分と GC |
 | 既知の差 | `known_gaps_workspace_replacement_and_range_elements` | go.work の replace（range の要素型は解決済み） |

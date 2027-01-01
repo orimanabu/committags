@@ -206,7 +206,15 @@ struct Members {
 }
 
 impl Members {
-    fn load(search: &Search, paths: &Packages, owner: &str, last: &str, def: bool) -> Result<Self> {
+    fn load(
+        search: &Search,
+        paths: &Packages,
+        qualifier: Option<&str>,
+        owner: &str,
+        last: &str,
+        def: bool,
+        cache: &mut Signatures,
+    ) -> Result<Self> {
         let mut m = Self::default();
         for row in deferred::rows(search, 'M', last, true)? {
             let scope = paths.scope(&row.file, &row.package);
@@ -220,9 +228,29 @@ impl Members {
         if m.direct.is_empty() {
             return Ok(m);
         }
-        // Load only the embedding component of the requested receiver. Ref
-        // queries need both directions to find callers of a promoted method.
-        let mut pending = vec![owner.to_string()];
+        // A fully qualified direct method can only be promoted into types
+        // embedding its receiver. Collect those candidates before following
+        // parents, so a shared ancestor cannot pull in unrelated siblings.
+        let direct = qualifier
+            .is_some_and(|path| path.contains('/') && m.direct.contains(&qualify(path, owner)));
+        if direct && def {
+            return Ok(m);
+        }
+        let mut pending = vec![owner.to_owned()];
+        if direct {
+            let mut descendants = HashSet::new();
+            while let Some(name) = pending.pop() {
+                if descendants.insert(name.clone()) {
+                    for row in deferred::rows(search, 'e', &name, true)? {
+                        pending.push(row.source);
+                    }
+                }
+            }
+            pending.extend(descendants);
+        }
+        // All parents still participate in shadowing and ambiguity checks.
+        // For promoted or unqualified queries, the declaring type is unknown
+        // until resolution, so keep exploring both directions for references.
         let mut seen = HashSet::new();
         while let Some(name) = pending.pop() {
             if !seen.insert(name.clone()) {
@@ -230,15 +258,18 @@ impl Members {
             }
             for row in deferred::rows(search, 'E', &name, true)? {
                 let scope = paths.scope(&row.file, &row.package);
+                let parent = cache.result(search, paths, &row, &scope)?;
+                if parent == "?" {
+                    continue;
+                }
                 m.packages.insert(scope.clone(), row.package);
-                let parent = qualify(&scope, &row.source);
                 pending.push(row.source.rsplit(GO).next().unwrap().into());
                 m.parents
                     .entry(qualify(&scope, &name))
                     .or_default()
                     .insert(parent);
             }
-            if !def {
+            if !def && !direct {
                 for row in deferred::rows(search, 'e', &name, true)? {
                     pending.push(row.source);
                 }
@@ -313,6 +344,27 @@ fn nearest(
     Ok(None)
 }
 
+// An explicit import on the root type or first call supplies its own
+// namespace. Generic arguments can still contain caller-relative types.
+fn chain_context<'a>(
+    recipe: &str,
+    file: &'a str,
+    pkg: &'a str,
+    dots: bool,
+) -> Option<(&'a str, &'a str)> {
+    let root = recipe
+        .strip_prefix(';')
+        .unwrap_or(recipe)
+        .split(';')
+        .next()
+        .unwrap();
+    if root.contains(GO) && !recipe.contains('<') {
+        None
+    } else {
+        Some((if dots { file } else { directory(file) }, pkg))
+    }
+}
+
 fn methods(
     search: &Search,
     paths: &Packages,
@@ -322,7 +374,8 @@ fn methods(
     def: bool,
     hits: &mut Hits,
 ) -> Result<()> {
-    let m = Members::load(search, paths, owner, last, def)?;
+    let mut cache = Signatures::load_dots(search)?;
+    let m = Members::load(search, paths, qualifier, owner, last, def, &mut cache)?;
     let mut roots = HashSet::new();
     for ty in m.direct.iter().chain(m.parents.keys()) {
         let Some((scope, name)) = ty.split_once(GO) else {
@@ -345,7 +398,32 @@ fn methods(
                 targets.insert(ty.clone());
             }
         }
-        chained(search, paths, last, &targets, hits)?;
+        let mut sites = deferred::rows(search, 'G', last, false)?;
+        let mut matches = HashMap::new();
+        for site in &mut sites {
+            // The target set is fixed for this query. Cache misses as well as
+            // hits, but retain each site's own path and line numbers.
+            let recipe = site.source.as_str();
+            let context = chain_context(
+                recipe,
+                &site.file,
+                &site.package,
+                cache.dots.contains_key(&site.file),
+            );
+            let matched = match matches.entry((recipe, context)) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let caller = paths.scope(&site.file, &site.package);
+                    let found = cache
+                        .chain(search, paths, &site.file, &caller, recipe)?
+                        .is_some_and(|owner| targets.contains(base(&owner)));
+                    *entry.insert(found)
+                }
+            };
+            if matched {
+                hits.push((site.file.clone(), std::mem::take(&mut site.lines)));
+            }
+        }
     }
     let mut keys = HashMap::<String, HashSet<&str>>::new();
     for ty in &targets {
@@ -397,6 +475,9 @@ fn methods(
 // Cache both positive and negative lookups for the duration of one query.
 #[derive(Default)]
 struct Signatures {
+    pending: HashSet<(String, String)>,
+    initializers: HashMap<String, HashMap<String, Vec<deferred::Row>>>,
+    variables: HashMap<(String, String), Option<String>>,
     dots: HashMap<String, Vec<String>>,
     type_paths: HashMap<String, HashSet<String>>,
     values: HashMap<String, HashMap<String, Option<String>>>,
@@ -510,7 +591,10 @@ impl Signatures {
                 let mut edges = HashMap::<String, Vec<String>>::new();
                 for row in deferred::rows(search, 'E', name, true)? {
                     let pkg = paths.scope(&row.file, &row.package);
-                    let parent = qualify(&pkg, &row.source);
+                    let parent = self.result(search, paths, &row, &pkg)?;
+                    if parent == "?" {
+                        continue;
+                    }
                     let parents = edges.entry(pkg).or_default();
                     if !parents.contains(&parent) {
                         parents.push(parent);
@@ -539,32 +623,89 @@ impl Signatures {
             Ok(Selection::Embedded(vec![]))
         })
     }
-}
+    // Initializers run in the declaring file's import scope, even when only
+    // the declaration changes between revisions. Bound cycles across blobs.
+    fn variable(
+        &mut self,
+        search: &Search,
+        paths: &Packages,
+        scope: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let id = (scope.to_owned(), name.to_owned());
+        if let Some(value) = self.variables.get(&id) {
+            return Ok(value.clone());
+        }
+        if self.pending.len() >= MAX_STEPS || !self.pending.insert(id.clone()) {
+            return Ok(None);
+        }
+        // One name can occur in hundreds of packages (e.g. SchemeGroupVersion).
+        // Read the posting list once, but evaluate only the requested package.
+        if !self.initializers.contains_key(name) {
+            let mut groups = HashMap::<String, Vec<deferred::Row>>::new();
+            for row in deferred::rows(search, 'G', name, true)? {
+                groups
+                    .entry(paths.scope(&row.file, &row.package))
+                    .or_default()
+                    .push(row);
+            }
+            self.initializers.insert(name.into(), groups);
+        }
+        let rows = self
+            .initializers
+            .get_mut(name)
+            .unwrap()
+            .remove(scope)
+            .unwrap_or_default();
+        let mut result = None;
+        for row in &rows {
+            let value =
+                if let Some(recipe) = row.source.strip_prefix(crate::type_resolution::INTERNAL) {
+                    self.chain(search, paths, &row.file, scope, recipe)?
+                } else {
+                    Some(self.result(search, paths, row, scope)?)
+                };
+            if value.is_none() || result.is_some() && result != value {
+                result = None;
+                break;
+            }
+            result = value;
+        }
+        self.pending.remove(&id);
+        if result.is_some() || self.pending.is_empty() {
+            self.variables.insert(id, result.clone());
+        } else if !rows.is_empty() {
+            // A nested lookup can exhaust the depth budget. Retry it as a root.
+            self.initializers
+                .get_mut(name)
+                .unwrap()
+                .insert(scope.into(), rows);
+        }
+        Ok(result)
+    }
 
-fn chained(
-    search: &Search,
-    paths: &Packages,
-    last: &str,
-    targets: &HashSet<String>,
-    hits: &mut Hits,
-) -> Result<()> {
-    let mut cache = Signatures::load_dots(search)?;
-    'sites: for site in deferred::rows(search, 'G', last, false)? {
-        let caller = paths.scope(&site.file, &site.package);
-        let mut parts = site.source.split(';');
+    fn chain(
+        &mut self,
+        search: &Search,
+        paths: &Packages,
+        file: &str,
+        caller: &str,
+        recipe: &str,
+    ) -> Result<Option<String>> {
+        let mut parts = recipe.split(';');
         let root = parts.next().unwrap();
-        let Some(scope) = cache.scope(search, paths, &site.file, &caller, base(root))? else {
-            continue;
+        let Some(scope) = self.scope(search, paths, file, caller, base(root))? else {
+            return Ok(None);
         };
         let mut owner = if scope == caller {
-            qualify(&caller, root)
+            qualify(caller, root)
         } else {
-            qualify(&caller, &format!("{scope}{GO}{root}"))
+            qualify(caller, &format!("{scope}{GO}{root}"))
         };
         for op in parts {
             if base(&owner) == "!fn" {
                 let Some(result) = go::invoke(&owner, op) else {
-                    continue 'sites;
+                    return Ok(None);
                 };
                 owner = result;
                 continue;
@@ -575,13 +716,13 @@ fn chained(
             ) {
                 if let Some((scope, name)) = base(&owner).split_once(GO) {
                     let key = format!("{name}.{}", go::CONTAINER);
-                    let Some(Some(template)) = cache.lookup(search, paths, scope, &key)? else {
-                        continue 'sites;
+                    let Some(Some(template)) = self.lookup(search, paths, scope, &key)? else {
+                        return Ok(None);
                     };
                     owner = substitute(&template, &arguments(&owner), None);
                 }
                 let Some(element) = go::project(&owner, op) else {
-                    continue 'sites;
+                    return Ok(None);
                 };
                 owner = element;
                 continue;
@@ -596,30 +737,31 @@ fn chained(
                         .next()
                         .unwrap()
                         .trim_end_matches(go::TYPE_MARKER);
-                    let Some(scope) = cache.scope(search, paths, &site.file, &caller, bare)? else {
-                        continue 'sites;
+                    let Some(scope) = self.scope(search, paths, file, caller, bare)? else {
+                        return Ok(None);
                     };
                     resolved = scope;
                     (resolved.as_str(), base(op))
                 };
                 let conversion = name.strip_suffix(go::TYPE_MARKER);
                 let key = conversion.unwrap_or(name);
-                match cache.lookup(search, paths, path, key)?.flatten() {
-                    Some(ty) if ty == go::TYPE_MARKER => conversion.map(|t| qualify(path, t)),
-                    result => result,
+                if key.starts_with("!var:") {
+                    self.variable(search, paths, path, key)?
+                } else {
+                    match self.lookup(search, paths, path, key)?.flatten() {
+                        Some(ty) if ty == go::TYPE_MARKER => conversion.map(|t| qualify(path, t)),
+                        result => result,
+                    }
                 }
             } else {
-                cache.member(search, paths, base(&owner), base(op))?
+                self.member(search, paths, base(&owner), base(op))?
             };
             let Some(template) = template else {
-                continue 'sites;
+                return Ok(None);
             };
-            let params = qualify(&caller, op);
+            let params = qualify(caller, op);
             owner = substitute(&template, &arguments(&owner), Some(&arguments(&params)));
         }
-        if targets.contains(base(&owner)) {
-            hits.push((site.file, site.lines));
-        }
+        Ok(Some(owner))
     }
-    Ok(())
 }
