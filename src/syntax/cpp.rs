@@ -137,6 +137,71 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
         )
     }
 
+    fn template_arg(&self, n: Node) -> Option<String> {
+        let template = n.child_by_field_name("name")?;
+        self.ty(template.child_by_field_name("arguments")?.named_child(0)?)
+    }
+
+    fn binding(&self, n: Node) -> Option<String> {
+        let name = self.ty(n)?;
+        if matches!(name.as_str(), "std::unique_ptr" | "std::shared_ptr") {
+            return Some(format!("->{}", self.template_arg(n)?));
+        }
+        Some(name)
+    }
+
+    fn inferred(&self, n: Node) -> Option<String> {
+        match n.kind() {
+            "compound_literal_expression" => self.binding(n.child_by_field_name("type")?),
+            "call_expression" => {
+                let f = n.child_by_field_name("function")?;
+                if f.kind() == "field_expression" {
+                    let obj = f.child_by_field_name("argument")?;
+                    if obj.kind() != "identifier" {
+                        return None;
+                    }
+                    let ty = visible(&self.locals, self.text(obj))?.as_deref()?;
+                    if ty.starts_with("->") || ty.ends_with("()") {
+                        return None;
+                    }
+                    let (method, _) = self.path(f.child_by_field_name("field")?, 0)?;
+                    return Some(format!("{ty}::{method}()"));
+                }
+                let (name, _) = self.path(f, 0)?;
+                if matches!(name.as_str(), "std::make_unique" | "std::make_shared") {
+                    return Some(format!("->{}", self.template_arg(f)?));
+                }
+                if visible(&self.locals, &name).is_some() {
+                    return None;
+                }
+                Some(format!("{name}()"))
+            }
+            _ => None,
+        }
+    }
+
+    fn function(mut d: Node) -> bool {
+        while matches!(d.kind(), "pointer_declarator" | "reference_declarator") {
+            let Some(inner) = d
+                .child_by_field_name("declarator")
+                .or_else(|| d.named_child(0))
+            else {
+                return false;
+            };
+            d = inner;
+        }
+        d.kind() == "function_declarator"
+    }
+
+    fn returns(&mut self, d: Node, scope: &str, ty: Option<Node>) {
+        if Self::function(d)
+            && let Some(t) = ty.and_then(|t| self.ty(t))
+            && let Some((name, _)) = self.path(d, 0)
+        {
+            self.index.relation('r', &qualify(scope, &name), &t);
+        }
+    }
+
     fn alias(&mut self, name: Node, ty: Option<&str>, scope: &str, local: bool) -> Result<()> {
         let alias = self.text(name);
         if !local {
@@ -204,6 +269,10 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
         };
         let field;
         let ty = match obj.kind() {
+            "call_expression" => {
+                field = self.inferred(obj).unwrap_or_default();
+                Some(field.as_str())
+            }
             "this" => Some(owner),
             "identifier" => match visible(&self.locals, self.text(obj)) {
                 Some(ty) => ty.as_deref(),
@@ -232,14 +301,24 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                 .child_by_field_name("field")
                 .and_then(|field| self.path(field, 0))
         {
+            let ty = if let Some(inner) = ty.strip_prefix("->") {
+                if !f
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| self.text(op) == "->")
+                {
+                    return Ok(());
+                }
+                inner
+            } else {
+                ty
+            };
             let line = leaf.start_position().row + 1;
             let scope = if owner.is_empty() { scope } else { owner };
-            if !scope.is_empty()
-                && obj.kind() == "identifier"
-                && !ty.contains("::")
-                && !ty.starts_with(crate::type_resolution::INTERNAL)
-            {
+            if !ty.starts_with(crate::type_resolution::INTERNAL) {
                 self.index.candidate(&name, scope, ty, line);
+                if ty.ends_with("()") {
+                    return Ok(());
+                }
             }
             self.record(&qualify(ty.trim_start_matches("::"), &name), false, line)?;
         }
@@ -279,7 +358,8 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             "field_declaration" if !owner.is_empty() => {
                 let ty = field("type").and_then(|t| self.ty(t));
                 for d in n.children_by_field_name("declarator", &mut n.walk()) {
-                    if d.kind() == "function_declarator" {
+                    if Self::function(d) {
+                        self.returns(d, owner, field("type"));
                         if let Some((name, _)) = self.path(d, 0) {
                             self.index.declaration(&qualify(owner, &name), 'p');
                         }
@@ -316,10 +396,27 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
                     self.index
                         .declaration(&full, if function { 'd' } else { 't' });
                     if function {
+                        if let Some(d) = field("declarator") {
+                            self.returns(d, scope, field("type"));
+                        }
                         if name.contains("::") {
                             owner = full.rsplit_once("::").map_or("", |(p, _)| p);
                         }
                     } else {
+                        if let Some(bases) = n
+                            .named_children(&mut n.walk())
+                            .find(|c| c.kind() == "base_class_clause")
+                        {
+                            let mut cursor = bases.walk();
+                            let mut types = bases
+                                .named_children(&mut cursor)
+                                .filter(|c| !c.is_extra() && c.kind() != "access_specifier");
+                            if let Some(base) = types.next().and_then(|t| self.ty(t))
+                                && types.next().is_none()
+                            {
+                                self.index.relation('b', &full, &base);
+                            }
+                        }
                         scope = &full;
                         owner = scope;
                     }
@@ -335,8 +432,18 @@ impl<'a, F: FnMut(&str, bool, usize) -> Result<()>> Visitor<'a, '_, F> {
             | "parameter_declaration"
             | "optional_parameter_declaration"
             | "for_range_loop" => {
-                let ty = field("type").and_then(|t| self.ty(t));
+                let ty = field("type").and_then(|t| self.binding(t));
                 for d in n.children_by_field_name("declarator", &mut n.walk()) {
+                    if Self::function(d) {
+                        self.returns(d, scope, field("type"));
+                        continue;
+                    }
+                    let ty = if field("type").is_some_and(|t| self.text(t) == "auto") {
+                        d.child_by_field_name("value")
+                            .and_then(|v| self.inferred(v))
+                    } else {
+                        ty.clone()
+                    };
                     if let Some((_, leaf)) = self.path(d, 0)
                         && leaf.kind() == "identifier"
                     {

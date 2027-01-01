@@ -79,6 +79,12 @@ impl Index {
         rows.push_str(&line.to_string());
     }
 
+    pub fn relation(&mut self, kind: char, full: &str, ty: &str) {
+        let (owner, name) = split(full);
+        let scope = self.scope(owner);
+        self.metadata(format!("C{kind}{name}"), &[&scope, ty]);
+    }
+
     pub fn include(&mut self, path: &str) {
         self.metadata("Ci".into(), &[path]);
     }

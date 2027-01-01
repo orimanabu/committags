@@ -6443,3 +6443,149 @@ run(); }
         },
     );
 }
+
+#[test]
+fn cpp_auto_and_standard_smart_pointers() {
+    fixture(
+        &[(
+            "use.cc",
+            r#"namespace api {
+struct Job { void run() {} void reset() {} };
+void f(std::unique_ptr<Job>& a, std::shared_ptr<Job> b) {
+  auto j = Job{};
+  j.run();
+  a->run();
+  b->run();
+  a.reset();
+  auto p = std::make_shared<Job>();
+  p->run();
+  { auto j = unknown(); j.run(); }
+}
+}"#,
+        )],
+        |c| {
+            c.check(
+                "ref",
+                "api::Job::run",
+                "use.cc:5\nuse.cc:6\nuse.cc:7\nuse.cc:10\n",
+            );
+            c.check("ref", "api::Job::reset", "");
+        },
+    );
+}
+
+#[test]
+fn cpp_return_and_base_follow_header_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cpp")), "// empty\n").unwrap();
+    }
+    fs::write(
+        root.join("use.cc"),
+        r#"#include "types.hpp"
+namespace api {
+void f(Child& c) {
+  make().run();
+  auto j = make();
+  j.run();
+  c.run();
+}
+void Child::work() { run(); }
+}
+void g(api::Child& c) { c.run(); }
+"#,
+    )
+    .unwrap();
+    let all = "use.cc:4\nuse.cc:6\nuse.cc:7\nuse.cc:9\nuse.cc:11\n";
+    let factory = "use.cc:4\nuse.cc:6\n";
+    let inherited = "use.cc:7\nuse.cc:9\nuse.cc:11\n";
+    for (ret, base, a, b) in [
+        ("A", "A", all, ""),
+        ("B", "A", inherited, factory),
+        ("B", "B", "", all),
+    ] {
+        fs::write(
+            root.join("types.hpp"),
+            format!(
+                r#"namespace api {{
+struct A {{ void run() {{}} }};
+struct B {{ void run() {{}} }};
+{ret} make();
+struct Child : public {base} {{ void work(); }};
+}}"#
+            ),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", "api::A::run"]);
+            assert_eq!(hits, a);
+            assert_eq!(cli(root, z, &["ref", "api::B::run"]).0, b);
+            assert_eq!(cli(root, z, &["ref", "B::run"]).0, b);
+            if ret == "B" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+            }
+            if base == "B" {
+                cli(root, z, &["cache", "gc", "--keep", "3"]);
+                assert_eq!(
+                    cli(root, z, &["ref", "api::A::run", "--rev", "HEAD~1"]).0,
+                    inherited
+                );
+                assert_eq!(
+                    cli(root, z, &["ref", "api::A::run", "--rev", "HEAD~2"]).0,
+                    all
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpp_ambiguous_returns_and_hidden_base_members() {
+    fixture(
+        &[(
+            "use.cc",
+            r#"struct A { void run() {} };
+struct B { void run() {} };
+struct Child : A { void run(); };
+struct Multiple : A, B {};
+A make(int);
+B make(double);
+void f(Child& c, Multiple& m) {
+  make(1).run();
+  c.run();
+  m.run();
+}
+"#,
+        )],
+        |c| c.check("ref", "A::run", ""),
+    );
+}
+
+#[test]
+fn cpp_factory_method_and_pointer_results() {
+    fixture(
+        &[
+            (
+                "job.hpp",
+                r#"namespace api {
+struct Job { void run() {} };
+struct Factory { Job& get(); };
+Job* create();
+}"#,
+            ),
+            (
+                "use.cc",
+                r#"#include "job.hpp"
+void f(api::Factory& factory) {
+  factory.get().run();
+  api::create()->run();
+  std::make_unique<api::Job>()->run();
+}"#,
+            ),
+        ],
+        |c| c.check("ref", "api::Job::run", "use.cc:3\nuse.cc:4\nuse.cc:5\n"),
+    );
+}
