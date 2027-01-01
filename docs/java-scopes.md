@@ -4,7 +4,15 @@
 
 [Spring Framework での v32 評価](java-spring-v32.md)では、継承したオーバーロードや入れ子クラスなどの未検出例を調べた。
 
-既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v39 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
+既定の Tree-sitter で Git の .java ファイルを解析する。JDK、Gradle、Maven や依存ライブラリは不要。ソースは UTF-8 を想定し、不正な UTF-8 や NUL を含むファイルはスキップする。解析設定は v40 に更新したため、旧版の Tree-sitter 索引は初回利用時に作り直す。
+
+## F3・F4 並行処理の型、キャスト、配列（v40）
+
+- F3 は `java.util.concurrent.atomic.AtomicReference<T>` の `get()`、`getAndSet(x)`、`getAndUpdate(f)`、`updateAndGet(f)` を T として扱う。`java.util.concurrent.Future<T>` と `CompletableFuture<T>` は `get()` と `get(timeout, unit)` に対応する。後者の `join()`、`getNow(x)` にも対応する。完全修飾名、型引数、メソッド名、引数個数を確認する。型引数がない場合やワイルドカードの場合は推定しない。
+- F4-1 は括弧の中の式を追跡し、`((Job) value).run()` のような明示キャストでは指定された型を使う。交差型へのキャストは扱わない。
+- F4-2 は `Job[] jobs` のような一次元の参照型配列を扱う。添字操作を検索時に解決するので、`x.jobs()[0].run()` のように別ファイルの戻り値を経由する場合も、親の宣言だけの変更に追従する。配列自体を要素とみなさない。多次元配列、変数名の後ろに角括弧を書く形式、配列生成式から直接の推定は未対応。
+
+[試作](java-f2-f4-feasibility.md)と[実装後の評価](java-arrays-v40.md)を参照。F2（ワイルドカード import）は保留。
 
 ## E6 オーバーロード候補の絞り込み（v39）
 

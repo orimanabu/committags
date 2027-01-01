@@ -95,7 +95,7 @@ impl Resolver<'_> {
             .split_once('!')
             .map_or((method, None), |(name, args)| (name, Some(args)));
         if dispatch.is_none()
-            && let Some(result) = library_result(owner, name)
+            && let Some(result) = library_result(owner, method)
         {
             return Ok(HashSet::from([result]));
         }
@@ -236,7 +236,17 @@ impl Resolver<'_> {
         let mut current = ty.to_owned();
         let mut steps = path.split('#').filter(|s| !s.is_empty());
         while let Some(method) = steps.next() {
-            if let Some(result) = library_result(&current, method.split('!').next().unwrap()) {
+            if method == "[]" {
+                let Some(element) = current
+                    .strip_prefix("[]<")
+                    .and_then(|s| s.strip_suffix('>'))
+                else {
+                    return Ok(None);
+                };
+                current = element.to_owned();
+                continue;
+            }
+            if let Some(result) = library_result(&current, method) {
                 current = result;
                 continue;
             }

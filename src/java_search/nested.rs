@@ -103,6 +103,13 @@ impl Nested {
 
 impl Resolver<'_> {
     pub(super) fn normalize(&self, blob: i64, ty: String) -> Result<String> {
+        // Resolve an inherited element in the declaring blob, before the
+        // array crosses a file boundary through a field or return type.
+        if let Some(element) = ty.strip_prefix("[]<").and_then(|s| s.strip_suffix('>'))
+            && element.starts_with('~')
+        {
+            return Ok(format!("[]<{}>", self.normalize(blob, element.to_owned())?));
+        }
         if !ty.starts_with('~') {
             return Ok(ty);
         }

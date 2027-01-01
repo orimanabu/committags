@@ -4665,3 +4665,185 @@ fn java_overloads_recheck_unchanged_calls_after_parent_edits() {
         }
     }
 }
+
+#[test]
+fn java_concurrent_wrappers_require_known_types_and_arity() {
+    fixture(
+        &[
+            (
+                "Use.java",
+                r#"package p;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import java.util.List;
+class Job { void run(){} }
+class Use {
+    void test(AtomicReference<Job> a, Future<Job> f, CompletableFuture<Job> c,
+              Future<?> unknown, Future raw, Future<List<Job>> list) throws Exception {
+        a.get().run();
+        a.getAndSet(null).run();
+        a.updateAndGet(x -> x).run();
+        a.getAndUpdate(x -> x).run();
+        f.get().run();
+        f.get(1, java.util.concurrent.TimeUnit.SECONDS).run();
+        c.get().run();
+        c.join().run();
+        c.getNow(null).run();
+        list.get().get(0).run();
+        f.get(1).run();
+        a.get(1).run();
+        c.join(1).run();
+        c.getNow().run();
+        a.set(null).run();
+        c.complete(null).run();
+        unknown.get().run();
+        raw.get().run();
+    }
+}
+"#,
+            ),
+            (
+                "Other.java",
+                r#"package p;
+class Other {
+    static class Future<T> { Other get(){return null;} }
+    void run(){}
+    void use(Future<Job> x){ x.get().run(); }
+}
+"#,
+            ),
+        ],
+        |c| {
+            let hits = (10..=19)
+                .map(|n| format!("Use.java:{n}\n"))
+                .collect::<String>();
+            c.check("ref", "p.Job.run", &hits);
+            c.check("ref", "p.Other.run", "Other.java:5\n");
+        },
+    );
+}
+
+#[test]
+fn java_cast_and_array_receivers_keep_elements_separate() {
+    fixture(
+        &[(
+            "Use.java",
+            r#"package p;
+class Job { void run(){} }
+class Box<T> { T[] values(){return null;} }
+class Use {
+    Job[] field;
+    void test(Object obj, Job[] jobs, Box<Job> box, Job single) {
+        ((Job)obj).run();
+        (/* comment */ (single)).run();
+        ((Job[])obj)[0].run();
+        field[0].run();
+        (jobs[1]).run();
+        box.values()[0].run();
+        var job = jobs[0];
+        job.run();
+        jobs.run();
+        single[0].run();
+        box.values().run();
+        ((Job & Runnable)obj).run();
+    }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref","p.Job.run","Use.java:7\nUse.java:8\nUse.java:9\nUse.java:10\nUse.java:11\nUse.java:12\nUse.java:14\n");
+            c.check("ref","run","Use.java:7\nUse.java:8\nUse.java:9\nUse.java:10\nUse.java:11\nUse.java:12\nUse.java:14\nUse.java:15\nUse.java:16\nUse.java:17\nUse.java:18\n");
+        },
+    );
+}
+
+#[test]
+fn java_array_and_future_results_follow_parent_only_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+class A { static class Item { void run(){} } }
+class B { static class Item { void run(){} } }
+class Child extends Parent {}
+class Use {
+    void use(Child x) throws Exception {
+        x.items()[0].run();
+        x.items().run();
+        x.future().get().run();
+        x.field[0].run();
+    }
+}
+"#,
+    )
+    .unwrap();
+    for n in 0..35 {
+        fs::write(root.join(format!("F{n}.java")), format!("class F{n} {{}}")).unwrap();
+    }
+    for base in ["A", "B"] {
+        fs::write(
+            root.join("Parent.java"),
+            format!(
+                r#"package p;
+import java.util.concurrent.Future;
+class Parent extends {base} {{
+    Item[] items() {{ return null; }}
+    Item[] field;
+    Future<{base}.Item> future() {{ return null; }}
+}}"#
+            ),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let query = |owner: &str, rev: &str| {
+                cli(
+                    root,
+                    z,
+                    &["ref", &format!("p.{owner}.Item.run"), "--rev", rev],
+                )
+                .0
+            };
+            let hits = "Use.java:7\nUse.java:9\nUse.java:10\n";
+            assert_eq!(query(base, "HEAD"), hits);
+            if base == "B" {
+                assert_eq!(query("A", "HEAD"), "");
+                assert_eq!(query("A", "HEAD~1"), hits);
+                cli(root, z, &["cache", "gc", "--keep", "1"]);
+                assert_eq!(query("B", "HEAD"), hits);
+                assert_eq!(query("A", "HEAD~1"), hits);
+            }
+        }
+    }
+}
+
+#[test]
+fn java_known_gaps_array_dimensions_and_creation() {
+    fixture(
+        &[(
+            "Use.java",
+            r#"package p;
+class Job { void run(){} }
+class Use {
+    void test(Job[][] matrix, Job trailing[]) {
+        matrix[0][0].run();
+        trailing[0].run();
+        (new Job[]{new Job()})[0].run();
+    }
+}
+"#,
+        )],
+        |c| {
+            c.gap(
+                "Only one-dimensional prefix array declarations supply element types",
+                "ref",
+                "p.Job.run",
+                "",
+                "Use.java:5\nUse.java:6\nUse.java:7\n",
+            );
+        },
+    );
+}

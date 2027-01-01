@@ -145,8 +145,32 @@ fn pair(args: &str) -> Option<(&str, &str)> {
     None
 }
 
-pub(crate) fn library_result(ty: &str, method: &str) -> Option<String> {
+pub(crate) fn library_result(ty: &str, step: &str) -> Option<String> {
+    let (method, arity) = step
+        .split_once('!')
+        .map_or((step, None), |(name, args)| (name, Some(args.len())));
     let (name, args) = ty.strip_suffix('>')?.split_once('<')?;
+    // Keep the element type in the chain until the receiver is known.
+    // Only these overloads return the wrapper's single type argument.
+    if matches!(
+        (name, method, arity),
+        (
+            "java.util.concurrent.atomic.AtomicReference",
+            "get",
+            Some(0)
+        ) | (
+            "java.util.concurrent.atomic.AtomicReference",
+            "getAndSet" | "getAndUpdate" | "updateAndGet",
+            Some(1)
+        ) | (
+            "java.util.concurrent.Future" | "java.util.concurrent.CompletableFuture",
+            "get",
+            Some(0 | 2)
+        ) | ("java.util.concurrent.CompletableFuture", "join", Some(0))
+            | ("java.util.concurrent.CompletableFuture", "getNow", Some(1))
+    ) {
+        return (args != "?" && !args.is_empty() && pair(args).is_none()).then(|| args.to_owned());
+    }
     let result = match (container(name)?, method) {
         ("Entry", "getKey") => pair(args)?.0,
         ("Entry", "getValue") | ("Map", "get" | "getOrDefault") => pair(args)?.1,
@@ -183,6 +207,9 @@ impl<'a> File<'a> {
                 .entry((ty.into(), factory.into(), name))
                 .or_default()
                 .push((node.start_position().row + 1) as u32);
+            return;
+        }
+        if owner.starts_with("[]<") {
             return;
         }
         if !def && owner.starts_with('~') {
@@ -262,7 +289,27 @@ impl<'a> File<'a> {
 
     fn type_name(&self, node: Node, depth: usize) -> String {
         let raw = erased(self.text(node)).trim();
-        if raw == "var" || node.kind() == "array_type" || raw.ends_with("[]") {
+        if node.kind() == "array_type" {
+            let Some(element) = node.child_by_field_name("element") else {
+                return String::new();
+            };
+            if node.has_error()
+                || !matches!(
+                    element.kind(),
+                    "type_identifier" | "generic_type" | "scoped_type_identifier"
+                )
+                || !node.child_by_field_name("dimensions").is_some_and(|d| {
+                    d.children(&mut d.walk())
+                        .filter(|c| c.kind() == "[")
+                        .count()
+                        == 1
+                })
+            {
+                return String::new();
+            }
+            return format!("[]<{}>", self.type_name(element, depth));
+        }
+        if raw == "var" || raw.ends_with("[]") {
             return String::new();
         }
         if let Some((_, slot)) = self.parameters.iter().rev().find(|(name, _)| *name == raw) {
@@ -460,9 +507,31 @@ impl<'a> File<'a> {
                 if owner.is_empty() || owner.matches('#').count() >= MAX_RECEIVER_STEPS {
                     return String::new();
                 }
-                library_result(&owner, self.text(method)).unwrap_or_else(|| {
-                    format!("{owner}#{}{}", self.text(method), self.invocation(node))
-                })
+                let step = format!("{}{}", self.text(method), self.invocation(node));
+                library_result(&owner, &step).unwrap_or_else(|| format!("{owner}#{step}"))
+            }
+            "parenthesized_expression" if !node.has_error() => node
+                .named_children(&mut node.walk())
+                .find(|n| !n.is_extra())
+                .map(|n| self.receiver_at(n, depth + 1))
+                .unwrap_or_default(),
+            "cast_expression" if !node.has_error() => {
+                let mut cursor = node.walk();
+                let mut types = node.children_by_field_name("type", &mut cursor);
+                match (types.next(), types.next()) {
+                    (Some(ty), None) => self.ty(ty),
+                    _ => String::new(),
+                }
+            }
+            "array_access" if !node.has_error() => {
+                let Some(array) = node.child_by_field_name("array") else {
+                    return String::new();
+                };
+                let owner = self.receiver_at(array, depth + 1);
+                if owner.is_empty() || owner.matches('#').count() >= MAX_RECEIVER_STEPS {
+                    return String::new();
+                }
+                format!("{owner}#[]")
             }
             "this" => self.owner.clone(),
             "super" => self.superclass.clone(),
@@ -983,7 +1052,10 @@ impl<'a> File<'a> {
                             .filter(|t| {
                                 matches!(
                                     t.kind(),
-                                    "type_identifier" | "generic_type" | "scoped_type_identifier"
+                                    "type_identifier"
+                                        | "generic_type"
+                                        | "scoped_type_identifier"
+                                        | "array_type"
                                 )
                             })
                             .map(|t| self.ty(t))
