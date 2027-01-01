@@ -103,12 +103,23 @@ impl Resolver<'_> {
             results.insert(if declaration {
                 erased(owner).to_owned()
             } else {
-                instantiate(ty, &args)
+                let resolved = instantiate(ty, &args);
+                // Only consult a direct slot bound once. Never expand recursive bounds.
+                if resolved == "?" && ty.starts_with('@') && !name.starts_with('@') {
+                    let bounds = self.returns(owner, ty, &mut HashSet::new(), depth + 1, false)?;
+                    if bounds.len() == 1 {
+                        bounds.into_iter().next().unwrap()
+                    } else {
+                        resolved
+                    }
+                } else {
+                    resolved
+                }
             });
         }
         drop(rows);
         drop(stmt);
-        if results.is_empty() {
+        if results.is_empty() && !name.starts_with('@') && !name.starts_with("%sam:") {
             for (_, parent, interface) in self.edges(Direction::Signatures, erased(owner))? {
                 let bound = instantiate(&parent, &args);
                 results.extend(self.returns(&bound, method, seen, depth + 1, declaration)?);

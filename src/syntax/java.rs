@@ -75,6 +75,7 @@ struct File<'a> {
 #[derive(Default)]
 struct Scope<'a> {
     owner: String,
+    nested: Vec<&'a str>,
     fields: HashMap<&'a str, (String, bool)>,
     methods: HashMap<&'a str, bool>,
     inherits: bool,
@@ -182,6 +183,14 @@ impl<'a> File<'a> {
 
     fn qualify(&self, name: &str) -> String {
         let first = name.split('.').next().unwrap();
+        for scope in self.scopes.iter().rev() {
+            if scope.nested.contains(&first) {
+                return join(&scope.owner, name);
+            }
+            if short(&scope.owner) == first {
+                return format!("{}{}", scope.owner, &name[first.len()..]);
+            }
+        }
         if let Some(path) = self.imports.get(first) {
             format!("{path}{}", &name[first.len()..])
         } else if first == short(&self.owner) {
@@ -421,18 +430,14 @@ impl<'a> File<'a> {
 
     // Fields are visible throughout the class, even before their declaration.
     fn collect_fields(&mut self, body: Node) {
-        let mut scope = Scope {
-            owner: self.owner.clone(),
-            inherits: !self.superclass.is_empty(),
-            boundary: self.static_context,
-            ..Scope::default()
-        };
+        let mut fields = HashMap::new();
+        let mut methods = HashMap::<_, bool>::new();
         self.static_context = false;
         for decl in body.named_children(&mut body.walk()) {
             if decl.kind() == "method_declaration"
                 && let Some(id) = decl.child_by_field_name("name")
             {
-                *scope.methods.entry(self.text(id)).or_default() |= modifier(decl, "static");
+                *methods.entry(self.text(id)).or_default() |= modifier(decl, "static");
             }
             if !matches!(decl.kind(), "field_declaration" | "constant_declaration") {
                 continue;
@@ -443,7 +448,7 @@ impl<'a> File<'a> {
             for var in decl.children_by_field_name("declarator", &mut decl.walk()) {
                 if let Some(id) = var.child_by_field_name("name") {
                     let value = self.ty(ty);
-                    scope.fields.insert(
+                    fields.insert(
                         self.text(id),
                         (
                             value.clone(),
@@ -461,7 +466,9 @@ impl<'a> File<'a> {
                 }
             }
         }
-        self.scopes.push(scope);
+        let scope = self.scopes.last_mut().unwrap();
+        scope.methods = methods;
+        scope.fields = fields;
     }
 
     // Class slots are positional so a renamed type variable keeps its meaning.
@@ -483,6 +490,89 @@ impl<'a> File<'a> {
                     .push((self.text(id), class.then_some(index)));
             }
         }
+    }
+
+    // Synthetic signatures share the snapshot-aware method return index.
+    fn signature(&mut self, method: String, ty: Node) {
+        let result = self.ty(ty);
+        if !result.is_empty() {
+            self.links.push(Link::JavaReturn {
+                blob: self.id,
+                owner: self.owner.clone(),
+                method,
+                result,
+            });
+        }
+    }
+
+    fn bounds(&mut self, node: Node) {
+        let Some(params) = node.child_by_field_name("type_parameters") else {
+            return;
+        };
+        for (i, param) in params
+            .named_children(&mut params.walk())
+            .filter(|n| n.kind() == "type_parameter")
+            .enumerate()
+        {
+            if let Some(bound) = param
+                .named_children(&mut param.walk())
+                .find(|n| n.kind() == "type_bound")
+                && bound.named_child_count() == 1
+                && let Some(t) = bound.named_child(0)
+            {
+                self.signature(format!("@{i}"), t);
+            }
+        }
+    }
+
+    fn sam(&mut self, node: Node, body: Node) {
+        // Inherited abstract methods require a separate interface merge.
+        if node
+            .named_children(&mut node.walk())
+            .any(|c| c.kind() == "extends_interfaces")
+        {
+            return;
+        }
+        let mut cursor = body.walk();
+        let mut methods = body.named_children(&mut cursor).filter(|m| {
+            m.kind() == "method_declaration" && m.child_by_field_name("body").is_none()
+        });
+        let Some(m) = methods.next() else { return };
+        if methods.next().is_some() || m.child_by_field_name("type_parameters").is_some() {
+            return;
+        }
+        let Some(params) = m.child_by_field_name("parameters") else {
+            return;
+        };
+        let args: Vec<_> = params
+            .named_children(&mut params.walk())
+            .filter(|p| !p.is_extra())
+            .collect();
+        for (i, arg) in args.iter().enumerate() {
+            if arg.kind() == "formal_parameter"
+                && let Some(t) = arg.child_by_field_name("type")
+            {
+                self.signature(format!("%sam:{}:{i}", args.len()), t);
+            }
+        }
+    }
+
+    fn lambda_target(&self, lambda: Node) -> Option<String> {
+        let mut parent = lambda.parent()?;
+        let decl = match parent.kind() {
+            "variable_declarator" => parent.parent()?,
+            "return_statement" => loop {
+                parent = parent.parent()?;
+                match parent.kind() {
+                    "method_declaration" => break parent,
+                    "lambda_expression" | "constructor_declaration" | "class_body" => return None,
+                    _ => {}
+                }
+            },
+            _ => return None,
+        };
+        let ty = self.ty(decl.child_by_field_name("type")?);
+        (!ty.is_empty()).then_some(ty)
     }
 
     fn parents(&mut self, node: Node) {
@@ -602,6 +692,33 @@ impl<'a> File<'a> {
                 self.bind_parameters(n, true);
                 self.parents(n);
                 if let Some(body) = field("body") {
+                    // Collect direct member types before resolving forward references.
+                    let nested = body
+                        .named_children(&mut body.walk())
+                        .filter(|c| {
+                            matches!(
+                                c.kind(),
+                                "interface_declaration"
+                                    | "class_declaration"
+                                    | "enum_declaration"
+                                    | "record_declaration"
+                                    | "annotation_type_declaration"
+                            )
+                        })
+                        .filter_map(|c| c.child_by_field_name("name"))
+                        .map(|id| self.text(id))
+                        .collect();
+                    self.scopes.push(Scope {
+                        owner: self.owner.clone(),
+                        nested,
+                        inherits: !self.superclass.is_empty(),
+                        boundary: self.static_context,
+                        ..Scope::default()
+                    });
+                    self.bounds(n);
+                    if n.kind() == "interface_declaration" {
+                        self.sam(n, body);
+                    }
                     self.collect_fields(body);
                 }
             }
@@ -682,13 +799,21 @@ impl<'a> File<'a> {
             }
             "lambda_expression" => {
                 if let Some(params) = field("parameters") {
-                    if params.kind() == "identifier" {
-                        self.locals.push((self.text(params), String::new()));
-                    }
-                    if params.kind() == "inferred_parameters" {
-                        for id in params.named_children(&mut params.walk()) {
-                            self.locals.push((self.text(id), String::new()));
-                        }
+                    let ids: Vec<_> = match params.kind() {
+                        "identifier" => vec![params],
+                        "inferred_parameters" => params
+                            .named_children(&mut params.walk())
+                            .filter(|id| id.kind() == "identifier")
+                            .collect(),
+                        _ => vec![],
+                    };
+                    let target = self.lambda_target(n);
+                    for (i, id) in ids.iter().enumerate() {
+                        let ty = target
+                            .as_ref()
+                            .map(|t| format!("{t}#%sam:{}:{i}", ids.len()))
+                            .unwrap_or_default();
+                        self.locals.push((self.text(*id), ty));
                     }
                 }
             }

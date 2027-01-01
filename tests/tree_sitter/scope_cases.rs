@@ -3826,3 +3826,129 @@ class Factory extends Base {
         },
     );
 }
+
+#[test]
+fn java_nested_builders_resolve_bounds_and_prefer_concrete_arguments() {
+    fixture(
+        &[
+            (
+                "Api.java",
+                r#"package p;
+interface Api {
+    Builder<?> start();
+    Builder<Done> concrete();
+    interface Builder<B extends Builder<B>> {
+        B next();
+        void build();
+    }
+    interface Done extends Builder<Done> { void finish(); }
+}
+interface Other {
+    Builder start();
+    interface Builder { void build(); }
+}
+interface Mixed<T extends Api.Done & Runnable> { T next(); }
+"#,
+            ),
+            (
+                "Use.java",
+                r#"package p;
+class Use {
+    void f(Api a, Other b, Mixed<?> m){
+        a.start().next().next().build();
+        b.start().build();
+        a.concrete().next().finish();
+        a.start().next().finish();
+        m.next().finish();
+    }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "p.Api.Builder.build", "Use.java:4\n");
+            c.check("ref", "p.Other.Builder.build", "Use.java:5\n");
+            c.check("ref", "p.Api.Done.finish", "Use.java:6\n");
+        },
+    );
+}
+
+#[test]
+fn java_lambda_targets_from_returns_fields_and_locals() {
+    fixture(
+        &[
+            (
+                "Types.java",
+                r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+interface Action<T> { void call(T item); default void skip(){} }
+interface Pair { void call(A a, B b); }
+interface Ambiguous { void one(A a); void two(A a); }
+"#,
+            ),
+            (
+                "Use.java",
+                r#"package p;
+class Use {
+    Action<A> field = x -> x.run();
+    Action<B> make(){ return (x) -> x.run(); }
+    void f(){
+        Action<A> local = x -> { x.run(); };
+        Pair both = (x,y) -> { x.run(); y.run(); };
+        Ambiguous bad = x -> x.run();
+        unknown(x -> x.run());
+    }
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "p.A.run", "Use.java:3\nUse.java:6\nUse.java:7\n");
+            c.check("ref", "p.B.run", "Use.java:4\nUse.java:7\n");
+        },
+    );
+}
+
+#[test]
+fn java_lambda_and_bound_signatures_follow_snapshot_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("Use.java"),
+        r#"package p;
+class A { void run(){} }
+class B { void run(){} }
+class Use extends Base {
+    Action make(){ return x -> x.run(); }
+    void call(Box<?> box){ box.get().run(); }
+    void field(){ sample.run(); }
+}
+"#,
+    )
+    .unwrap();
+    for ty in ["A", "B"] {
+        fs::write(
+            root.join("Types.java"),
+            format!(
+                "package p;
+interface Action {{ void call({ty} x); }}
+interface Box<T extends {ty}> {{ T get(); }}
+class Base {{ {ty} sample; }}
+"
+            ),
+        )
+        .unwrap();
+        commit(root);
+    }
+    for compressed in [false, true] {
+        let expected = "Use.java:5\nUse.java:6\nUse.java:7\n";
+        assert_eq!(cli(root, compressed, &["ref", "p.B.run"]).0, expected);
+        assert_eq!(
+            cli(root, compressed, &["ref", "p.A.run", "--rev", "HEAD~1"]).0,
+            expected
+        );
+        assert_eq!(cli(root, compressed, &["ref", "p.A.run"]).0, "");
+    }
+}
