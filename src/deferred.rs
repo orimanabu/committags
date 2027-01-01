@@ -4,8 +4,7 @@ use crate::{
     Search, lines,
     modules::Link,
     scoped_search::{ACTIVE, LAYERS},
-    syntax::go::GO,
-    type_resolution::{INTERNAL, Returns, base},
+    type_resolution::{INTERNAL, Returns},
 };
 use anyhow::{Context, Result};
 use rusqlite::params;
@@ -30,6 +29,35 @@ impl Sites {
         // line gaps never contain NUL. No synthetic line is needed for a signature.
         let mut groups = BTreeMap::<String, Vec<u8>>::new();
         for (name, template) in returns.templates() {
+            // Predeclared scalar types cannot provide indexed receiver methods.
+            if lang == 'G'
+                && matches!(
+                    template,
+                    "bool"
+                        | "byte"
+                        | "complex64"
+                        | "complex128"
+                        | "error"
+                        | "float32"
+                        | "float64"
+                        | "int"
+                        | "int8"
+                        | "int16"
+                        | "int32"
+                        | "int64"
+                        | "rune"
+                        | "string"
+                        | "uint"
+                        | "uint8"
+                        | "uint16"
+                        | "uint32"
+                        | "uint64"
+                        | "uintptr"
+                        | "any"
+                )
+            {
+                continue;
+            }
             let (owner, leaf) = if lang == 'r' {
                 name.rsplit_once("::").unwrap_or(("", name))
             } else {
@@ -40,11 +68,7 @@ impl Sites {
                 data.extend_from_slice(owner.as_bytes());
                 data.push(0);
             }
-            // A foreign Go result cannot be a local receiver, but must still
-            // block a conflicting local declaration in another build variant.
-            let value = if lang == 'G' && base(template).contains(GO) {
-                "?"
-            } else if lang == 'G'
+            let value = if lang == 'G'
                 && name
                     .split_once('.')
                     .is_some_and(|(recv, _)| recv == template)
@@ -57,10 +81,6 @@ impl Sites {
             data.push(0);
         }
         for ((name, source), mut lines) in self.0 {
-            // A local generic owner can still contain imported arguments.
-            if lang == 'G' && base(source.split(';').next().unwrap()).contains(GO) {
-                continue;
-            }
             let data = groups.entry(format!("{lang}-{name}")).or_default();
             data.extend_from_slice(source.as_bytes());
             data.push(0);

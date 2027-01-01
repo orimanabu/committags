@@ -1,5 +1,11 @@
 //! Join file-local Go tags with package membership at the selected revision.
 use crate::{Hits, Search, lines, syntax::go};
+use crate::{
+    deferred,
+    syntax::go::GO,
+    type_resolution::{MAX_STEPS, arguments, base, substitute},
+};
+
 use anyhow::Result;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -78,11 +84,12 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         .prepare("SELECT name FROM go_names WHERE blob=?")?;
     let mut stmt = search.db.prepare(include_str!("search.sql"))?;
     for (qualifier, local) in targets {
+        if let Some((owner, method)) = local.split_once('.') {
+            methods(search, &packages, qualifier, owner, method, def, &mut hits)?;
+            continue;
+        }
         let key = go::key(local, None);
         search.db.execute("DELETE FROM matches", [])?;
-        if local.contains('.') {
-            search.extra(&format!("{}{key}", go::INTERFACE), true)?;
-        }
         if search.compressed {
             crate::blocks::lookup(search.db, &key, true, search.jobs)?;
         }
@@ -110,7 +117,7 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
         if allowed.is_empty() {
             continue;
         }
-        chained(search, local, &allowed, &mut hits)?;
+
         search.db.execute("DELETE FROM matches", [])?;
         if search.compressed {
             crate::blocks::lookup(search.db, &key, false, search.jobs)?;
@@ -137,51 +144,389 @@ pub fn search(search: &Search, symbol: &str, def: bool) -> Result<Hits> {
     Ok(hits)
 }
 
-// Go package identity includes the directory even for unqualified searches.
-// A test package in the same directory is a separate namespace.
-fn chained(
-    search: &Search,
-    local: &str,
-    allowed: &HashSet<(String, String)>,
-    hits: &mut Hits,
-) -> Result<()> {
-    use crate::type_resolution::{arguments, base, substitute};
-    let Some((wanted, last)) = local.split_once('.') else {
-        return Ok(());
-    };
-    let mut cache = HashMap::new();
-    for site in crate::deferred::rows(search, 'G', last, false)? {
-        let pkg = (directory(&site.file).to_owned(), site.package);
-        if !allowed.contains(&pkg) {
-            continue;
+impl Packages {
+    fn scope(&self, file: &str, pkg: &str) -> String {
+        let path = self.import_path(directory(file));
+        if pkg.ends_with("_test") {
+            format!("{path}#{pkg}")
+        } else {
+            path
         }
-        let mut parts = site.source.split(';');
-        let mut owner = parts.next().unwrap().to_owned();
-        for op in parts {
-            let key = if owner.is_empty() {
-                base(op).to_owned()
+    }
+}
+
+// Qualify type arguments before substitution: a slot's actual type belongs
+// to the caller, while literal names in a signature belong to its package.
+fn qualify(scope: &str, ty: &str) -> String {
+    let name = base(ty);
+    let mut result = if name.contains(GO) || name.starts_with(['@', '^', '?']) || name.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{scope}{GO}{name}")
+    };
+    if name.len() != ty.len() {
+        result.push('<');
+        for (i, arg) in arguments(ty).into_iter().enumerate() {
+            if i > 0 {
+                result.push(',');
+            }
+            result.push_str(&qualify(scope, arg));
+        }
+        result.push('>');
+    }
+    result
+}
+
+#[derive(Default)]
+struct Members {
+    direct: HashSet<String>,
+    fields: HashSet<String>,
+    parents: HashMap<String, HashSet<String>>,
+    packages: HashMap<String, String>,
+}
+
+impl Members {
+    fn load(search: &Search, paths: &Packages, owner: &str, last: &str, def: bool) -> Result<Self> {
+        let mut m = Self::default();
+        for row in deferred::rows(search, 'M', last, true)? {
+            let scope = paths.scope(&row.file, &row.package);
+            m.packages.insert(scope.clone(), row.package);
+            if let Some(name) = row.source.strip_prefix('!') {
+                m.fields.insert(qualify(&scope, name));
             } else {
-                format!("{}.{}", base(&owner), base(op))
-            };
-            if !cache.contains_key(&key) {
-                let mut signatures = HashMap::new();
-                for row in crate::deferred::rows(search, 'G', &key, true)? {
-                    let signature = signatures
-                        .entry((directory(&row.file).to_owned(), row.package))
-                        .or_insert_with(|| Some(row.source.clone()));
-                    if signature.as_ref() != Some(&row.source) {
-                        *signature = None;
+                m.direct.insert(qualify(&scope, &row.source));
+            }
+        }
+        if m.direct.is_empty() {
+            return Ok(m);
+        }
+        // Load only the embedding component of the requested receiver. Ref
+        // queries need both directions to find callers of a promoted method.
+        let mut pending = vec![owner.to_string()];
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            for row in deferred::rows(search, 'E', &name, true)? {
+                let scope = paths.scope(&row.file, &row.package);
+                m.packages.insert(scope.clone(), row.package);
+                let parent = qualify(&scope, &row.source);
+                pending.push(row.source.rsplit(GO).next().unwrap().into());
+                m.parents
+                    .entry(qualify(&scope, &name))
+                    .or_default()
+                    .insert(parent);
+            }
+            if !def {
+                for row in deferred::rows(search, 'e', &name, true)? {
+                    pending.push(row.source);
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    fn resolve(&self, owner: &str) -> Result<Option<String>> {
+        nearest(owner, |name| {
+            if self.fields.contains(name) {
+                return Ok(Selection::Direct(None));
+            }
+            if self.direct.contains(name) {
+                return Ok(Selection::Direct(Some(name.to_owned())));
+            }
+            Ok(Selection::Embedded(
+                self.parents
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+            ))
+        })
+    }
+}
+
+enum Selection {
+    // Even a declaration without a usable type shadows deeper members.
+    Direct(Option<String>),
+    Embedded(Vec<String>),
+}
+
+// Stop at the first matching depth. Retain multiplicity when paths merge
+// before the declaration, without expanding cyclic or diamond paths twice.
+fn nearest(
+    owner: &str,
+    mut select: impl FnMut(&str) -> Result<Selection>,
+) -> Result<Option<String>> {
+    let mut frontier = HashMap::from([(owner.to_owned(), false)]);
+    let mut seen = HashSet::new();
+    for _ in 0..=MAX_STEPS {
+        let mut result = None;
+        let mut next = HashMap::new();
+        for (ty, ambiguous) in frontier {
+            if seen.contains(&ty) {
+                continue;
+            }
+            match select(&ty)? {
+                Selection::Direct(value) => {
+                    if ambiguous || result.is_some() || value.is_none() {
+                        return Ok(None);
+                    }
+                    result = value;
+                }
+                Selection::Embedded(parents) => {
+                    for parent in parents {
+                        next.entry(parent)
+                            .and_modify(|v| *v = true)
+                            .or_insert(ambiguous);
                     }
                 }
-                cache.insert(key.clone(), signatures);
             }
-            let Some(Some(template)) = cache[&key].get(&pkg) else {
-                owner.clear();
-                break;
-            };
-            owner = substitute(template, &arguments(&owner), Some(&arguments(op)));
+            seen.insert(ty);
         }
-        if base(&owner) == wanted {
+        if result.is_some() || next.is_empty() {
+            return Ok(result);
+        }
+        frontier = next;
+    }
+    Ok(None)
+}
+
+fn methods(
+    search: &Search,
+    paths: &Packages,
+    qualifier: Option<&str>,
+    owner: &str,
+    last: &str,
+    def: bool,
+    hits: &mut Hits,
+) -> Result<()> {
+    let m = Members::load(search, paths, owner, last, def)?;
+    let mut roots = HashSet::new();
+    for ty in m.direct.iter().chain(m.parents.keys()) {
+        let Some((scope, name)) = ty.split_once(GO) else {
+            continue;
+        };
+        if name == owner
+            && qualifier.is_none_or(|q| q == scope || m.packages.get(scope).is_some_and(|p| q == p))
+            && let Some(root) = m.resolve(ty)?
+        {
+            roots.insert(root);
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let mut targets = roots.clone();
+    if !def {
+        for ty in m.parents.keys() {
+            if m.resolve(ty)?.is_some_and(|r| roots.contains(&r)) {
+                targets.insert(ty.clone());
+            }
+        }
+        chained(search, paths, last, &targets, hits)?;
+    }
+    let mut keys = HashMap::<String, HashSet<&str>>::new();
+    for ty in &targets {
+        let Some((scope, name)) = ty.split_once(GO) else {
+            continue;
+        };
+        keys.entry(format!("{name}.{last}"))
+            .or_default()
+            .insert(scope);
+    }
+    let mut stmt = search.db.prepare(include_str!("search.sql"))?;
+    let mut package = search
+        .db
+        .prepare("SELECT name FROM go_names WHERE blob=?")?;
+    for (local, scopes) in keys {
+        let key = go::key(&local, None);
+        search.db.execute("DELETE FROM matches", [])?;
+        if def {
+            search.extra(&format!("{}{key}", go::INTERFACE), true)?;
+        }
+        if search.compressed {
+            crate::blocks::lookup(search.db, &key, def, search.jobs)?;
+        }
+        let mut rows = stmt.query(params![search.id, key, def, true])?;
+        while let Some(row) = rows.next()? {
+            let file: String = row.get(0)?;
+            let pkg: String = package.query_row([row.get::<_, i64>(2)?], |r| r.get(0))?;
+            if scopes.contains(paths.scope(&file, &pkg).as_str()) {
+                hits.push((file, lines::unpack(row.get_ref(1)?)?));
+            }
+        }
+        drop(rows);
+        if !def {
+            search.db.execute("DELETE FROM matches", [])?;
+            for scope in scopes {
+                if !scope.is_empty() {
+                    search.extra(&go::key(&local, Some(scope)), false)?;
+                }
+            }
+            let mut rows = stmt.query(params![search.id, "", false, true])?;
+            while let Some(row) = rows.next()? {
+                hits.push((row.get(0)?, lines::unpack(row.get_ref(1)?)?));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Cache both positive and negative lookups for the duration of one query.
+#[derive(Default)]
+struct Signatures {
+    dots: HashMap<String, Vec<String>>,
+    type_paths: HashMap<String, HashSet<String>>,
+    values: HashMap<String, HashMap<String, Option<String>>>,
+    parents: HashMap<String, HashMap<String, Vec<String>>>,
+    blockers: HashMap<String, HashSet<String>>,
+}
+
+impl Signatures {
+    // Only accept a single, verified package for a bare exported result.
+    fn result(
+        &mut self,
+        search: &Search,
+        paths: &Packages,
+        row: &deferred::Row,
+        pkg: &str,
+    ) -> Result<String> {
+        let name = base(&row.source);
+        let local = qualify(pkg, &row.source);
+        let Some(imports) = self.dots.get(&row.file) else {
+            return Ok(local);
+        };
+        if name.contains(GO) || !name.starts_with(char::is_uppercase) {
+            return Ok(local);
+        }
+        if !self.type_paths.contains_key(name) {
+            let key = go::key(name, None);
+            search.db.execute("DELETE FROM matches", [])?;
+            if search.compressed {
+                crate::blocks::lookup(search.db, &key, true, search.jobs)?;
+            }
+            let mut stmt = search.db.prepare_cached(include_str!("search.sql"))?;
+            let mut rows = stmt.query(params![search.id, key, true, false])?;
+            let mut found = HashSet::new();
+            while let Some(row) = rows.next()? {
+                found.insert(paths.import_path(directory(row.get_ref(0)?.as_str()?)));
+            }
+            self.type_paths.insert(name.to_owned(), found);
+        }
+        let found = &self.type_paths[name];
+        let mut choices = imports.iter().filter(|p| found.contains(*p));
+        let Some(path) = choices.next() else {
+            return Ok(local);
+        };
+        if choices.next().is_some() || found.contains(pkg) {
+            return Ok("?".into());
+        }
+        Ok(qualify(pkg, &format!("{path}{GO}{}", row.source)))
+    }
+
+    fn lookup(
+        &mut self,
+        search: &Search,
+        paths: &Packages,
+        scope: &str,
+        key: &str,
+    ) -> Result<Option<Option<String>>> {
+        if !self.values.contains_key(key) {
+            let mut signatures = HashMap::new();
+            for row in deferred::rows(search, 'G', key, true)? {
+                let pkg = paths.scope(&row.file, &row.package);
+                let ty = self.result(search, paths, &row, &pkg)?;
+                let entry = signatures.entry(pkg).or_insert_with(|| Some(ty.clone()));
+                if entry.as_ref() != Some(&ty) {
+                    *entry = None;
+                }
+            }
+            self.values.insert(key.to_owned(), signatures);
+        }
+        Ok(self.values[key].get(scope).cloned())
+    }
+
+    fn member(
+        &mut self,
+        search: &Search,
+        paths: &Packages,
+        owner: &str,
+        op: &str,
+    ) -> Result<Option<String>> {
+        nearest(owner, |ty| {
+            let Some((scope, name)) = ty.split_once(GO) else {
+                return Ok(Selection::Direct(None));
+            };
+            let key = format!("{name}.{op}");
+            if let Some(value) = self.lookup(search, paths, scope, &key)? {
+                return Ok(Selection::Direct(value));
+            }
+            if !self.parents.contains_key(name) {
+                let mut edges = HashMap::<String, Vec<String>>::new();
+                for row in deferred::rows(search, 'E', name, true)? {
+                    let pkg = paths.scope(&row.file, &row.package);
+                    let parent = qualify(&pkg, &row.source);
+                    let parents = edges.entry(pkg).or_default();
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+                self.parents.insert(name.to_owned(), edges);
+            }
+            if let Some(parents) = self.parents[name].get(scope) {
+                // A method with no usable return type also hides deeper methods.
+                let member = op.trim_start_matches('%').split('#').next().unwrap();
+                if !self.blockers.contains_key(member) {
+                    let mut blockers = HashSet::new();
+                    for row in deferred::rows(search, 'M', member, true)? {
+                        blockers.insert(qualify(
+                            &paths.scope(&row.file, &row.package),
+                            row.source.trim_start_matches('!'),
+                        ));
+                    }
+                    self.blockers.insert(member.into(), blockers);
+                }
+                if self.blockers[member].contains(ty) {
+                    return Ok(Selection::Direct(None));
+                }
+                return Ok(Selection::Embedded(parents.clone()));
+            }
+            Ok(Selection::Embedded(vec![]))
+        })
+    }
+}
+
+fn chained(
+    search: &Search,
+    paths: &Packages,
+    last: &str,
+    targets: &HashSet<String>,
+    hits: &mut Hits,
+) -> Result<()> {
+    let mut cache = Signatures::default();
+    for row in deferred::rows(search, 'D', "", true)? {
+        cache.dots.entry(row.file).or_default().push(row.source);
+    }
+    'sites: for site in deferred::rows(search, 'G', last, false)? {
+        let caller = paths.scope(&site.file, &site.package);
+        let mut parts = site.source.split(';');
+        let mut owner = qualify(&caller, parts.next().unwrap());
+        for op in parts {
+            let template = if owner.is_empty() {
+                let (path, name) = base(op).split_once(GO).unwrap_or((&caller, base(op)));
+                cache.lookup(search, paths, path, name)?.flatten()
+            } else {
+                cache.member(search, paths, base(&owner), base(op))?
+            };
+            let Some(template) = template else {
+                continue 'sites;
+            };
+            let params = qualify(&caller, op);
+            owner = substitute(&template, &arguments(&owner), Some(&arguments(&params)));
+        }
+        if targets.contains(base(&owner)) {
             hits.push((site.file, site.lines));
         }
     }

@@ -90,7 +90,7 @@ committags ref 'lib/utils.js#normalizeType'
 committags ref Vector3.copy
 ```
 
-JavaScript / JSX でも TypeScript と共通のスコープ解析を使います。ES Modules、CommonJS、クラス継承、prototype への代入、JSDoc による型の絞り込みに対応します。型が分からないコールバック引数などは `ref send` のように単純名で検索してください。モジュールパスやクラス名などの辞書化で索引キーを `tree-sitter-v26` に更新したため、既存の Tree-sitter 索引は初回に再構築されます。[対応範囲と Express・three.js の評価](docs/javascript-scopes.md)
+JavaScript / JSX でも TypeScript と共通のスコープ解析を使います。ES Modules、CommonJS、クラス継承、prototype への代入、JSDoc による型の絞り込みに対応します。型が分からないコールバック引数などは `ref send` のように単純名で検索してください。[対応範囲と Express・three.js の評価](docs/javascript-scopes.md)
 
 ### TypeScript の修飾名検索（実験的）
 
@@ -113,11 +113,11 @@ committags ref k8s.io/kubernetes/pkg/kubelet.NewMainKubelet
 committags --rev HEAD~1 def k8s.io/api/core/v1.Pod.DeepCopyInto
 ```
 
-型名・パッケージ名・import パスをドットで連結します。`A.B` では型 A のメソッドとパッケージ A の関数・型を両方探します。同名パッケージを区別するには完全な import パスを使います。ポインタやジェネリックのレシーバーも `Job.Run` のように指定します。同一ディレクトリ・同一パッケージの別ファイルも含めて、関数・メソッドの単一の戻り値を最大8段たどり、レシーバーや関数の明示的な型引数を使います。Go のツールチェーンや LSP は不要です。
+型名・パッケージ名・import パスをドットで連結します。`A.B` では型 A のメソッドとパッケージ A の関数・型を両方探します。同名パッケージを区別するには完全な import パスを使います。ポインタやジェネリックのレシーバーも `Job.Run` のように指定します。別パッケージを含む関数・メソッドの戻り値を最大8段たどります。`c, err := api.New()` のような複数戻り値、明示的な型引数、構造体フィールド、埋め込みで昇格したメソッドにも対応します。Go のツールチェーンや LSP は不要です。
 
-`ref` は型注釈、構造体リテラル、`new(T)`、import 別名などから候補を絞ります。インターフェース経由の呼び出しには宣言されたインターフェース名を使ってください。呼び出し先の型が不明な場合は `ref Run` のような単純名で広く検索できます。[仕組み・制約・Kubernetes での実測](docs/go-scopes.md)
+`ref` は型注釈、構造体リテラル、`new(T)`、import 別名などから候補を絞ります。インターフェース経由の呼び出しには宣言されたインターフェース名を使ってください。呼び出し先の型が不明な場合は `ref Run` のような単純名で広く検索できます。[仕組みと制約](docs/go-scopes.md)・[containerd、etcd、Traefik の評価](docs/go-repository-evaluation.md)
 
-Rust と Go のファイル間検索は `tree-sitter-v24` で保存形式を変更しました。初回利用時に再構築されます。旧索引は GC まで残ります。[検索時間と11世代の容量比較](docs/return-resolution-evaluation.md)
+Go の検索拡張に伴い索引キーを `tree-sitter-v27` に更新しました。初回利用時に再構築されます。旧索引は GC まで残ります。[検索時間と11世代の容量比較](docs/return-resolution-evaluation.md)
 
 ### Rust の修飾名検索（実験的）
 

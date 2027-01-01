@@ -269,10 +269,10 @@ func use(j Job, a Alias, e Embedded, h Holder) {
         |c| {
             c.check("def", "jobs.Job.Run", "jobs.go:3\n");
             c.gap(
-                "type aliases, promoted methods, fields and method values",
+                "type aliases and method values",
                 "ref",
                 "jobs.Job.Run",
-                "jobs.go:9\njobs.go:13\n",
+                "jobs.go:9\njobs.go:11\njobs.go:12\njobs.go:13\n",
                 "jobs.go:9\njobs.go:10\njobs.go:11\njobs.go:12\njobs.go:13\njobs.go:14\n",
             );
         },
@@ -2652,4 +2652,269 @@ fn javascript_dictionary_mixes_literal_and_encoded_sites_across_snapshots() {
         );
         assert_eq!(cli(&root, z, &["ref", symbol]).0, hits);
     }
+}
+
+#[test]
+fn go_result_positions_imports_and_field_chains() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/app\n"),
+            (
+                "model/job.go",
+                "package model\ntype Job struct{}\nfunc (*Job) Run(){}\ntype Box[T any] struct{ Value T }\n",
+            ),
+            (
+                "factory/f.go",
+                r#"package factory
+import m "example.org/app/model"
+type Client struct { Next *m.Job }
+func New() (client *Client, err error) { panic(0) }
+func (c *Client) Pair() (a,b *m.Job) { panic(0) }
+func Wrap() m.Box[*m.Job] { panic(0) }
+func Get() *Client { panic(0) }
+"#,
+            ),
+            (
+                "app.go",
+                r#"package app
+import f "example.org/app/factory"
+type Job struct{}
+func (Job) Run(){}
+func use(){
+    c,err := f.New()
+    c.Next.Run()
+    err.Run()
+    _, job := c.Pair()
+    job.Run()
+    f.Wrap().Value.Run()
+    f.Get().Next.Run()
+    f.New().Next.Run()
+    { c := Job{}; c.Run() }
+    c.Next.Run()
+    var a,b = c.Pair()
+    a.Run(); b.Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "example.org/app/model.Job.Run",
+                "app.go:7\napp.go:10\napp.go:11\napp.go:12\napp.go:15\napp.go:17\n",
+            );
+            c.check("ref", "app.Job.Run", "app.go:14\n");
+            c.check("ref", "factory.Client.Pair", "app.go:9\napp.go:16\n");
+        },
+    );
+}
+
+#[test]
+fn go_promoted_methods_ambiguity_cycles_and_overrides() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/app\n"),
+            (
+                "lib/base.go",
+                "package lib\ntype Base struct{}\nfunc (*Base) Run(){}\ntype Other struct{}\nfunc (Other) Run(){}\n",
+            ),
+            (
+                "use.go",
+                r#"package app
+import x "example.org/app/lib"
+type A struct{ *x.Base }
+type B struct{ A }
+type C struct{ x.Other; A }
+type D struct{ A; x.Base }
+type E struct{ x.Base; x.Other }
+type F struct{ x.Base }
+func (F) Run(){}
+type G struct{ x.Base; Run func() }
+type H struct{ *H }
+type I struct{ x.Base }
+type Diamond struct{ A; I }
+func use(a A,b B,c C,d D,e E,f F,g G,h H,v Diamond){
+    a.Run()
+    b.Run()
+    c.Run()
+    d.Run()
+    e.Run()
+    f.Run()
+    g.Run()
+    h.Run()
+    v.Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "app.B.Run", "lib/base.go:3\n");
+            c.check("def", "app.E.Run", "");
+            c.check("def", "app.H.Run", "");
+            c.check("ref", "lib.Base.Run", "use.go:15\nuse.go:16\nuse.go:18\n");
+            c.check("ref", "lib.Other.Run", "use.go:17\n");
+            c.check("ref", "app.F.Run", "use.go:20\n");
+        },
+    );
+}
+
+#[test]
+fn go_promoted_field_and_interface_result() {
+    fixture(
+        &[
+            (
+                "api.go",
+                r#"package api
+type Task interface { Start() }
+type Process interface { Task }
+type Client interface { Make() (Process,error) }
+type Config struct { client Client }
+type Worker struct { *Config }
+"#,
+            ),
+            (
+                "use.go",
+                r#"package api
+func use(w Worker){
+    p, _ := w.client.Make()
+    p.Start()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "api.Client.Make", "use.go:3\n");
+            c.check("ref", "api.Task.Start", "use.go:4\n");
+            c.check("def", "api.Process.Start", "api.go:2\n");
+        },
+    );
+}
+
+#[test]
+fn go_dot_imported_result_and_ambiguous_candidates() {
+    fixture(
+        &[
+            ("go.mod", "module sample.org/root\n"),
+            (
+                "a/model.go",
+                "package a\ntype Client struct{}\nfunc (Client) Close(){}\n",
+            ),
+            (
+                "b/model.go",
+                "package b\ntype Client struct{}\nfunc (Client) Close(){}\n",
+            ),
+            (
+                "make.go",
+                "package app\nimport . \"sample.org/root/a\"\nfunc create() (*Client,error){panic(0)}\nfunc here(){ c,_:=create();c.Close() }\n",
+            ),
+            (
+                "ambiguous.go",
+                "package app\nimport . \"sample.org/root/a\"\nimport . \"sample.org/root/b\"\nfunc unknown() *Client { panic(0) }\n",
+            ),
+            (
+                "use.go",
+                "package app\nfunc use(){ c,_:=create();c.Close()\nunknown().Close() }\n",
+            ),
+        ],
+        |c| {
+            c.check("ref", "a.Client.Close", "make.go:4\nuse.go:2\n");
+            c.check("ref", "b.Client.Close", "");
+        },
+    );
+}
+
+#[test]
+fn go_imported_result_tracks_declaration_only_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("lib")).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module example.org/demo\n").unwrap();
+    for i in 0..30 {
+        fs::write(root.join(format!("empty{i}.go")), "package main\n").unwrap();
+    }
+    fs::write(
+        root.join("lib/types.go"),
+        "package lib\ntype A struct{}\nfunc(A) Run(){}\ntype B struct{}\nfunc(B) Run(){}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.go"),
+        "package main\nimport l \"example.org/demo/lib\"\nfunc main(){ v,_:=l.New();v.Run() }\n",
+    )
+    .unwrap();
+    for result in ["A", "B"] {
+        fs::write(root.join("lib/factory.go"),format!("package lib\ntype Item struct{{ {result} }}\nfunc New() (*Item,error){{panic(0)}}\n")).unwrap();
+        commit(&root);
+        for z in [false, true] {
+            let (hits, log) = cli(&root, z, &["ref", &format!("lib.{result}.Run")]);
+            assert_eq!(hits, "main.go:3\n");
+            if result == "B" {
+                assert!(log.contains("kind=delta"), "{log}");
+                assert_eq!(cli(&root, z, &["ref", "lib.A.Run"]).0, "");
+                cli(&root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(&root, z, &["ref", "lib.A.Run", "--rev", "HEAD~1"]).0,
+                    hits
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn go_result_type_arguments_keep_caller_and_declaration_packages() {
+    fixture(
+        &[
+            ("go.mod", "module test.org/root\n"),
+            (
+                "lib/lib.go",
+                r#"package lib
+type Local struct{}
+func (Local) Run(){}
+type Pair[T any] struct { First T; Second Local }
+func New[T any]() (Pair[T],error){panic(0)}
+"#,
+            ),
+            (
+                "app.go",
+                r#"package app
+import f "test.org/root/lib"
+type Local struct{}
+func (Local) Run(){}
+func use(){
+    pair, _ := f.New[Local]()
+    pair.First.Run()
+    pair.Second.Run()
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check("ref", "lib.Local.Run", "app.go:8\n");
+            c.check("ref", "app.Local.Run", "app.go:7\n");
+        },
+    );
+}
+
+#[test]
+fn go_deep_diamond_does_not_select_a_shared_ancestor() {
+    fixture(
+        &[(
+            "a.go",
+            r#"package app
+type Base struct{}
+func(Base) Run(){}
+type Inner struct{ Base }
+type A struct{ Inner }
+type B struct{ Inner }
+type Outer struct{ A; B }
+func use(x Outer){ x.Run() }
+"#,
+        )],
+        |c| {
+            c.check("def", "app.Outer.Run", "");
+            c.check("ref", "app.Base.Run", "");
+        },
+    );
 }

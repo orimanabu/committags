@@ -4,7 +4,7 @@ use crate::{
     modules::Link,
     parser::Tags,
     type_resolution::{
-        INTERNAL, MAX_STEPS, Returns, base, explicit_args, member, named_type, result_type,
+        INTERNAL, MAX_STEPS, Returns, base, defer, explicit_args, member, named_type, result_type,
     },
 };
 use anyhow::{Context, Result};
@@ -73,6 +73,7 @@ impl Extractor {
             bindings: Vec::new(),
             returns: Returns::default(),
             sites: Sites::default(),
+            members: HashMap::new(),
         };
         let package = root
             .named_children(&mut root.walk())
@@ -96,10 +97,24 @@ impl Extractor {
         }
         for child in root.named_children(&mut root.walk()) {
             if matches!(child.kind(), "function_declaration" | "method_declaration") {
-                visitor.signature(child);
+                visitor.signature(child, None);
+            } else if child.kind() == "type_declaration" {
+                for spec in child
+                    .named_children(&mut child.walk())
+                    .filter(|n| n.kind() == "type_spec")
+                {
+                    visitor.structure(spec);
+                }
             }
         }
         visitor.walk(root, 0)?;
+        for (key, data) in visitor.members {
+            links.push(Link::Deferred {
+                blob: id,
+                key,
+                data,
+            });
+        }
         visitor.sites.store('G', id, &visitor.returns, links);
         Ok(())
     }
@@ -108,6 +123,7 @@ impl Extractor {
 struct Visitor<'a, 't> {
     returns: Returns,
     sites: Sites,
+    members: HashMap<String, Vec<u8>>,
     compressed: bool,
     source: &'a [u8],
     tags: &'t mut Tags,
@@ -115,6 +131,15 @@ struct Visitor<'a, 't> {
     imports: HashMap<&'a str, &'a str>,
     // The innermost binding wins, even if its type is unknown.
     bindings: Vec<(&'a str, Option<String>)>,
+}
+
+// Arity prevents a multi-result declaration from matching a single-value call.
+fn slot(name: &str, arity: usize, index: usize) -> String {
+    if arity == 1 {
+        name.into()
+    } else {
+        format!("{name}#{arity}:{index}")
+    }
 }
 
 fn unwrapped(mut n: Node) -> Node {
@@ -168,35 +193,103 @@ impl<'a> Visitor<'a, '_> {
     fn ty(&self, n: Node) -> Option<String> {
         named_type(n, &[], 0, &|n| self.path(n))
     }
-    fn signature(&mut self, n: Node) -> Option<()> {
+    fn metadata(&mut self, key: String, value: &str) {
+        let buf = self.members.entry(key).or_default();
+        buf.extend(value.as_bytes());
+        buf.push(0);
+    }
+
+    fn structure(&mut self, spec: Node) -> Option<()> {
+        let name = self.text(spec.child_by_field_name("name")?);
+        let ty = spec.child_by_field_name("type")?;
+        let list = match ty.kind() {
+            "interface_type" => ty,
+            "struct_type" => ty
+                .named_children(&mut ty.walk())
+                .find(|n| n.kind() == "field_declaration_list")?,
+            _ => return None,
+        };
+        let embeds = list.named_children(&mut list.walk()).any(|item| {
+            item.kind() == "field_declaration" && item.child_by_field_name("name").is_none()
+        });
+        for item in list.named_children(&mut list.walk()) {
+            if item.kind() == "method_elem" {
+                self.signature(item, Some(name));
+                continue;
+            }
+            let field = match item.kind() {
+                "field_declaration" => item.child_by_field_name("type"),
+                "type_elem" if item.named_child_count() == 1 => item.named_child(0),
+                _ => None,
+            };
+            let Some(field) = field else { continue };
+            let mut fields: Vec<_> = item
+                .children_by_field_name("name", &mut item.walk())
+                .map(|n| self.text(n))
+                .collect();
+            let target =
+                result_type(spec, field, "", |t| self.path(t)).map(|s| s.replace('^', "@"));
+            if fields.is_empty()
+                && let Some(parent) = &target
+            {
+                let parent = base(parent);
+                self.metadata(format!("E+{name}"), parent);
+                self.metadata(format!("e+{}", parent.rsplit(GO).next()?), name);
+                if item.kind() == "type_elem" {
+                    continue;
+                }
+                fields.push(parent.rsplit(GO).next()?);
+            }
+            for field in fields {
+                if embeds {
+                    self.metadata(format!("M+{field}"), &format!("!{name}"));
+                }
+                self.returns
+                    .insert(format!("{name}.%{field}"), target.clone());
+            }
+        }
+        Some(())
+    }
+
+    fn signature(&mut self, n: Node, interface: Option<&str>) -> Option<()> {
         let name = self.text(n.child_by_field_name("name")?);
         let owner = match n.child_by_field_name("receiver") {
             Some(r) => self.ty(r.named_child(0)?.child_by_field_name("type")?)?,
-            None => String::new(),
+            None => interface.unwrap_or_default().into(),
         };
         let key = if owner.is_empty() {
-            name.into()
+            name.to_owned()
         } else {
+            self.metadata(format!("M+{name}"), base(&owner));
             format!("{}.{name}", base(&owner))
         };
-        let result = n.child_by_field_name("result").and_then(|mut ty| {
-            if ty.kind() == "parameter_list" {
-                if ty.named_child_count() != 1 {
-                    return None;
-                }
-                let decl = ty.named_child(0)?;
-                if decl
+        let Some(result) = n.child_by_field_name("result") else {
+            self.returns.insert(key, None);
+            return Some(());
+        };
+        let mut slots = vec![];
+        if result.kind() == "parameter_list" {
+            for decl in result
+                .named_children(&mut result.walk())
+                .filter(|n| !n.is_extra())
+            {
+                let arity = decl
                     .children_by_field_name("name", &mut decl.walk())
                     .count()
-                    > 1
-                {
-                    return None;
-                }
-                ty = decl.child_by_field_name("type")?;
+                    .max(1);
+                slots.extend(std::iter::repeat_n(
+                    decl.child_by_field_name("type")?,
+                    arity,
+                ));
             }
-            result_type(n, ty, &owner, |t| self.path(t))
-        });
-        self.returns.insert(key, result);
+        } else {
+            slots.push(result)
+        }
+        let arity = slots.len();
+        for (index, ty) in slots.into_iter().enumerate() {
+            let result = result_type(n, ty, &owner, |t| self.path(t));
+            self.returns.insert(slot(&key, arity, index), result);
+        }
         Some(())
     }
     fn path(&self, n: Node) -> Option<String> {
@@ -218,7 +311,18 @@ impl<'a> Visitor<'a, '_> {
             _ => None,
         }
     }
+    // Dot imports require the declaration snapshot even for a local call.
+    fn call(&self, owner: &str, name: &str, args: &[String]) -> Option<String> {
+        if self.members.contains_key("D+") {
+            defer(owner, name, args)
+        } else {
+            self.returns.call(owner, ".", name, args)
+        }
+    }
     fn infer(&self, n: Node, depth: usize) -> Option<String> {
+        self.infer_slot(n, depth, 1, 0)
+    }
+    fn infer_slot(&self, n: Node, depth: usize, arity: usize, index: usize) -> Option<String> {
         let mut n = unwrapped(n);
         if n.kind() == "unary_expression" && self.text(n.child_by_field_name("operator")?) == "&" {
             n = unwrapped(n.child_by_field_name("operand")?);
@@ -226,7 +330,8 @@ impl<'a> Visitor<'a, '_> {
         match n.kind() {
             "composite_literal" => self.ty(n.child_by_field_name("type")?),
             "call_expression"
-                if self.text(n.child_by_field_name("function")?) == "new"
+                if arity == 1
+                    && self.text(n.child_by_field_name("function")?) == "new"
                     && self.local("new").is_none() =>
             {
                 self.ty(n.child_by_field_name("arguments")?.named_child(0)?)
@@ -234,27 +339,42 @@ impl<'a> Visitor<'a, '_> {
             "call_expression" if depth < MAX_STEPS => {
                 let f = unwrapped(n.child_by_field_name("function")?);
                 match f.kind() {
-                    "identifier" if self.local(self.text(f)).is_none() => self.returns.call(
+                    "identifier" if self.local(self.text(f)).is_none() => self.call(
                         "",
-                        ".",
-                        self.text(f),
+                        &slot(self.text(f), arity, index),
                         &explicit_args(n, |t| self.path(t)),
                     ),
                     "index_expression" => {
                         let name = f.child_by_field_name("operand")?;
+                        let arg = self.ty(f.child_by_field_name("index")?)?;
+                        if name.kind() == "selector_expression" {
+                            return defer("", &slot(&self.path(name)?, arity, index), &[arg]);
+                        }
                         if name.kind() != "identifier" || self.local(self.text(name)).is_some() {
                             return None;
                         }
-                        let arg = self.ty(f.child_by_field_name("index")?)?;
-                        self.returns.call("", ".", self.text(name), &[arg])
+                        self.call("", &slot(self.text(name), arity, index), &[arg])
                     }
                     "selector_expression" => {
+                        let method = slot(self.text(f.child_by_field_name("field")?), arity, index);
+                        if let Some(path) = self.path(f) {
+                            let (pkg, _) = path.split_once(GO)?;
+                            return defer(
+                                "",
+                                &format!("{pkg}{GO}{method}"),
+                                &explicit_args(n, |t| self.path(t)),
+                            );
+                        }
                         let owner = self.infer(f.child_by_field_name("operand")?, depth + 1)?;
-                        let method = self.text(f.child_by_field_name("field")?);
-                        self.returns.call(&owner, ".", method, &[])
+                        self.call(&owner, &method, &[])
                     }
                     _ => None,
                 }
+            }
+            "selector_expression" if depth < MAX_STEPS => {
+                let owner = self.infer(n.child_by_field_name("operand")?, depth + 1)?;
+                let field = self.text(n.child_by_field_name("field")?);
+                self.returns.call(&owner, ".", &format!("%{field}"), &[])
             }
             "identifier" => self.local(self.text(n))?.clone(),
             _ => None,
@@ -275,7 +395,7 @@ impl<'a> Visitor<'a, '_> {
                     return None;
                 }
             }
-            "selector_expression" => self.ty(value)?,
+            "selector_expression" => self.ty(value).or_else(|| self.infer(value, 0))?,
             _ => self.infer(value, 0)?,
         };
         Some(member(&owner, ".", method))
@@ -300,7 +420,16 @@ impl<'a> Visitor<'a, '_> {
                 let inferred = if field("type").is_some() {
                     ty.clone()
                 } else {
-                    value.and_then(|v| self.infer(v, 0))
+                    if names.len() > 1
+                        && let Some(call) = values
+                            .filter(|v| v.named_child_count() == 1)
+                            .and_then(|v| v.named_child(0))
+                            .filter(|v| unwrapped(*v).kind() == "call_expression")
+                    {
+                        self.infer_slot(call, 0, names.len(), i)
+                    } else {
+                        value.and_then(|v| self.infer(v, 0))
+                    }
                 };
                 (self.text(*name), inferred)
             })
@@ -322,9 +451,14 @@ impl<'a> Visitor<'a, '_> {
                     let alias = field("name")
                         .map(|n| self.text(n))
                         .or_else(|| path.rsplit('/').next());
+                    if path.contains([GO, ';', '<', '>', ',', '@', '^', '\0']) {
+                        return Ok(());
+                    }
+                    if alias == Some(".") {
+                        self.metadata("D+".into(), path);
+                    }
                     if let Some(alias) = alias
                         && !matches!(alias, "_" | ".")
-                        && !path.contains(GO)
                     {
                         self.imports.insert(alias, path);
                     }

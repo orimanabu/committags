@@ -45,8 +45,10 @@ cargo test --locked --example rust_scopes
 | 履歴 | `module_paths_follow_snapshots_and_interface_receivers` | 入れ子の go.mod、同じ blob、module 行だけの変更、GC と過去リビジョン |
 | パス | `vendor_copies_range_and_initializer_scope`、`no_manifest_relative_paths_and_ambiguous_short_names` | vendor、go.mod なし、パッケージ名と型名の衝突、変数コピー、複数の短い変数宣言 |
 | スコープ | `control_flow_shadows_and_restores_receivers` | if、range、関数リテラル、switch、組み込み new の遮蔽、単純名での検索 |
-| 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・メソッド、ポインタ、名前付き戻り値、型引数、複数戻り値の除外 |
-| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、埋め込み、フィールド、メソッド値 |
+| 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・メソッド、ポインタ、名前付き戻り値、型引数、複数戻り値を単独の値として使うケースの除外 |
+| 戻り値と履歴 | `result_positions_imports_and_field_chains`、`result_type_arguments_keep_caller_and_declaration_packages`、`dot_imported_result_and_ambiguous_candidates`、`imported_result_tracks_declaration_only_changes` | 戻り値位置、宣言元と呼び出し元の型引数、ドット import、宣言だけを変えた差分と GC |
+| 埋め込み | `promoted_methods_ambiguity_cycles_and_overrides`、`promoted_field_and_interface_result`、`deep_diamond_does_not_select_a_shared_ancestor` | 直接宣言、深さ、経路の競合、循環、昇格したフィールドとインターフェース |
+| 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、メソッド値（埋め込みとフィールドは解決済み） |
 | 既知の差 | `known_gaps_import_names_and_build_constraints` | ドット import、末尾とパッケージ名の不一致、ビルドタグ |
 | 既知の差 | `known_gaps_workspace_replacement_and_range_elements` | go.work の replace、range の要素型 |
 
