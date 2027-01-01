@@ -50,7 +50,8 @@ cargo test --locked --example rust_scopes
 | 埋め込み | `promoted_methods_ambiguity_cycles_and_overrides`、`promoted_field_and_interface_result`、`deep_diamond_does_not_select_a_shared_ancestor` | 直接宣言、深さ、経路の競合、循環、昇格したフィールドとインターフェース |
 | 既知の差 | `known_gaps_receivers_fields_embedding_and_aliases` | 型エイリアス、メソッド値（埋め込みとフィールドは解決済み） |
 | 既知の差 | `known_gaps_import_names_and_build_constraints` | ドット import、末尾とパッケージ名の不一致、ビルドタグ |
-| 既知の差 | `known_gaps_workspace_replacement_and_range_elements` | go.work の replace、range の要素型 |
+| 添字・range | `index_range_and_comma_ok_keep_key_value_and_bool_distinct`、`named_collection_shapes_and_imported_results`、`collection_shadowing_and_generic_calls`、`named_collection_changes_follow_snapshots_and_gc` | 配列、スライス、マップ、キーと値、名前付き型、スコープ、宣言変更時の差分と GC |
+| 既知の差 | `known_gaps_workspace_replacement_and_range_elements` | go.work の replace（range の要素型は解決済み） |
 
 ## TypeScript
 

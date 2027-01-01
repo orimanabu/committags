@@ -159,11 +159,12 @@ impl Packages {
 // to the caller, while literal names in a signature belong to its package.
 fn qualify(scope: &str, ty: &str) -> String {
     let name = base(ty);
-    let mut result = if name.contains(GO) || name.starts_with(['@', '^', '?']) || name.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{scope}{GO}{name}")
-    };
+    let mut result =
+        if name.contains(GO) || name.starts_with(['@', '^', '?', '!']) || name.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{scope}{GO}{name}")
+        };
     if name.len() != ty.len() {
         result.push('<');
         for (i, arg) in arguments(ty).into_iter().enumerate() {
@@ -514,6 +515,20 @@ fn chained(
         let mut parts = site.source.split(';');
         let mut owner = qualify(&caller, parts.next().unwrap());
         for op in parts {
+            if matches!(op, go::INDEX | go::MAP_KEY | go::MAP_VALUE) {
+                if let Some((scope, name)) = base(&owner).split_once(GO) {
+                    let key = format!("{name}.{}", go::CONTAINER);
+                    let Some(Some(template)) = cache.lookup(search, paths, scope, &key)? else {
+                        continue 'sites;
+                    };
+                    owner = substitute(&template, &arguments(&owner), None);
+                }
+                let Some(element) = go::project(&owner, op) else {
+                    continue 'sites;
+                };
+                owner = element;
+                continue;
+            }
             let template = if owner.is_empty() {
                 let (path, name) = base(op).split_once(GO).unwrap_or((&caller, base(op)));
                 cache.lookup(search, paths, path, name)?.flatten()

@@ -4,7 +4,8 @@ use crate::{
     modules::Link,
     parser::Tags,
     type_resolution::{
-        INTERNAL, MAX_STEPS, Returns, base, defer, explicit_args, member, named_type, result_type,
+        INTERNAL, MAX_STEPS, Returns, arguments, base, defer, explicit_args, member, named_type,
+        result_type,
     },
 };
 use anyhow::{Context, Result};
@@ -25,6 +26,25 @@ pub fn key(local: &str, import: Option<&str>) -> String {
         key.push_str(path);
     }
     key
+}
+
+// These operations cannot collide with Go identifiers. Unlike indexing,
+// comma-ok requires a map, and the first range variable is never a value.
+pub const INDEX: &str = "!index";
+pub const MAP_VALUE: &str = "!value";
+pub const MAP_KEY: &str = "!key";
+pub const CONTAINER: &str = "!container";
+
+pub fn project(ty: &str, op: &str) -> Option<String> {
+    let index = match (base(ty), op) {
+        ("!map", MAP_KEY) | ("!seq", INDEX) => 0,
+        ("!map", INDEX | MAP_VALUE) => 1,
+        _ => return None,
+    };
+    arguments(ty)
+        .get(index)
+        .filter(|s| **s != "?")
+        .map(|s| s.to_string())
 }
 
 pub fn manifest(source: &[u8], blob: i64, links: &mut Vec<Link>) {
@@ -203,6 +223,12 @@ impl<'a> Visitor<'a, '_> {
         let name = self.text(spec.child_by_field_name("name")?);
         let ty = spec.child_by_field_name("type")?;
         let list = match ty.kind() {
+            "map_type" | "array_type" | "slice_type" => {
+                let template = result_type(spec, ty, "", |t| self.path(t))?.replace('^', "@");
+                self.returns
+                    .insert(format!("{name}.{CONTAINER}"), Some(template));
+                return Some(());
+            }
             "interface_type" => ty,
             "struct_type" => ty
                 .named_children(&mut ty.walk())
@@ -294,6 +320,8 @@ impl<'a> Visitor<'a, '_> {
     }
     fn path(&self, n: Node) -> Option<String> {
         match n.kind() {
+            "map_type" => Some("!map".into()),
+            "array_type" | "slice_type" | "implicit_length_array_type" => Some("!seq".into()),
             "type_identifier" | "identifier" => Some(self.text(n).into()),
             "qualified_type" | "selector_expression" => {
                 let alias = n
@@ -319,6 +347,14 @@ impl<'a> Visitor<'a, '_> {
             self.returns.call(owner, ".", name, args)
         }
     }
+    fn element(&self, owner: &str, op: &str) -> Option<String> {
+        if matches!(base(owner), "!map" | "!seq") {
+            project(owner, op)
+        } else {
+            defer(owner, op, &[])
+        }
+    }
+
     fn infer(&self, n: Node, depth: usize) -> Option<String> {
         self.infer_slot(n, depth, 1, 0)
     }
@@ -335,6 +371,25 @@ impl<'a> Visitor<'a, '_> {
                     && self.local("new").is_none() =>
             {
                 self.ty(n.child_by_field_name("arguments")?.named_child(0)?)
+            }
+            "call_expression"
+                if arity == 1
+                    && self.text(n.child_by_field_name("function")?) == "make"
+                    && self.local("make").is_none() =>
+            {
+                self.ty(n.child_by_field_name("arguments")?.named_child(0)?)
+            }
+            "index_expression" if depth < MAX_STEPS => {
+                let op = match (arity, index) {
+                    (1, 0) => INDEX,
+                    (2, 0) => MAP_VALUE,
+                    _ => return None,
+                };
+                let owner = self.infer(n.child_by_field_name("operand")?, depth + 1)?;
+                self.element(&owner, op)
+            }
+            "slice_expression" if depth < MAX_STEPS => {
+                self.infer(n.child_by_field_name("operand")?, depth + 1)
             }
             "call_expression" if depth < MAX_STEPS => {
                 let f = unwrapped(n.child_by_field_name("function")?);
@@ -405,31 +460,47 @@ impl<'a> Visitor<'a, '_> {
         let ty = field("type").and_then(|t| self.ty(t));
         let values = field("right").or_else(|| field("value"));
         let names: Vec<_> = if let Some(left) = field("left") {
-            left.named_children(&mut left.walk()).collect()
+            left.named_children(&mut left.walk())
+                .filter(|n| !n.is_extra())
+                .collect()
         } else {
             n.children_by_field_name("name", &mut n.walk()).collect()
         };
+        let range = n.kind() == "range_clause";
+        let collection = if range {
+            values.and_then(|v| self.infer(v, 0))
+        } else {
+            None
+        };
+        let rhs: Vec<_> = values
+            .map(|v| {
+                v.named_children(&mut v.walk())
+                    .filter(|n| !n.is_extra())
+                    .collect()
+            })
+            .unwrap_or_default();
         let bindings: Vec<_> = names
             .iter()
             .enumerate()
-            .filter(|(_, name)| name.kind() == "identifier")
+            .filter(|(_, name)| name.kind() == "identifier" && self.text(**name) != "_")
             .map(|(i, name)| {
-                let value = values
-                    .filter(|v| v.named_child_count() == names.len())
-                    .and_then(|v| v.named_child(i as u32));
-                let inferred = if field("type").is_some() {
+                let inferred = if range {
+                    collection
+                        .as_deref()
+                        .and_then(|t| self.element(t, if i == 0 { MAP_KEY } else { INDEX }))
+                } else if field("type").is_some() {
                     ty.clone()
+                } else if rhs.len() == names.len() {
+                    self.infer(rhs[i], 0)
+                } else if let [expr] = rhs.as_slice()
+                    && matches!(
+                        unwrapped(*expr).kind(),
+                        "call_expression" | "index_expression"
+                    )
+                {
+                    self.infer_slot(*expr, 0, names.len(), i)
                 } else {
-                    if names.len() > 1
-                        && let Some(call) = values
-                            .filter(|v| v.named_child_count() == 1)
-                            .and_then(|v| v.named_child(0))
-                            .filter(|v| unwrapped(*v).kind() == "call_expression")
-                    {
-                        self.infer_slot(call, 0, names.len(), i)
-                    } else {
-                        value.and_then(|v| self.infer(v, 0))
-                    }
+                    None
                 };
                 (self.text(*name), inferred)
             })
@@ -551,7 +622,9 @@ impl<'a> Visitor<'a, '_> {
             "parameter_declaration" | "var_spec" | "const_spec" | "short_var_declaration" => {
                 self.bind(node)
             }
-            "range_clause" if self.text(node).contains(":=") => self.bind(node),
+            "range_clause" if node.children(&mut node.walk()).any(|c| c.kind() == ":=") => {
+                self.bind(node)
+            }
             "block"
             | "function_declaration"
             | "method_declaration"

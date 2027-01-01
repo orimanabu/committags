@@ -743,11 +743,9 @@ func use(j Job, items []Job) {
                 "",
                 "app/client.go:6\n",
             );
-            c.gap(
-                "range element type unknown",
+            c.check(
                 "ref",
                 "client.Job.Run",
-                "app/client.go:8\n",
                 "app/client.go:7\napp/client.go:8\n",
             );
         },
@@ -876,7 +874,7 @@ func use(j Job, items []Other) {
             c.check(
                 "ref",
                 "Other.Run",
-                "client.go:7\nclient.go:11\nclient.go:13\n",
+                "client.go:7\nclient.go:9\nclient.go:11\nclient.go:13\n",
             );
             c.check(
                 "ref",
@@ -2917,4 +2915,192 @@ func use(x Outer){ x.Run() }
             c.check("ref", "app.Base.Run", "");
         },
     );
+}
+
+#[test]
+fn go_index_range_and_comma_ok_keep_key_value_and_bool_distinct() {
+    fixture(
+        &[(
+            "items.go",
+            r#"package items
+type Key string
+func (Key) Test(){}
+type Job struct{}
+func (*Job) Test(){}
+func use(m map[Key]*Job, jobs []*Job, a [5]Job, k Key) {
+    m[k].Test()
+    x, ok := m[k]
+    x.Test()
+    ok.Test()
+    var y, exists = m[k]
+    y.Test()
+    exists.Test()
+    for key, v := range m {
+        key.Test()
+        v.Test()
+    }
+    for key := range m { key.Test() }
+    for i, j := range jobs {
+        i.Test()
+        j.Test()
+    }
+    for j := range jobs { j.Test() }
+    for _, t := range a { t.Test() }
+    a[0].Test()
+    jobs[1:][0].Test()
+    z := make([]*Job, 2)
+    z[1].Test()
+    mm := make(map[Key]*Job)
+    mm[k].Test()
+    grid := [2][3]Job{}
+    grid[0][1].Test()
+    nested := map[Key][]*Job{}
+    nested[k][0].Test()
+    for _, row := range nested { row[0].Test() }
+    t, bad := jobs[0]
+    t.Test()
+    bad.Test()
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "items.Key.Test", "items.go:15\nitems.go:18\n");
+            c.check("ref","items.Job.Test","items.go:7\nitems.go:9\nitems.go:12\nitems.go:16\nitems.go:21\nitems.go:24\nitems.go:25\nitems.go:26\nitems.go:28\nitems.go:30\nitems.go:32\nitems.go:34\nitems.go:35\n");
+        },
+    );
+}
+
+#[test]
+fn go_named_collection_shapes_and_imported_results() {
+    fixture(
+        &[
+            ("go.mod", "module example.org/demo\n"),
+            (
+                "lib/data.go",
+                r#"package lib
+type Item struct{}
+func (*Item) Run(){}
+type Key string
+func (Key) Run(){}
+type Items []*Item
+type ByID[T any] map[Key]T
+type Holder struct { Grid [][]*Item; Index ByID[*Item] }
+func All() Items { return nil }
+func Load() (map[Key]*Item,error){ panic(0) }
+func (h Holder) Rows() [][]*Item {return h.Grid}
+"#,
+            ),
+            (
+                "use.go",
+                r#"package consumer
+import m "example.org/demo/lib"
+type Item struct{}
+func (Item) Run(){}
+func use(h m.Holder, local m.ByID[Item], id m.Key){
+    m.All()[0].Run()
+    for _, v := range m.All(){v.Run()}
+    h.Grid[0][1].Run()
+    h.Rows()[0][1].Run()
+    x, ok := h.Index[id]
+    x.Run()
+    ok.Run()
+    for k,v := range h.Index { k.Run()
+        v.Run() }
+    r,_ := m.Load()
+    r[id].Run()
+    local[id].Run()
+    for k,v := range local {k.Run()
+        v.Run()}
+}
+"#,
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "lib.Item.Run",
+                "use.go:6\nuse.go:7\nuse.go:8\nuse.go:9\nuse.go:11\nuse.go:14\nuse.go:16\n",
+            );
+            c.check("ref", "lib.Key.Run", "use.go:13\nuse.go:18\n");
+            c.check("ref", "consumer.Item.Run", "use.go:17\nuse.go:19\n");
+        },
+    );
+}
+
+#[test]
+fn go_collection_shadowing_and_generic_calls() {
+    fixture(
+        &[(
+            "main.go",
+            r#"package app
+type Job struct{}
+func (Job) Run(){}
+type Other struct{}
+func (Other) Run(){}
+func Build[T any]() []T {return nil}
+func use(job Job, jobs []Other, make func(int) []Job){
+    for _,job := range jobs { job.Run() }
+    job.Run()
+    for job := range jobs { job.Run() }
+    job.Run()
+    Build[Job]()[0].Run()
+    make(1)[0].Run()
+    for _, jobs := range jobs { jobs.Run() }
+}
+"#,
+        )],
+        |c| {
+            c.check("ref", "app.Job.Run", "main.go:9\nmain.go:11\nmain.go:12\n");
+            c.check("ref", "app.Other.Run", "main.go:8\nmain.go:14\n");
+        },
+    );
+}
+
+#[test]
+fn go_named_collection_changes_follow_snapshots_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("lib")).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(root.join("go.mod"), "module demo.org/app\n").unwrap();
+    for i in 0..30 {
+        fs::write(root.join(format!("empty{i}.go")), "package app\n").unwrap();
+    }
+    fs::write(
+        root.join("lib/types.go"),
+        "package lib\ntype A struct{}\nfunc (A) Run(){}\ntype B struct{}\nfunc (B) Run(){}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("use.go"),
+        r#"package app
+import "demo.org/app/lib"
+func use(items lib.Items) {
+    items[0].Run()
+    for _, v := range items { v.Run() }
+}
+"#,
+    )
+    .unwrap();
+    for (name, shape) in [("A", "[]A"), ("B", "map[int]*B")] {
+        fs::write(
+            root.join("lib/collection.go"),
+            format!("package lib\ntype Items {shape}\n"),
+        )
+        .unwrap();
+        commit(&root);
+        for z in [false, true] {
+            let (hits, log) = cli(&root, z, &["ref", &format!("lib.{name}.Run")]);
+            assert_eq!(hits, "use.go:4\nuse.go:5\n");
+            if name == "B" {
+                assert!(log.contains("kind=delta"), "{log}");
+                assert_eq!(cli(&root, z, &["ref", "lib.A.Run"]).0, "");
+                cli(&root, z, &["cache", "gc", "--keep", "2"]);
+                assert_eq!(
+                    cli(&root, z, &["ref", "lib.A.Run", "--rev", "HEAD~1"]).0,
+                    hits
+                );
+            }
+        }
+    }
 }

@@ -142,6 +142,18 @@ pub(crate) fn named_type(
     }
     if node.kind() != "generic_type" {
         let name = resolve(node)?;
+        // Language resolvers opt in to structural collection types. Recurse
+        // with the same substitution slots as for ordinary type arguments.
+        let component = |field: &str| {
+            node.child_by_field_name(field)
+                .and_then(|child| named_type(child, slots, depth + 1, resolve))
+                .unwrap_or_else(|| "?".into())
+        };
+        match name.as_str() {
+            "!seq" => return Some(format!("!seq<{}>", component("element"))),
+            "!map" => return Some(format!("!map<{},{}>", component("key"), component("value"))),
+            _ => {}
+        }
         return Some(
             slots
                 .iter()
