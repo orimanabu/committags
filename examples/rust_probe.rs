@@ -24,10 +24,10 @@ fn visit<'a>(n: Node<'_>, s: &'a str, mut owner: &'a str, mut params: &'a str) {
         }
         "call_expression" => {
             if let Some(f) = field("function") {
-                if f.kind() == "scoped_identifier" {
-                    if let Some((t, m)) = raw(f).rsplit_once("::") {
-                        emit("static", t, m, line)
-                    }
+                if f.kind() == "scoped_identifier"
+                    && let Some((t, m)) = raw(f).rsplit_once("::")
+                {
+                    emit("static", t, m, line)
                 }
                 if f.kind() == "field_expression"
                     && let (Some(v), Some(m)) = (

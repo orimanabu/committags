@@ -147,7 +147,7 @@ impl Returns {
 
     pub fn resolve(&self, name: &str, owner: &str, params: &[String]) -> Option<String> {
         let template = self.0.get(name)?.as_ref()?;
-        if template == "%this" {
+        if matches!(template.as_str(), "%this" | "%convert") {
             return Some(owner.into());
         }
         let params: Vec<_> = params.iter().map(String::as_str).collect();

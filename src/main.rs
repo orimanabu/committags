@@ -296,12 +296,30 @@ impl Search<'_> {
         }
         if symbol.contains("::") {
             let key = symbol.strip_prefix("crate::").unwrap_or(symbol);
+            if rooted
+                || key.matches("::").count() >= 2
+                || key.starts_with(char::is_lowercase)
+                || self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rust_links WHERE name GLOB '@?*' AND name=?1)",
+                    [format!("@{}", key.split("::").next().unwrap())],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                hits.extend(modules::exports::search(self, key, def)?);
+            }
+            let mut local_methods = Vec::new();
             let (definitions, callers) = modules::resolve(
                 self.db,
                 self.id,
                 key,
                 rooted,
-                |relative| self.lookup(relative, true, Lookup::FileDefinition),
+                |relative| {
+                    let found = self.lookup(relative, true, Lookup::FileDefinition)?;
+                    if !def && relative != key && relative.contains("::") && !found.is_empty() {
+                        local_methods.push((relative.to_owned(), found.clone()));
+                    }
+                    Ok(found)
+                },
                 !def,
             )?;
             if !def && key.contains("::") {
@@ -310,6 +328,21 @@ impl Search<'_> {
             if def {
                 hits.extend(definitions);
             } else if !callers.is_empty() && key.contains("::") {
+                // A method called in its defining file can omit the file module.
+                for (relative, files) in local_methods {
+                    let local: std::collections::HashSet<_> = files
+                        .iter()
+                        .filter(|item| definitions.contains(item))
+                        .map(|(file, _)| file)
+                        .collect();
+                    if !local.is_empty() {
+                        hits.extend(
+                            self.lookup(&relative, false, Lookup::ImportedCall)?
+                                .into_iter()
+                                .filter(|(file, _)| local.contains(file)),
+                        );
+                    }
+                }
                 // The definition was verified under a file-relative key. Look up
                 // the full imported call path only in files of those targets.
                 hits.extend(

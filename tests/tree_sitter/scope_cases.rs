@@ -103,7 +103,7 @@ fn rust_lexical_paths_forward_calls_and_trait_boundaries() {
                 "api::Job::run",
                 "lib.rs:20\nlib.rs:21\nlib.rs:23\nlib.rs:24\n",
             );
-            c.check("def", "api::Job::extra", "");
+            c.check("def", "api::Job::extra", "lib.rs:18\n");
         },
     );
 }
@@ -181,18 +181,12 @@ fn f() {
         ],
         |c| {
             c.check("def", "crate::api::start", "api.rs:1\n");
+            c.check("def", "crate::facade::start", "api.rs:1\n");
             c.gap(
-                "re-exported definition",
-                "def",
-                "crate::facade::start",
-                "",
-                "api.rs:1\n",
-            );
-            c.gap(
-                "glob import, re-export and macro invocation",
+                "glob import and macro invocation",
                 "ref",
                 "crate::api::start",
-                "client.rs:4\n",
+                "client.rs:4\nclient.rs:6\n",
                 "client.rs:4\nclient.rs:5\nclient.rs:6\nclient.rs:7\n",
             );
         },
@@ -634,7 +628,7 @@ fn rust_known_gaps_cfg_attr_and_include() {
 }
 
 #[test]
-fn rust_known_gaps_trait_dispatch_and_cross_file_super() {
+fn rust_trait_dispatch_and_known_gap_cross_file_super() {
     fixture(
         &[
             ("lib.rs", "pub mod parent;\n"),
@@ -659,20 +653,8 @@ fn invoke(j: Job) { j.execute(); }
                 "",
                 "parent/child.rs:1\n",
             );
-            c.gap(
-                "trait implementation is not indexed as an inherent method",
-                "def",
-                "parent::Job::execute",
-                "",
-                "parent.rs:5\n",
-            );
-            c.gap(
-                "no trait dispatch",
-                "ref",
-                "parent::Job::execute",
-                "",
-                "parent.rs:6\n",
-            );
+            c.check("def", "parent::Job::execute", "parent.rs:5\n");
+            c.check("ref", "parent::Job::execute", "parent.rs:6\n");
         },
     );
 }
@@ -7184,5 +7166,443 @@ func use{n}(v x.Child) {{
             cli(root, z, &["ref", "base.Base.Run", "--rev", "HEAD~1"]).0,
             expected(5)
         );
+    }
+}
+
+#[test]
+fn rust_trait_methods_require_unique_local_owners_and_prefer_inherent() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"trait A { fn run(&self); }
+trait B { fn run(&self); }
+impl A for Job { fn run(&self) {} }
+struct Job;
+impl Job { fn run(&self) {} }
+struct Both;
+impl A for Both { fn run(&self) {} }
+impl B for Both { fn run(&self) {} }
+impl A for String { fn run(&self) {} }
+struct Boxed<T>(T);
+impl<T> A for Boxed<T> { fn run(&self) {} }
+fn check(b: Boxed<i32>) { b.run(); }
+"#,
+        )],
+        |c| {
+            c.check("def", "Job::run", "lib.rs:5\n");
+            c.check("def", "Both::run", "");
+            c.check("def", "String::run", "");
+            c.check("def", "Boxed::run", "lib.rs:11\n");
+            c.check("ref", "Boxed::run", "lib.rs:12\n");
+        },
+    );
+}
+
+#[test]
+fn rust_local_extension_trait_on_imported_type() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"use ui::App as Context;
+trait Theme { fn theme(&self); fn create(); }
+impl Theme for Context {
+    fn theme(&self) {}
+    fn create() {}
+}
+fn show(cx: &Context) { cx.theme(); }
+"#,
+        )],
+        |c| {
+            c.check("def", "App::theme", "lib.rs:4\n");
+            c.check("ref", "App::theme", "lib.rs:7\n");
+            c.check("def", "App::create", "");
+        },
+    );
+}
+
+#[test]
+fn rust_identity_factories_across_packages_and_module_exports() {
+    fixture(
+        &[
+            (
+                "ui-kit/src/widget.rs",
+                r#"pub struct Widget;
+impl Widget {
+    pub fn build() -> Self { Self }
+    pub fn other() -> Other { todo!() }
+    pub fn draw(&self) {}
+}
+"#,
+            ),
+            (
+                "client/src/main.rs",
+                r#"use ui_kit::Widget as Item;
+fn show() {
+    Item::build().draw();
+    Item::other().draw();
+    unrelated::Widget::build().draw();
+    crate::Widget::build().draw();
+}
+"#,
+            ),
+            (
+                "ui-kit/src/client.rs",
+                "fn show(){ crate::Widget::build().draw(); }",
+            ),
+            (
+                "net/src/core/probe/probe.rs",
+                "struct Hook; impl Hook { fn from() -> Hook { Hook } fn apply(self) {} }",
+            ),
+            (
+                "net/src/client.rs",
+                "fn f(){ crate::core::probe::Hook::from().apply(); }",
+            ),
+        ],
+        |c| {
+            c.check(
+                "ref",
+                "Widget::draw",
+                "client/src/main.rs:3\nui-kit/src/client.rs:1\n",
+            );
+            c.check("ref", "crate::Widget::draw", "");
+            c.check("ref", "Hook::apply", "net/src/client.rs:1\n");
+        },
+    );
+}
+
+#[test]
+fn rust_identity_factory_fallback_rejects_conflicts_and_unrelated_paths() {
+    fixture(
+        &[
+            (
+                "src/models/item.rs",
+                "struct Job; impl Job { fn init() -> Self { Job } fn run(&self) {} }",
+            ),
+            (
+                "src/client.rs",
+                "fn f(){ crate::models::Job::init().run(); }",
+            ),
+            (
+                "other/src/client.rs",
+                "fn f(){ crate::models::Job::init().run(); }",
+            ),
+            (
+                "one/src/lib.rs",
+                "struct Boxed; impl Boxed { fn make() -> Self { Self } fn run(self) {} }",
+            ),
+            (
+                "two/src/lib.rs",
+                "struct Boxed; impl Boxed { fn make() -> Other { todo!() } }",
+            ),
+            (
+                "client/src/main.rs",
+                "fn main(){ one::Boxed::make().run(); }",
+            ),
+        ],
+        |c| {
+            c.check("ref", "Job::run", "src/client.rs:1\n");
+            c.check("ref", "Boxed::run", "");
+        },
+    );
+}
+
+#[test]
+fn rust_identity_factory_rechecks_unchanged_callers_across_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir_all(root.join("tools/src")).unwrap();
+    fs::write(root.join("main.rs"), "fn f(){ tools::Job::make().run(); }").unwrap();
+    for i in 0..24 {
+        fs::write(root.join(format!("empty{i}.rs")), "").unwrap();
+    }
+    for ty in ["Self", "Other"] {
+        fs::write(
+            root.join("tools/src/job.rs"),
+            format!("struct Job; impl Job {{ fn make() -> {ty} {{ todo!() }} fn run(self) {{}} }}"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", "Job::run"]);
+            if ty == "Self" {
+                assert_eq!(hits, "main.rs:1\n");
+            } else {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert!(hits.is_empty());
+                assert_eq!(
+                    cli(root, z, &["ref", "Job::run", "--rev", "HEAD~1"]).0,
+                    "main.rs:1\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_known_gap_trait_method_on_unrelated_standard_type() {
+    fixture(
+        &[
+            (
+                "model.rs",
+                "struct Metadata; impl MetadataExt for Metadata { fn rdev(&self) -> u64 { 0 } }",
+            ),
+            (
+                "client.rs",
+                "use std::fs::Metadata;\nfn use_std(m: &Metadata) { m.rdev(); }",
+            ),
+        ],
+        |c| {
+            c.gap(
+                "a short method key conflates an explicit standard import with a local type",
+                "ref",
+                "Metadata::rdev",
+                "client.rs:2\n",
+                "",
+            )
+        },
+    );
+}
+
+#[test]
+fn rust_conversion_signatures_keep_ambiguous_definitions_separate() {
+    fixture(
+        &[
+            (
+                "text.rs",
+                r#"struct Text;
+impl From<String> for Text { fn from(_: String) -> Self { Text } }
+impl From<&str> for Text { fn from(_: &str) -> Self { Text } }
+impl Text { fn paint(self) {} }
+fn local(){Text::from("a").paint();}
+struct Scene;
+impl Default for Scene { fn default() -> Self { Scene } }
+impl Scene { fn setup(self) {} }
+"#,
+            ),
+            (
+                "client.rs",
+                "fn f(){\n Text::from(\"x\").paint();\n Scene::default().setup();\n other::Text::from(\"x\").paint();\n}",
+            ),
+        ],
+        |c| {
+            c.check("def", "Text::from", "");
+            c.check("ref", "Text::paint", "client.rs:2\ntext.rs:5\n");
+            c.check("ref", "Scene::setup", "client.rs:3\n");
+        },
+    );
+}
+
+#[test]
+fn rust_conversion_does_not_override_an_inherent_return() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"struct A;
+struct B;
+impl From<u8> for A { fn from(_: u8) -> Self { A } }
+impl A { fn from(_: u8) -> B { B } fn run(self) {} }
+impl B { fn run(self) {} }
+fn f(){ A::from(0).run(); }
+"#,
+        )],
+        |c| {
+            c.check("ref", "A::run", "");
+            c.check("ref", "B::run", "lib.rs:6\n");
+        },
+    );
+}
+
+#[test]
+fn rust_exports_alias_glob_visibility_and_precedence() {
+    fixture(
+        &[
+            (
+                "lib.rs",
+                "mod imp; mod api; mod client; mod other; pub mod facade { pub use crate::api::*; }",
+            ),
+            (
+                "imp.rs",
+                "pub struct Job;\nimpl Job { pub fn run(&self) {} }\npub fn start() {}\nfn hidden() {}\npub fn clash() {}\n",
+            ),
+            (
+                "api.rs",
+                "pub use crate::imp::{Job as Task, start as begin};\npub(crate) use super::imp::*;\npub use crate::other::*;\npub fn start() {}",
+            ),
+            ("other.rs", "pub fn clash() {}"),
+            (
+                "client.rs",
+                "use crate::facade::Task;\nfn f(t: Task) { t.run(); }\nfn g() { crate::api::begin(); }",
+            ),
+        ],
+        |c| {
+            c.check("def", "crate::facade::Task::run", "imp.rs:2\n");
+            c.check("def", "api::begin", "imp.rs:3\n");
+            c.check("def", "crate::facade::hidden", "");
+            c.check("def", "crate::facade::clash", "");
+            c.check("def", "crate::facade::start", "api.rs:4\n");
+            c.check("ref", "crate::imp::Job::run", "client.rs:2\n");
+            c.check("ref", "crate::facade::Task::run", "client.rs:2\n");
+            c.check("ref", "crate::imp::start", "client.rs:3\n");
+        },
+    );
+}
+
+#[test]
+fn rust_glob_exports_bound_cycles_and_depth() {
+    fixture(
+        &[(
+            "lib.rs",
+            r#"mod a {pub fn go() {}}
+mod b {pub use crate::a::*;}
+mod c {pub use crate::b::*; pub use crate::d::*;}
+mod d {pub use crate::c::*;}
+mod e {pub use crate::d::*;}
+mod f {pub use crate::e::*;}
+"#,
+        )],
+        |c| {
+            c.check("def", "crate::e::go", "lib.rs:1\n");
+            c.check("def", "crate::f::go", "");
+            c.check("def", "crate::c::missing", "");
+        },
+    );
+}
+
+#[test]
+fn rust_export_only_delta_updates_aliases_without_reparsing_callers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..24 {
+        fs::write(root.join(format!("empty{i}.rs")), "").unwrap();
+    }
+    for module in ["left", "right"] {
+        fs::write(
+            root.join(format!("{module}.rs")),
+            "pub struct Task; impl Task { pub fn run(&self) {} }",
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("client.rs"),
+        "use crate::Public; fn f(x: Public){ x.run(); }",
+    )
+    .unwrap();
+    for module in ["left", "right"] {
+        fs::write(
+            root.join("lib.rs"),
+            format!("mod left; mod right; mod client; pub use crate::{module}::Task as Public;"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["def", "Public::run"]);
+            assert_eq!(hits, format!("{module}.rs:1\n"));
+            assert_eq!(
+                cli(root, z, &["ref", &format!("crate::{module}::Task::run")]).0,
+                "client.rs:1\n"
+            );
+            if module == "right" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert_eq!(cli(root, z, &["ref", "crate::left::Task::run"]).0, "");
+                assert_eq!(
+                    cli(root, z, &["def", "Public::run", "--rev", "HEAD~1"]).0,
+                    "left.rs:1\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_glob_exports_respect_crate_boundaries_and_private_shadows() {
+    fixture(
+        &[
+            (
+                "one/lib.rs",
+                "mod inner; mod api { pub use super::inner::*; fn private() {} }",
+            ),
+            ("one/inner.rs", "pub fn ok() {} pub fn private() {}"),
+            ("two/lib.rs", "mod inner; fn f(){crate::api::ok();}"),
+            ("two/inner.rs", "pub fn ok() {}"),
+        ],
+        |c| {
+            c.check("def", "crate::api::ok", "one/inner.rs:1\n");
+            c.check("def", "crate::api::private", "one/lib.rs:1\n");
+            c.check("ref", "crate::inner::ok", "");
+        },
+    );
+}
+
+#[test]
+fn rust_grouped_export_can_rename_the_public_module() {
+    fixture(
+        &[
+            (
+                "lib.rs",
+                "pub mod inner; pub use crate::inner::{self as renamed, launch};",
+            ),
+            ("inner.rs", "pub fn launch() {}"),
+            ("main_client.rs", "fn unused() {}"),
+        ],
+        |c| {
+            c.check("def", "crate::renamed::launch", "inner.rs:1\n");
+            c.check("def", "crate::launch", "inner.rs:1\n");
+        },
+    );
+}
+
+#[test]
+fn rust_conversion_follows_explicit_module_outside_src() {
+    fixture(
+        &[
+            (
+                "components/bindings/text.rs",
+                "pub struct Text; impl From<String> for Text {fn from(_: String)->Self { Text }} impl Text {pub fn paint(self){}}",
+            ),
+            (
+                "app.rs",
+                "use bindings::text::Text; fn f(){ Text::from(String::new()).paint(); }\nfn g(){ unrelated::text::Text::from(String::new()).paint(); }",
+            ),
+        ],
+        |c| c.check("ref", "Text::paint", "app.rs:1\n"),
+    );
+}
+
+#[test]
+fn rust_conversion_only_delta_rechecks_bare_receivers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..24 {
+        fs::write(root.join(format!("empty{i}.rs")), "").unwrap();
+    }
+    fs::write(root.join("caller.rs"), "fn f(){ Text::from(1).paint(); }").unwrap();
+    for conversion in [true, false] {
+        let source = if conversion {
+            "impl From<u8> for Text { fn from(_:u8)->Self { Text } }"
+        } else {
+            "impl Text { fn from(_:u8)->Other { todo!() } }"
+        };
+        fs::write(
+            root.join("text.rs"),
+            format!("struct Text; impl Text {{fn paint(self) {{}}}} {source}"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", "Text::paint"]);
+            if conversion {
+                assert_eq!(hits, "caller.rs:1\n");
+            } else {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert_eq!(hits, "");
+                assert_eq!(
+                    cli(root, z, &["ref", "Text::paint", "--rev", "HEAD~1"]).0,
+                    "caller.rs:1\n"
+                );
+            }
+        }
     }
 }

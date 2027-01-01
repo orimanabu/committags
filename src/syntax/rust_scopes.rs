@@ -4,7 +4,10 @@ use crate::type_resolution::{
     result_type,
 };
 use anyhow::Result;
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 use tree_sitter::{Node, Parser};
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ fn projection(owner: &str, op: &str) -> Option<String> {
 
 pub struct Analysis<'a> {
     source: &'a str,
+    trait_methods: HashMap<String, Option<usize>>,
     pub(crate) returns: Returns,
     pub definitions: HashMap<String, Vec<usize>>,
     pub calls: Vec<(usize, Option<String>)>,
@@ -142,12 +146,101 @@ impl<'a> Analysis<'a> {
     }
 
     fn signatures(&mut self, node: Node, scope: &Scope) {
+        let mut conversions = HashMap::new();
+        let mut local_types = HashSet::new();
+        let mut traits = HashSet::new();
+        for item in node.named_children(&mut node.walk()) {
+            let set = match item.kind() {
+                "struct_item" | "enum_item" | "union_item" => &mut local_types,
+                "trait_item" => &mut traits,
+                _ => continue,
+            };
+            if let Some(id) = item.child_by_field_name("name") {
+                set.insert(self.text(id));
+            }
+        }
         for child in node.named_children(&mut node.walk()) {
             match child.kind() {
                 "function_item" => {
                     self.signature(child, scope, None);
                 }
-                "impl_item" if child.child_by_field_name("trait").is_none() => {
+                "impl_item" if child.child_by_field_name("trait").is_some() => {
+                    // For external types require a local trait and an explicit
+                    // import. Never claim foreign conversion constructors.
+                    let Some(ty) = child.child_by_field_name("type") else {
+                        continue;
+                    };
+                    let ty = ty
+                        .child_by_field_name("type")
+                        .filter(|_| ty.kind() == "generic_type")
+                        .unwrap_or(ty);
+                    if ty.kind() != "type_identifier" {
+                        continue;
+                    }
+                    let name = self.text(ty);
+                    let local = local_types.contains(name);
+                    let prefix = if local {
+                        join(&scope.module, name)
+                    } else if child
+                        .child_by_field_name("trait")
+                        .is_some_and(|t| traits.contains(self.text(t)))
+                        && let Some(path) = scope.imports.get(name)
+                        && path.contains("::")
+                    {
+                        path.clone()
+                    } else {
+                        continue;
+                    };
+                    let Some(body) = child.child_by_field_name("body") else {
+                        continue;
+                    };
+                    for method in body
+                        .named_children(&mut body.walk())
+                        .filter(|m| m.kind() == "function_item")
+                    {
+                        let Some(id) = method.child_by_field_name("name") else {
+                            continue;
+                        };
+                        if !local
+                            && !method.child_by_field_name("parameters").is_some_and(|p| {
+                                p.named_children(&mut p.walk())
+                                    .any(|n| n.kind() == "self_parameter")
+                            })
+                        {
+                            continue;
+                        }
+                        // Several From inputs can agree on Self without identifying
+                        // a unique definition. Do not override an inherent method.
+                        if local && let Some(tr) = child.child_by_field_name("trait") {
+                            let trait_name = self.text(tr).split('<').next().unwrap().trim();
+                            let method_name = self.text(id);
+                            if matches!(
+                                (trait_name, method_name),
+                                (
+                                    "From" | "std::convert::From" | "core::convert::From",
+                                    "from"
+                                ) | (
+                                    "Default" | "std::default::Default" | "core::default::Default",
+                                    "default"
+                                )
+                            ) && !traits.contains(trait_name)
+                            {
+                                let same =
+                                    method.child_by_field_name("return_type").is_some_and(|n| {
+                                        matches!(self.text(n), "Self") || self.text(n) == name
+                                    });
+                                *conversions
+                                    .entry(join(&prefix, method_name))
+                                    .or_insert(true) &= same;
+                            }
+                        }
+                        self.trait_methods
+                            .entry(join(&prefix, self.text(id)))
+                            .and_modify(|line| *line = None)
+                            .or_insert(Some(id.start_position().row + 1));
+                    }
+                }
+                "impl_item" => {
                     let Some(owner) = child
                         .child_by_field_name("type")
                         .and_then(|n| self.impl_type(n, scope))
@@ -183,6 +276,11 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (key, same) in conversions {
+            if same && !self.returns.declares(&key) {
+                self.returns.insert(key, Some("%convert".into()));
             }
         }
     }
@@ -621,10 +719,17 @@ impl<'a> Analysis<'a> {
         let mut result = Self {
             source,
             definitions: HashMap::new(),
+            trait_methods: HashMap::new(),
             returns: Returns::default(),
             calls: vec![],
         };
         result.walk(root, &mut Scope::default(), 0);
+        // Inherent methods win independently of declaration order.
+        for (key, line) in result.trait_methods.drain() {
+            if let Some(line) = line {
+                result.definitions.entry(key).or_insert_with(|| vec![line]);
+            }
+        }
         // Only deferred recipes need the distinction between rooted and
         // file-relative paths. Preserve the existing direct posting keys.
         for (_, call) in &mut result.calls {

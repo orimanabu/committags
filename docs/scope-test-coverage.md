@@ -34,8 +34,12 @@ cargo test --locked --example rust_scopes
 | 起点と履歴 | `modules_follow_manifest_and_revision_without_checkout`、`parent_changes_and_cfg_paths_survive_gc`、`cargo_targets_respect_discovery_flags_and_explicit_paths` | lib、bin、example、bench、build、検出無効化、mod.rs、path、cfg の複数候補、GC |
 | 戻り値 | `local_return_chains_and_type_arguments` | 同一ファイルの関数・固有メソッド、Self、入れ子の型引数、明示的な型引数、async の除外 |
 | 既知の差 | `known_gaps_receiver_inference_and_function_values` | new の戻り値を検証。未対応は Deref、タプル分解、関数値 |
-| 既知の差 | `known_gaps_globs_reexports_and_macro_expansion`、`known_gaps_cfg_attr_and_include` | ワイルドカード、再公開、マクロ、cfg_attr、include! |
-| 既知の差 | `known_gaps_trait_dispatch_and_cross_file_super` | trait 選択、別ファイルからの super |
+| 変換 | `conversion_signatures_keep_ambiguous_definitions_separate`、`conversion_does_not_override_an_inherent_return`、`conversion_only_delta_rechecks_bare_receivers` | 同じ型を返す変換、固有メソッド優先、差分 |
+| 再公開 | `exports_alias_glob_visibility_and_precedence`、`glob_exports_bound_cycles_and_depth`、`export_only_delta_updates_aliases_without_reparsing_callers` | 公開名、循環、競合、可視性、別名のみの変更 |
+| 既知の差 | `known_gaps_globs_reexports_and_macro_expansion`、`known_gaps_cfg_attr_and_include` | 通常のワイルドカードインポート、マクロ、cfg_attr、include! |
+| trait 実装 | `trait_methods_require_unique_local_owners_and_prefer_inherent`、`local_extension_trait_on_imported_type` | 固有メソッド優先、競合、外部型の拡張 |
+| 別ファイルのファクトリ | `identity_factories_across_packages_and_module_exports`、`identity_factory_fallback_rejects_conflicts_and_unrelated_paths` | 同じ型を返す関連関数、別パッケージ、競合 |
+| 既知の差 | `trait_dispatch_and_known_gap_cross_file_super` | 別ファイルからの super |
 
 ## Go
 

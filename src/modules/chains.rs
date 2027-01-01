@@ -29,9 +29,9 @@ pub fn index_routes(
 ) -> Result<()> {
     if !paths_changed {
         let changed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files f JOIN rust_links l ON l.blob=f.blob WHERE f.snapshot=?1)
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN rust_links l ON l.blob=f.blob WHERE f.snapshot=?1 AND l.name NOT GLOB '@*')
             OR EXISTS(SELECT 1 FROM rust_links l CROSS JOIN files f JOIN invalidated i ON i.path=f.path
-                WHERE f.blob=l.blob AND f.snapshot=?2 AND i.snapshot=?1)",
+                WHERE f.blob=l.blob AND f.snapshot=?2 AND i.snapshot=?1 AND l.name NOT GLOB '@*')",
             params![id, base],
             |r| r.get(0),
         )?;
@@ -98,12 +98,12 @@ pub fn index_routes(
     Ok(())
 }
 
-const ROUTES: &str = "SELECT root,data FROM rust_routes WHERE snapshot=?1
+pub(super) const ROUTES: &str = "SELECT root,data FROM rust_routes WHERE snapshot=?1
     UNION ALL SELECT root,data FROM rust_routes b
     WHERE snapshot=(SELECT base FROM deltas WHERE snapshot=?1)
     AND NOT EXISTS (SELECT 1 FROM rust_routes d WHERE d.snapshot=?1 AND d.root=b.root)";
 
-fn file_path(dir: &Path, relative: &str) -> PathBuf {
+pub(super) fn file_path(dir: &Path, relative: &str) -> PathBuf {
     match relative.strip_prefix('/') {
         Some(absolute) => PathBuf::from(absolute),
         None => dir.join(relative),
@@ -208,7 +208,7 @@ pub(super) fn direct(
     Ok(Some((hits, callers)))
 }
 
-fn qualify(mut module: &str, mut name: &str) -> String {
+pub(super) fn qualify(mut module: &str, mut name: &str) -> String {
     if let Some(path) = name.strip_prefix("crate::") {
         return path.into();
     }
@@ -237,22 +237,86 @@ fn bind(module: &str, ty: &str) -> String {
     out
 }
 
-type Signatures = HashMap<(usize, String), Option<String>>;
+#[derive(Default)]
+struct Signatures {
+    routes: HashMap<(usize, String), Option<String>>,
+    // Keep the defining file only for unambiguous, identity-returning factories.
+    factories: HashMap<String, Option<(String, bool)>>,
+}
+
+// A short query can span Cargo targets that have no common module root.
+// Restrict the fallback to an explicit package or local module path.
+fn factory_path(file: &str, caller: &str, prefix: &str) -> bool {
+    let (package, relative) = match file.rsplit_once("/src/") {
+        Some(parts) => parts,
+        None => match file.strip_prefix("src/") {
+            Some(path) => ("", path),
+            None => return false,
+        },
+    };
+    let Some((dir, _)) = relative.rsplit_once('.') else {
+        return false;
+    };
+    let module = dir.replace('/', "::");
+    let parent = module.rsplit_once("::").map_or("", |(p, _)| p);
+    let name = package.rsplit('/').next().unwrap().replace('-', "_");
+    let (root, rest) = prefix.split_once("::").unwrap_or((prefix, ""));
+    if root == "crate" {
+        if caller.rsplit_once("/src/").map_or(
+            !package.is_empty() || !caller.starts_with("src/"),
+            |(p, _)| p != package,
+        ) {
+            return false;
+        }
+    } else if name.is_empty() || root != name {
+        return false;
+    }
+    rest == module || rest == parent
+}
+
+// Some crates put lib.rs beside Cargo.toml. For those require every
+// component of the explicit package/module path to match the source path.
+fn conversion_path(file: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some((package, _)) = prefix.split_once("::") else {
+        return false;
+    };
+    if matches!(package, "crate" | "super" | "self") {
+        return false;
+    }
+    let path = prefix.replace("::", "/");
+    Path::new(file).ends_with(format!("{path}.rs"))
+        || Path::new(file).ends_with(format!("{path}/mod.rs"))
+}
 
 fn signatures(
     search: &Search,
     locations: &HashMap<PathBuf, Vec<Location>>,
     name: &str,
 ) -> Result<Signatures> {
-    let mut results = HashMap::new();
+    let mut results = Signatures::default();
     for row in deferred::rows(search, 'r', name, true)? {
         let Some((path, ty)) = row.source.split_once('=') else {
             continue;
         };
+        if let Some((owner, _)) = path.rsplit_once("::") {
+            let file = (matches!(ty, "%this" | "%convert") || ty == owner)
+                .then(|| (row.file.clone(), ty == "%convert"));
+            results
+                .factories
+                .entry(path.into())
+                .and_modify(|f| *f = None)
+                .or_insert(file);
+        }
         for loc in locations.get(Path::new(&row.file)).into_iter().flatten() {
             let key = (loc.root, qualify(&loc.module, path));
             let value = bind(&loc.module, ty);
-            let entry = results.entry(key).or_insert_with(|| Some(value.clone()));
+            let entry = results
+                .routes
+                .entry(key)
+                .or_insert_with(|| Some(value.clone()));
             if entry.as_ref() != Some(&value) {
                 *entry = None;
             }
@@ -297,12 +361,35 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
             }
         }
     }
-    if targets.is_empty() {
+    let short = !rooted && !wanted.contains("::");
+    if targets.is_empty() && !short {
         return Ok(vec![]);
     }
     let mut cache = HashMap::new();
     let mut hits = vec![];
     for site in sites {
+        // Handle one associated call only. Require both methods in the same
+        // file and never project a short-name match onto a rooted query.
+        if short
+            && let Some(call) = site.source.strip_prefix(';')
+            && !call.contains(';')
+            && let Some((path, method)) = call.rsplit_once("::")
+            && let (prefix, ty) = path.rsplit_once("::").unwrap_or(("", path))
+            && ty == wanted
+        {
+            if !cache.contains_key(method) {
+                cache.insert(method.to_owned(), signatures(search, &locations, method)?);
+            }
+            let factory = format!("{ty}::{method}");
+            if let Some(Some((file, conversion))) = cache[method].factories.get(&factory)
+                && paths.contains(Path::new(file))
+                && (factory_path(file, &site.file, prefix)
+                    || (*conversion && paths.len() == 1 && conversion_path(file, prefix)))
+            {
+                hits.push((site.file, site.lines));
+                continue;
+            }
+        }
         'location: for loc in locations.get(Path::new(&site.file)).into_iter().flatten() {
             let mut parts = site.source.split(';');
             let mut owner = bind(&loc.module, parts.next().unwrap());
@@ -323,10 +410,10 @@ pub fn references(search: &Search, key: &str, rooted: bool) -> Result<Hits> {
                 if !cache.contains_key(leaf) {
                     cache.insert(leaf.to_owned(), signatures(search, &locations, leaf)?);
                 }
-                let Some(Some(template)) = cache[leaf].get(&(loc.root, call.clone())) else {
+                let Some(Some(template)) = cache[leaf].routes.get(&(loc.root, call.clone())) else {
                     continue 'location;
                 };
-                if template == "%this" {
+                if matches!(template.as_str(), "%this" | "%convert") {
                     if owner.is_empty() {
                         let Some((ty, _)) = call.rsplit_once("::") else {
                             continue 'location;

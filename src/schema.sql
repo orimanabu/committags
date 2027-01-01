@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS rust_links (
     PRIMARY KEY(blob,name,path)
 ) WITHOUT ROWID;
 
+CREATE INDEX IF NOT EXISTS rust_export_alias ON rust_links(name) WHERE name GLOB '@?*';
+
 -- Go package clauses and module directives are independent of file location.
 CREATE TABLE IF NOT EXISTS go_names (
     blob INTEGER PRIMARY KEY, name TEXT, module INTEGER

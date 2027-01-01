@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
+pub(crate) mod exports;
+
 pub enum Link {
     Deferred {
         blob: i64,
@@ -256,10 +258,12 @@ pub fn manifest(source: &[u8], blob: i64, links: &mut Vec<Link>) {
 }
 
 pub fn declarations(root: Node, source: &str, blob: i64, links: &mut Vec<Link>) {
+    let mut data = String::new();
     let mut todo = vec![(root, String::new())];
     while let Some((body, prefix)) = todo.pop() {
         let mut path = "";
         for node in body.named_children(&mut body.walk()) {
+            exports::collect(node, source, &prefix, &mut data);
             match node.kind() {
                 "attribute_item" => {
                     let attr = &source[node.byte_range()];
@@ -296,6 +300,7 @@ pub fn declarations(root: Node, source: &str, blob: i64, links: &mut Vec<Link>) 
             path = "";
         }
     }
+    exports::store(blob, data, links);
 }
 
 #[derive(Default)]
@@ -311,7 +316,7 @@ impl Graph {
         let mut stmt = db.prepare(&format!(
             "{LAYERS} SELECT f.path,f.blob,l.name,l.path FROM layers
             JOIN files f ON {VISIBLE} JOIN blobs b ON b.id=f.blob
-            LEFT JOIN rust_links l ON l.blob=f.blob
+            LEFT JOIN rust_links l ON l.blob=f.blob AND l.name NOT GLOB '@*'
             WHERE b.ext IN ('rs','toml')"
         ))?;
         let mut rows = stmt.query([id])?;
