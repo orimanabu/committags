@@ -1,5 +1,6 @@
 mod bindings;
 mod c_family;
+mod cpp;
 pub(crate) mod go;
 pub(crate) mod java;
 mod python;
@@ -72,7 +73,7 @@ impl Language {
 
 // Bump the revision for changes to language selection or tag normalization.
 pub fn config() -> String {
-    let mut key = String::from("tree-sitter-v50\n");
+    let mut key = String::from("tree-sitter-v51\n");
     for package in include_str!("../Cargo.lock").split("[[package]]") {
         if package.trim_start().starts_with("name = \"tree-sitter") {
             key.push_str(package);
@@ -146,7 +147,11 @@ impl Worker {
             }
             return Ok(());
         }
-        let language = Language::from_ext(&blob.ext).context("unsupported extension")?;
+        let language = if blob.ext == "h" && cpp::header(&self.source) {
+            Language::Cpp
+        } else {
+            Language::from_ext(&blob.ext).context("unsupported extension")?
+        };
         let extractor = match self.configs.entry(language) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(language.compile()?),
@@ -173,7 +178,9 @@ impl Worker {
                 &mut self.links,
             ),
             Extractor::Java(parser) => parser.collect(&self.source, blob.id, tags, &mut self.links),
-            Extractor::CFamily(parser) => parser.collect(&self.source, blob.id, tags),
+            Extractor::CFamily(parser) => {
+                parser.collect(&self.source, blob.id, tags, self.compressed)
+            }
         }
     }
 }
@@ -186,3 +193,32 @@ pub fn reverse_path(name: &str) -> String {
 // and compressed suffix aliases distinct from exact file-relative paths.
 pub const FILE_ITEM: char = '\u{1f}';
 pub const SUFFIX: char = '\u{1e}';
+
+fn qualified_tags(
+    tags: &mut Tags,
+    id: i64,
+    compressed: bool,
+) -> impl FnMut(&str, bool, usize) -> Result<()> + '_ {
+    // Only compressed blocks need explicit suffixes for exact Bloom lookups.
+    move |name: &str, def: bool, line: usize| -> Result<()> {
+        let Some((owner, _)) = name.rsplit_once("::") else {
+            return Ok(());
+        };
+        let line = u32::try_from(line)?;
+        if !compressed {
+            tags.entry((reverse_path(name), def, id))
+                .or_default()
+                .push(line);
+            return Ok(());
+        }
+        tags.entry((name.to_owned(), def, id))
+            .or_default()
+            .push(line);
+        if let Some((prefix, _)) = owner.rsplit_once("::") {
+            tags.entry((format!("{}{}", SUFFIX, &name[prefix.len() + 2..]), def, id))
+                .or_default()
+                .push(line);
+        }
+        Ok(())
+    }
+}

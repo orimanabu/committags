@@ -66,32 +66,7 @@ impl Extractor {
         };
         crate::modules::declarations(root, source, id, links);
         let analysis = Analysis::from_root(root, source);
-        // Only compressed blocks need explicit suffixes for exact Bloom lookups.
-        let mut add = |name: &str, def: bool, line: usize| -> Result<()> {
-            let Some((owner, _)) = name.rsplit_once("::") else {
-                return Ok(());
-            };
-            let line = u32::try_from(line)?;
-            if !compressed {
-                tags.entry((super::reverse_path(name), def, id))
-                    .or_default()
-                    .push(line);
-                return Ok(());
-            }
-            tags.entry((name.to_owned(), def, id))
-                .or_default()
-                .push(line);
-            if let Some((prefix, _)) = owner.rsplit_once("::") {
-                tags.entry((
-                    format!("{}{}", super::SUFFIX, &name[prefix.len() + 2..]),
-                    def,
-                    id,
-                ))
-                .or_default()
-                .push(line);
-            }
-            Ok(())
-        };
+        let mut add = super::qualified_tags(tags, id, compressed);
         for (name, lines) in analysis.definitions {
             for line in lines {
                 add(&name, true, line)?;

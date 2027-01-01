@@ -5977,3 +5977,158 @@ fn imported_values_follow_barrel_only_deltas() {
         }
     }
 }
+
+#[test]
+fn cpp_namespaces_headers_and_receivers() {
+    fixture(
+        &[
+            (
+                "api.h",
+                r#"namespace api {
+class Client {
+public:
+  void send();
+  void flush() { this->send(); }
+  static void setup() {}
+};
+}
+namespace other { struct Client { void send() {} }; }
+"#,
+            ),
+            (
+                "main.cc",
+                r#"void api::Client::send() {}
+void use(api::Client& c, other::Client* ptr) {
+  c.send();
+  ptr->send();
+  api::Client::setup();
+  { other::Client c; c.send(); }
+  c.send();
+  { auto c = make(); c.send(); }
+}
+void prototype(api::Client& ptr);
+void unrelated() { ptr->send(); }
+"#,
+            ),
+        ],
+        |c| {
+            c.check("def", "api::Client", "api.h:2\n");
+            c.check("def", "api::Client::send", "main.cc:1\n");
+            c.check("def", "Client::send", "api.h:9\nmain.cc:1\n");
+            c.check(
+                "ref",
+                "api::Client::send",
+                "api.h:5\nmain.cc:3\nmain.cc:7\n",
+            );
+            c.check("ref", "other::Client::send", "main.cc:4\nmain.cc:6\n");
+            c.check("ref", "Client::setup", "main.cc:5\n");
+            c.check("def", "Client::flush", "api.h:5\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_templates_and_nested_namespaces() {
+    fixture(
+        &[(
+            "api.hpp",
+            r#"namespace lib::net {
+template<class T> struct Box { void clear(); };
+template<class T> void Box<T>::clear() {}
+void open() {}
+}
+void run(lib::net::Box<int> *box) {
+    box->clear();
+    lib::net::open();
+}
+"#,
+        )],
+        |c| {
+            c.check("def", "lib::net::Box::clear", "api.hpp:3\n");
+            c.check("ref", "Box::clear", "api.hpp:7\n");
+            c.check("def", "lib::net::open", "api.hpp:4\n");
+            c.check("ref", "lib::net::open", "api.hpp:8\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_explicit_type_and_enum_uses() {
+    fixture(
+        &[
+            (
+                "types.h",
+                "namespace api {\nstruct Request {};\nenum class State { Ok, Error };\n}\n",
+            ),
+            (
+                "use.cpp",
+                "void run(api::Request* request) {\n  auto s = api::State::Ok;\n}\n",
+            ),
+        ],
+        |c| {
+            c.check("ref", "api::Request", "use.cpp:1\n");
+            c.check("def", "api::State::Ok", "types.h:3\n");
+            c.check("ref", "State::Ok", "use.cpp:2\n");
+        },
+    );
+}
+
+#[test]
+fn cpp_known_gaps_aliases_and_implicit_receivers() {
+    fixture(
+        &[(
+            "test.cc",
+            r#"struct Client {
+  void run() {}
+  void start() { run(); }
+};
+using Handle = Client*;
+void use(Handle c) { c->run(); }
+"#,
+        )],
+        |c| {
+            c.gap(
+                "C++ aliases and implicit this are unresolved",
+                "ref",
+                "Client::run",
+                "",
+                "test.cc:3\ntest.cc:6\n",
+            );
+        },
+    );
+}
+
+#[test]
+fn cpp_header_changes_follow_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for i in 0..30 {
+        fs::write(root.join(format!("f{i}.cpp")), "// empty\n").unwrap();
+    }
+    fs::write(
+        root.join("use.cpp"),
+        "void use(A* a, B* b) {\na->run();\nb->run();\n}",
+    )
+    .unwrap();
+    for (class, line) in [("A", 2), ("B", 3)] {
+        fs::write(
+            root.join("client.h"),
+            format!("class {class} {{ public: void run() {{}} }};"),
+        )
+        .unwrap();
+        commit(root);
+        for z in [false, true] {
+            let (hits, log) = cli(root, z, &["ref", &format!("{class}::run")]);
+            assert_eq!(hits, format!("use.cpp:{line}\n"));
+            if class == "B" {
+                assert!(log.contains("parsed=1 kind=delta"), "{log}");
+                assert!(cli(root, z, &["ref", "A::run"]).0.is_empty());
+                assert_eq!(
+                    cli(root, z, &["ref", "A::run", "--rev", "HEAD~1"]).0,
+                    "use.cpp:2\n"
+                );
+            }
+        }
+    }
+}

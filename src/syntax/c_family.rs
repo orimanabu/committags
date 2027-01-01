@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
 pub(super) struct Extractor {
+    cpp: bool,
     parser: Parser,
     query: Query,
     cursor: QueryCursor,
@@ -21,13 +22,20 @@ impl Extractor {
         let mut parser = Parser::new();
         parser.set_language(&language)?;
         Ok(Self {
+            cpp,
             parser,
             query: Query::new(&language, &source)?,
             cursor: QueryCursor::new(),
         })
     }
 
-    pub(super) fn collect(&mut self, source: &[u8], id: i64, tags: &mut Tags) -> Result<()> {
+    pub(super) fn collect(
+        &mut self,
+        source: &[u8],
+        id: i64,
+        tags: &mut Tags,
+        compressed: bool,
+    ) -> Result<()> {
         let mut insert = |bytes: &[u8], def: bool, row: usize| -> Result<()> {
             if !bytes.is_empty() {
                 let name = std::str::from_utf8(bytes)?;
@@ -91,6 +99,13 @@ impl Extractor {
                     }
                 }
             }
+        }
+        if self.cpp {
+            super::cpp::collect(
+                tree.root_node(),
+                source,
+                super::qualified_tags(tags, id, compressed),
+            )?;
         }
         Ok(())
     }
@@ -286,7 +301,7 @@ mod tests {
             ] {
                 let source = source.as_bytes();
                 let mut expected = Tags::new();
-                extractor.collect(source, 1, &mut expected)?;
+                extractor.collect(source, 1, &mut expected, false)?;
                 let mut actual = Tags::new();
                 for (name, def, row) in numeric_macros(source).unwrap() {
                     actual
@@ -306,11 +321,11 @@ mod tests {
         let mut source = "// padding\n".repeat(7000);
         source.push_str("#define FIRST 0x10UL\n");
         let mut tags = Tags::new();
-        extractor.collect(source.as_bytes(), 1, &mut tags)?;
+        extractor.collect(source.as_bytes(), 1, &mut tags, false)?;
         assert_eq!(tags[&("FIRST".into(), true, 1)], [7001]);
 
         source.push_str("#define SECOND FIRST\n");
-        extractor.collect(source.as_bytes(), 2, &mut tags)?;
+        extractor.collect(source.as_bytes(), 2, &mut tags, false)?;
         assert_eq!(tags[&("FIRST".into(), true, 2)], [7001]);
         assert_eq!(tags[&("FIRST".into(), false, 2)], [7002]);
         assert_eq!(tags[&("SECOND".into(), true, 2)], [7002]);
